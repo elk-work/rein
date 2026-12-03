@@ -321,8 +321,10 @@ rein service install
 account also needs the **Log on as a service** right, which the SCM grants on
 creation in most configurations and a domain policy can take away.
 
-Windows Phase 1 is `ark:rein#10`; that task is where anything found on a Windows
-box belongs.
+Windows Phase 1, `ark:rein#10`, is retired (2026-12-03): Codex and Claude Code
+queues ran accepted work on a Windows 11 machine, but neither this service nor
+the sign-in task below was ever confirmed serving them there. Anything found on
+a Windows box now belongs in a new task.
 
 ---
 

@@ -209,12 +209,22 @@ it, as many times as they like.
 
 ## Still open
 
-- **ConPTY, and a vendor TUI in a Rein worktree** —
-  `ark:rein#32 (01M18PHZKCZ2FA3SNTP1G1DC8V)`. Not needed for this hatch (see
-  *Why not a PTY*), and the task records why, what a pseudo-terminal would
-  actually be for, and the Windows state after this change.
-- **Nothing on the Windows side has run on real hardware.** The named pipe, its
-  DACL and the `ERROR_ACCESS_DENIED` → `ErrInUse` mapping are gated by CI's
-  `windows-latest` leg and by nothing else; Phase 1 is `ark:rein#10`.
 - **A cap on how long the watchdog stays held**, for the terminal left attached
   overnight.
+
+## Settled
+
+- **ConPTY, and a vendor TUI in a Rein worktree** —
+  `ark:rein#32 (01M18PHZKCZ2FA3SNTP1G1DC8V)`, closed as not planned on
+  2026-10-01. Not needed for this hatch (see *Why not a PTY*); the task records
+  what a pseudo-terminal would be for, and why that is not obviously worth
+  building.
+- **The Windows side on real hardware.** Windows Phase 1,
+  `ark:rein#10 (01M17TTZQCGGFDK109N9CF3PXD)`, is retired (2026-12-03) with Elk
+  development stopping. What it proved on one Windows 11 machine: native Codex
+  and Claude Code queues enrolled and finished accepted runs (2026-08-31 to
+  09-08). What it never proved: that the runner was served by the Windows
+  service or the sign-in task rather than an interactive `rein run`, and
+  `rein attach` or `rein tail` over the named pipe. The pipe, its DACL and the
+  `ERROR_ACCESS_DENIED` → `ErrInUse` mapping remain gated by CI's
+  `windows-latest` leg and by nothing else.
