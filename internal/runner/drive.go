@@ -181,7 +181,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	if qr.r.opts.Hosted {
 		spec.Timeouts.Total = qr.r.opts.Config.Hosted.RunCap()
 	}
-	if !spec.Hosted && qr.q.AgentKind == "claude" {
+	if !spec.Hosted && secretenv.LocalAPIKey(qr.q.AgentKind) != "" {
 		qr.log.Update(func(m *runlog.Meta) { m.Auth = orDefault(qr.q.Auth, "login") })
 	}
 	if cycle {
@@ -1637,10 +1637,7 @@ func (qr *queueRunner) watch(ctx context.Context, sess adapter.Session, wo *elk.
 			case adapter.EventUsage:
 				if ev.Usage != nil {
 					if qr.q.Auth == "api_key" && ev.Usage.CostUSD > 0 {
-						if qr.sessionCosts == nil {
-							qr.sessionCosts = make(map[string]float64)
-						}
-						qr.sessionCosts[sess.ID()] += ev.Usage.CostUSD
+						qr.addSessionCost(sess.ID(), ev.Usage.CostUSD)
 					}
 					pending.Add(elk.Usage{
 						CostUSD:          ev.Usage.CostUSD,
@@ -1651,6 +1648,7 @@ func (qr *queueRunner) watch(ctx context.Context, sess adapter.Session, wo *elk.
 						ReasoningTokens:  ev.Usage.ReasoningTokens,
 						Model:            ev.Usage.Model,
 						Provider:         qr.provider(ev.Usage.Model),
+						Billing:          qr.billing(),
 					})
 					// The run's cumulative spend, for the fleet reading. It
 					// spans every turn, review round and stall-restart, which
@@ -1782,6 +1780,45 @@ func (qr *queueRunner) statusLine(out watchOutcome) string {
 		out.events, len(out.tools), out.tools[len(out.tools)-1])
 }
 
+// addSessionCost records cost a session reported. It goes into pending in
+// the same step, so once pending is sent, the map is exactly what Elk has.
+func (qr *queueRunner) addSessionCost(sessionID string, cost float64) {
+	if qr.sessionCosts == nil {
+		qr.sessionCosts = make(map[string]float64)
+	}
+	qr.sessionCosts[sessionID] += cost
+}
+
+// usageSent empties pending once Elk has accepted it. When what was sent
+// carried cost, whoever keeps a checkpoint of the session costs
+// ([queueRunner.onCost]) saves it now: the map then matches what Elk
+// received, neither behind it (counted twice after a restart) nor ahead of
+// it (never counted).
+func (qr *queueRunner) usageSent(pending *elk.Usage) {
+	cost := pending.CostUSD > 0
+	*pending = elk.Usage{}
+	if cost && qr.onCost != nil {
+		qr.onCost()
+	}
+}
+
+// billing is how this queue's runs are paid for, as Elk's usage records name
+// it: "metered" on an API key (hosted mode, or a local queue on the person's
+// own key), "subscription" on the plan login Rein's start-up check verifies
+// for Claude Code, Codex and Grok. Any other kind says nothing, which Elk
+// records as unknown rather than a guess: Gemini CLI, for one, runs on a
+// Google key whose billing Rein cannot see.
+func (qr *queueRunner) billing() string {
+	if qr.r.opts.Hosted || qr.q.Auth == "api_key" {
+		return elk.BillingMetered
+	}
+	switch qr.q.AgentKind {
+	case "claude", "codex", "grok":
+		return elk.BillingSubscription
+	}
+	return ""
+}
+
 // provider guesses the provider from a model id, because Elk requires one and
 // an adapter reports only the model. A wrong guess is visible in Elk's own
 // pricing; a missing one silently drops the whole usage record.
@@ -1851,7 +1888,7 @@ func (qr *queueRunner) reportProgress(ctx context.Context, p elk.Progress, pendi
 	qr.holdComments(res.Text)
 	qr.log.Runner(runlog.KindReport, "report_progress %s: %s", p.Kind, firstLine(p.Body))
 	if p.Usage != nil {
-		*pending = elk.Usage{}
+		qr.usageSent(pending)
 	}
 	return nil
 }
@@ -2102,7 +2139,7 @@ func (qr *queueRunner) submit(ctx context.Context, wo *elk.WorkOrder, s elk.Subm
 		}
 		return res, errors.New("hosted run refused or failed: " + s.Title)
 	}
-	*pending = elk.Usage{}
+	qr.usageSent(pending)
 	qr.logf("run %s: submitted %s", wo.RunID, res.Status)
 	qr.log.Runner(runlog.KindSubmit, "submitted %s — %s", res.Status, firstLine(s.Title))
 	return res, nil

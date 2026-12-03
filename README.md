@@ -963,13 +963,16 @@ onto metered API billing:
   inherits one; config naming one in `inherit_env`, `capabilities`, a secrets
   map or an MCP server is refused at load; and every login adapter refuses a spec
   carrying one. The Claude adapter also refuses a repository whose loaded
-  settings set `apiKeyHelper` or put a metered key in their `env` block.
-- A local Claude queue can instead select `auth = "api_key"` and map
-  `ANTHROPIC_API_KEY` to an OS-keychain item. See [API-key setup](docs/auth.md).
+  settings set `apiKeyHelper` or put a metered key in their `env` block, or
+  whose own settings' `env` block could send the login's traffic to another
+  host (a base URL, a proxy, extra CA certificates, `NODE_*`, `CLAUDE_CODE_*`).
+- A local Claude or Codex queue can instead select `auth = "api_key"` and map
+  its one key variable (`ANTHROPIC_API_KEY` for Claude Code, `OPENAI_API_KEY`
+  for Codex) to an OS-keychain item. See [API-key setup](docs/auth.md).
   No other metered variable is allowed by this option.
 - **The start-up line is checked.** Claude Code's `system/init` must say
   `apiKeySource: "none"` for login, or `"ANTHROPIC_API_KEY"` for API-key auth; Codex's `account/read` must say account type
-  `chatgpt`; Grok's `initialize` must name the `cached_token` (grok.com)
+  `chatgpt` for login, or `apiKey` for API-key auth; Grok's `initialize` must name the `cached_token` (grok.com)
   sign-in. Anything else — including a line that does not say — stops the
   session before its first tool call, and the run is reported `stuck` as
   *"The agent was not on the plan login, so Rein stopped it"* with the reason.

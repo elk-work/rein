@@ -124,6 +124,21 @@ func Metered(name string) bool {
 	return false
 }
 
+// LocalAPIKey is the one variable a local queue of this agent kind may map to
+// a keychain item when it pays with the person's own API key (`auth =
+// "api_key"`), or "" for a kind that has no such choice. Claude Code reads
+// ANTHROPIC_API_KEY; Codex is logged in with OPENAI_API_KEY over its app
+// server's own login call.
+func LocalAPIKey(kind string) string {
+	switch kind {
+	case "claude":
+		return "ANTHROPIC_API_KEY"
+	case "codex":
+		return "OPENAI_API_KEY"
+	}
+	return ""
+}
+
 // MeteredNames is every variable [Metered] matches, for messages and docs.
 func MeteredNames() []string { return append([]string(nil), metered...) }
 

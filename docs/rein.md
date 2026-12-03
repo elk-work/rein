@@ -51,8 +51,9 @@ writes it.
 
 ## Paying with your own API key
 
-A Claude queue signs in with your Claude plan by default. To bill its runs to
-your own Anthropic API key instead, set `auth = "api_key"` on that queue and map
-`ANTHROPIC_API_KEY` in its `[queues.secrets]` to an item in the OS keychain.
-The key stays on this machine and Elk never receives it. Setup, and how Rein
-checks and reports it, is in [docs/auth.md](auth.md).
+A Claude or Codex queue signs in with your plan by default. To bill its runs
+to your own API key instead, set `auth = "api_key"` on that queue and map its
+key in `[queues.secrets]` to an item in the OS keychain: `ANTHROPIC_API_KEY`
+for Claude Code, `OPENAI_API_KEY` for Codex. The key stays on this machine and
+Elk never receives it. Setup, and how Rein checks and reports it, is in
+[docs/auth.md](auth.md).

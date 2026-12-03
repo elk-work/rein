@@ -345,22 +345,31 @@ func (s RunSpec) InheritedEnv() []string {
 	return secretenv.Filter(os.Environ(), s.PassEnv...)
 }
 
+// LocalKey reports whether this is a run on this machine that pays with the
+// person's own API key (`auth = "api_key"` on its queue), not the plan login.
+func (s RunSpec) LocalKey() bool { return !s.Hosted && s.Auth == "api_key" }
+
+// APIKeyAuth reports whether the run authenticates with an API key at all:
+// hosted mode, or a local queue on the person's own key.
+func (s RunSpec) APIKeyAuth() bool { return s.Hosted || s.LocalKey() }
+
 // CheckPlanEnv refuses a spec whose Env would move the agent off the
 // developer's plan login onto metered API billing. Every adapter calls it at
 // the top of Start. InheritedEnv already drops such variables from what the
 // daemon passes down; Env is the one door left, so it is checked here.
 func (s RunSpec) CheckPlanEnv() error {
-	if !s.Hosted && s.Auth == "api_key" {
-		if s.AgentKind != "claude" {
-			return &APIAuthError{Because: "local API authentication requires a Claude queue"}
+	if s.LocalKey() {
+		key := secretenv.LocalAPIKey(s.AgentKind)
+		if key == "" {
+			return &APIAuthError{Because: "local API authentication requires a Claude or Codex queue"}
 		}
 		for _, name := range secretenv.MeteredIn(s.Env) {
-			if name != "ANTHROPIC_API_KEY" {
+			if name != key {
 				return &APIAuthError{Because: "the run environment sets forbidden " + name}
 			}
 		}
-		if strings.TrimSpace(s.Env["ANTHROPIC_API_KEY"]) == "" {
-			return &APIAuthError{Because: "ANTHROPIC_API_KEY is required from the queue secrets map"}
+		if strings.TrimSpace(s.Env[key]) == "" {
+			return &APIAuthError{Because: key + " is required from the queue secrets map"}
 		}
 		return nil
 	}

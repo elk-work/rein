@@ -204,10 +204,13 @@ type Usage struct {
 	Model        string `json:"model"`
 	Provider     string `json:"provider"`
 
-	CostUSD          float64 `json:"cost_usd,omitempty"`
-	CacheReadTokens  int64   `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int64   `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  int64   `json:"reasoning_tokens,omitempty"`
+	CostUSD float64 `json:"cost_usd,omitempty"`
+	// Billing is how the interval was paid for: [BillingSubscription] or
+	// [BillingMetered]. Empty is omitted, which Elk records as unknown.
+	Billing          string `json:"billing,omitempty"`
+	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
 
 	// HumanPromptTokens and HumanPrompts are the human half of the same
 	// ledger. Rein always sends them and always sends zero: nobody typed
@@ -240,7 +243,16 @@ func (u *Usage) Add(u2 Usage) {
 	if u2.Provider != "" {
 		u.Provider = u2.Provider
 	}
+	if u2.Billing != "" {
+		u.Billing = u2.Billing
+	}
 }
+
+// The values of [Usage.Billing] Elk accepts, besides leaving it out.
+const (
+	BillingSubscription = "subscription"
+	BillingMetered      = "metered"
+)
 
 // Empty reports whether anything was actually spent.
 func (u *Usage) Empty() bool {

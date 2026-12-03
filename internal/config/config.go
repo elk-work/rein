@@ -533,7 +533,9 @@ type Queue struct {
 	// registers under, e.g. "claude", "codex", "grok", "gemini".
 	AgentKind string `toml:"agent_kind"`
 
-	// Auth selects local Claude authentication; empty preserves login.
+	// Auth selects how a local Claude or Codex queue pays: "login" (the
+	// default, the person's plan) or "api_key" (their own key, mapped in
+	// Secrets to an OS keychain item; docs/auth.md).
 	Auth string `toml:"auth,omitempty"`
 
 	// Workspace overrides Config.Workspace for this queue. Empty means inherit.
@@ -874,7 +876,7 @@ func (q Queue) validateSecrets(i int, api ...bool) error {
 			return fmt.Errorf("%s: secrets: %s is a system variable every run already inherits; it cannot come from the keychain", where, name)
 		case strings.HasPrefix(strings.ToUpper(name), "REIN_"):
 			return fmt.Errorf("%s: secrets: %s: the REIN_ prefix is Rein's own", where, name)
-		case hosted.Forbidden(name, enabled) && !(q.Auth == "api_key" && name == "ANTHROPIC_API_KEY"):
+		case hosted.Forbidden(name, enabled) && !(q.Auth == "api_key" && name == secretenv.LocalAPIKey(q.AgentKind)):
 			// Every adapter refuses it at Start; saying so at load is kinder
 			// than a stuck run.
 			return fmt.Errorf("%s: secrets: %s %s", where, name, meteredWhy)
@@ -1384,11 +1386,12 @@ func (c Config) Validate() error {
 			return fmt.Errorf("queues[%d]: auth must be login or api_key", i)
 		}
 		if q.Auth == "api_key" {
-			if enabled || q.AgentKind != "claude" {
-				return fmt.Errorf("queues[%d]: auth api_key is for local Claude queues only", i)
+			key := secretenv.LocalAPIKey(q.AgentKind)
+			if enabled || key == "" {
+				return fmt.Errorf("queues[%d]: auth api_key is for local Claude and Codex queues only", i)
 			}
-			if q.Secrets["ANTHROPIC_API_KEY"] == "" {
-				return fmt.Errorf("queues[%d]: auth api_key requires an ANTHROPIC_API_KEY keychain mapping in secrets", i)
+			if q.Secrets[key] == "" {
+				return fmt.Errorf("queues[%d]: auth api_key requires an %s keychain mapping in secrets", i, key)
 			}
 		}
 		if err := q.validateSecrets(i, enabled); err != nil {

@@ -69,6 +69,9 @@ func TestLocalKeyQueueUsesMappedKeyAndRedactsUsageReports(t *testing.T) {
 			if !strings.Contains(written, `"cost_usd":0.25`) {
 				t.Fatal("cost absent from reports")
 			}
+			if !strings.Contains(written, `"billing":"metered"`) {
+				t.Fatal("reports do not say the run was metered")
+			}
 			if !strings.Contains(written, `"auth": "api_key"`) && !strings.Contains(written, `"auth":"api_key"`) {
 				t.Fatal("auth absent from run metadata")
 			}

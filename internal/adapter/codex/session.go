@@ -112,11 +112,12 @@ func (s *session) handshake(ctx context.Context) error {
 		return s.startupError("initialized", err)
 	}
 
-	// Hosted API-key login is scoped to this process's private home. Never
+	// API-key login (hosted, or a local queue on the person's own key) is
+	// scoped to this process's private home and its in-memory store. Never
 	// consult or modify the developer's subscription credentials.
-	if s.spec.Hosted {
+	if s.spec.APIKeyAuth() {
 		key := s.spec.Env["OPENAI_API_KEY"]
-		if key == "" {
+		if key == "" && s.spec.Hosted {
 			key = s.spec.Env["CODEX_API_KEY"]
 		}
 		var login struct {
@@ -139,7 +140,7 @@ func (s *session) handshake(ctx context.Context) error {
 	if err := s.conn.call(ctx, methodAccountRead, accountReadParams{}, &acct); err != nil {
 		return s.startupError(methodAccountRead, err)
 	}
-	if err := checkPlanAccount(acct, s.spec.Hosted); err != nil {
+	if err := checkPlanAccount(acct, s.spec.APIKeyAuth()); err != nil {
 		return err
 	}
 

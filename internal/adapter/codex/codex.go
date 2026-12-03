@@ -194,6 +194,9 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err := spec.CheckPlanEnv(); err != nil {
 		return nil, err
 	}
+	if err := checkRepoConfig(spec.WorktreeDir, spec.APIKeyAuth()); err != nil {
+		return nil, err
+	}
 	connectorURL := ""
 	if spec.WranglerConnectorAccount != "" {
 		resolve := a.ResolveWranglerConnector
@@ -292,7 +295,13 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 	// Every session gets a CODEX_HOME of its own, so the developer's
 	// config.toml — MCP servers above all — does not reach the agent. A
 	// session that cannot be isolated does not start (ark:rein#21, home.go).
-	home, err := newHome(spec.RunID, true, spec.Hosted)
+	//
+	// A run on an API key (hosted, or a local queue on the person's own key)
+	// gets a home with no auth.json in it, and an in-memory credential store:
+	// the key it logs in with must never be written through a link into the
+	// person's real ~/.codex/auth.json, where it would replace their ChatGPT
+	// login (apikey.go).
+	home, err := newHome(spec.RunID, true, spec.APIKeyAuth())
 	if err != nil {
 		return nil, err
 	}
@@ -300,12 +309,15 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 	// The built-in apps connector survives an empty CODEX_HOME. Keep it out
 	// unless a server is explicitly supplied through RunSpec.MCPServers.
 	args := []string{"app-server", "-c", "features.apps=false"}
-	if spec.Hosted {
+	if spec.APIKeyAuth() {
 		args = append(args, "-c", `cli_auth_credentials_store="ephemeral"`)
 	}
 	cmd := exec.Command(a.binary, args...)
 	cmd.Dir = spec.WorktreeDir
-	cmd.Env = mergeEnv(spec.InheritedEnv(), mergeMaps(home.env(), spec.Env))
+	// The private home is laid over the queue's own variables, never under:
+	// a mapped CODEX_HOME would put the run back in the real home, with the
+	// developer's config.toml and, on a key run, beside their auth.json.
+	cmd.Env = mergeEnv(spec.InheritedEnv(), mergeMaps(processEnv(spec), home.env()))
 
 	stdin, stdout, stderr, err := pipes(cmd)
 	if err != nil {
