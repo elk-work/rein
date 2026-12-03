@@ -109,7 +109,7 @@ func runStatus(cmd *cobra.Command, path string, online bool) error {
 		ws := cfg.WorkspaceFor(q)
 		fmt.Fprintf(qw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			cfg.QueueLabel(q), q.AgentKind, orDash(ws), q.LandOrDefault(), q.ParallelOrDefault(), tokenState(store, ws, q.Name),
-			preflightState(ctx, q.AgentKind), subscriptionState(dir, cfg.QueueLabel(q)))
+			preflightState(ctx, q.AgentKind, q.Auth), subscriptionState(dir, runner.SubscriptionKey(cfg.QueueLabel(q), q.Auth)))
 	}
 	if err := qw.Flush(); err != nil {
 		return err
@@ -361,8 +361,9 @@ func bytesOr(n uint64, known bool) string {
 //
 // An unregistered kind is not an error: adapters land one at a time, and a
 // config naming a kind this build has no adapter for is the ordinary state of
-// a half-built runner. It says so plainly instead.
-func preflightState(ctx context.Context, kind string) string {
+// a half-built runner. It says so plainly instead. A queue on its own API key
+// is checked as the runner checks it: the program, not a plan login.
+func preflightState(ctx context.Context, kind, auth string) string {
 	a, ok := adapter.Lookup(kind)
 	if !ok {
 		return "no adapter registered"
@@ -378,7 +379,15 @@ func preflightState(ctx context.Context, kind string) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
-	if err := a.Preflight(ctx); err != nil {
+	check := a.Preflight
+	if auth == "api_key" {
+		p, ok := a.(interface{ PreflightHosted(context.Context) error })
+		if !ok {
+			return "not ready: this adapter cannot check API-key authentication"
+		}
+		check = p.PreflightHosted
+	}
+	if err := check(ctx); err != nil {
 		return "not ready: " + firstLine(err.Error())
 	}
 	return "ready"

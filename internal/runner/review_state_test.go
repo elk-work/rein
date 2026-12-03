@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -12,7 +13,7 @@ import (
 
 func TestReviewCheckpointExcludesRuntimeCredentials(t *testing.T) {
 	dir := t.TempDir()
-	qr := &queueRunner{r: &Runner{opts: Options{StateDir: dir}}}
+	qr := &queueRunner{sessionCosts: map[string]float64{"session-1": 0.5}, r: &Runner{opts: Options{StateDir: dir}}}
 	qr.redact.Store(secretenv.NewRedactor(map[string]string{"TEST": "private-test-value"}))
 	c := reviewCont{round: 2, wo: &elk.WorkOrder{RunID: "run-1"}, sessionID: "session-1", sentBack: "private-test-value",
 		spec: adapter.RunSpec{Env: map[string]string{"KEY": "environment-value"}, ProviderKey: "provider-value",
@@ -29,6 +30,13 @@ func TestReviewCheckpointExcludesRuntimeCredentials(t *testing.T) {
 		if strings.Contains(string(b), s) {
 			t.Fatal("checkpoint contains runtime credentials")
 		}
+	}
+	var saved pendingReview
+	if err := json.Unmarshal(b, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.SessionCosts["session-1"] != 0.5 {
+		t.Fatal("lost reported session cost in review checkpoint")
 	}
 	info, err := os.Stat(path)
 	if err != nil {

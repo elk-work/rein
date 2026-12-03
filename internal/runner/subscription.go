@@ -121,7 +121,17 @@ func (qr *queueRunner) subscriptionPath() string {
 	if dir == "" {
 		return ""
 	}
-	return subscriptionFile(dir, qr.r.opts.Config.QueueLabel(qr.q))
+	return subscriptionFile(dir, SubscriptionKey(qr.r.opts.Config.QueueLabel(qr.q), qr.q.Auth))
+}
+
+// SubscriptionKey is the name a queue's subscription state is kept under. A
+// key queue keeps its own, so a hold from the plan login never carries into
+// key billing, nor the other way round.
+func SubscriptionKey(queueLabel, auth string) string {
+	if auth == "api_key" {
+		return queueLabel + "/api_key"
+	}
+	return queueLabel
 }
 
 func readPersisted(path string) (persistedSubscription, bool) {
@@ -243,7 +253,9 @@ func (qr *queueRunner) saveSubscription(p persistedSubscription) {
 // and the end of a run can both hand in the same session's reading, and a
 // headroom read can race a run's own events.
 func (qr *queueRunner) absorbRateLimit(rl *adapter.RateLimit) {
-	if rl == nil {
+	// A key queue has no subscription window: an API rate limit is not a
+	// spent plan, and must not hold the queue or tell Elk it is exhausted.
+	if rl == nil || qr.q.Auth == "api_key" {
 		return
 	}
 	now := time.Now()
@@ -377,6 +389,9 @@ func (qr *queueRunner) holding() (time.Time, string, bool) {
 // headroomReader is this queue's adapter as a [adapter.HeadroomReader], or
 // nil when it cannot read its window without a turn.
 func (qr *queueRunner) headroomReader() adapter.HeadroomReader {
+	if qr.q.Auth == "api_key" {
+		return nil
+	}
 	a, ok := adapter.Lookup(qr.q.AgentKind)
 	if !ok {
 		return nil
@@ -389,7 +404,7 @@ func (qr *queueRunner) headroomReader() adapter.HeadroomReader {
 // when a hold ends: only a serve loop that reads at all, for an adapter that
 // can.
 func (qr *queueRunner) awaitsHeadroomRead() bool {
-	return !qr.r.opts.Hosted && !qr.r.opts.DryRun && qr.headroomReader() != nil
+	return qr.q.Auth != "api_key" && !qr.r.opts.Hosted && !qr.r.opts.DryRun && qr.headroomReader() != nil
 }
 
 // refreshHeadroom reads the window while the queue is idle, when the adapter

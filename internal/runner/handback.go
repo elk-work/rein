@@ -153,13 +153,13 @@ func (qr *queueRunner) handBackAs(ctx context.Context, runID, branch, title, wha
 	}
 	// The line on the run's timeline. If Elk says the run is not running,
 	// there is no claim left to give up.
-	_, err := qr.elk.ReportProgress(ctx, elk.Progress{
+	_, err := qr.elk.ReportProgress(ctx, redactStructured(qr, elk.Progress{
 		RunID: runID,
 		Kind:  elk.ProgressStep,
 		Body: qr.redactString(what + " It did not finish and it did not fail. " +
 			"Rein is handing it back to Elk to be started again."),
 		Usage: usage,
-	})
+	}))
 	if errors.Is(err, elk.ErrCancelled) {
 		return err
 	}
@@ -177,13 +177,13 @@ func (qr *queueRunner) handBackAs(ctx context.Context, runID, branch, title, wha
 	default:
 		body += "The run had no branch yet, so nothing is left of it on this machine.\n"
 	}
-	_, err = qr.elk.SubmitDeliverable(ctx, elk.Submission{
+	_, err = qr.elk.SubmitDeliverable(ctx, redactStructured(qr, elk.Submission{
 		RunID:       runID,
 		Deliverable: qr.redactString(body),
 		Status:      elk.StatusStuck,
 		StopCode:    handBackStopCode,
 		Title:       title,
-	})
+	}))
 	return err
 }
 

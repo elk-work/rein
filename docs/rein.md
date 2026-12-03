@@ -48,3 +48,11 @@ all and cannot be withheld; the config is refused at load if it tries.
 Prefer this to `REIN_HOST_CAPABILITIES`, which replaces all of Rein's detection
 with a fixed list and lives in the service's environment, where the Elk Mac app
 writes it.
+
+## Paying with your own API key
+
+A Claude queue signs in with your Claude plan by default. To bill its runs to
+your own Anthropic API key instead, set `auth = "api_key"` on that queue and map
+`ANTHROPIC_API_KEY` in its `[queues.secrets]` to an item in the OS keychain.
+The key stays on this machine and Elk never receives it. Setup, and how Rein
+checks and reports it, is in [docs/auth.md](auth.md).

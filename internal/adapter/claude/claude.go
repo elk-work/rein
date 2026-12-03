@@ -424,8 +424,12 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err := spec.CheckPlanEnv(); err != nil {
 		return nil, err
 	}
-	if err := checkSettingsAuth(spec.WorktreeDir, a.settingSources()); err != nil {
-		if spec.Hosted {
+	if err := checkSettingsAuth(spec.WorktreeDir, a.settingSources(), !spec.Hosted && spec.Auth == "api_key"); err != nil {
+		var keyErr *adapter.APIAuthError
+		if !spec.Hosted && errors.As(err, &keyErr) {
+			return nil, err // says which repository setting would redirect the key
+		}
+		if spec.Hosted || spec.Auth == "api_key" {
 			return nil, &adapter.APIAuthError{Because: "repository settings supply authentication; remove apiKeyHelper and metered env settings"}
 		}
 		return nil, err
@@ -459,7 +463,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		started:     time.Now(),
 		clock:       a.clock,
 		grace:       a.InterruptGrace,
-		dec:         &decoder{},
+		dec:         &decoder{reportCost: spec.Auth == "api_key", costReported: spec.CostBaseline},
 		hookEvents:  make(chan hookPayload, 16),
 	}
 	if s.grace <= 0 {

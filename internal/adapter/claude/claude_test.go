@@ -400,10 +400,10 @@ func TestStartRefusesBeforeSpawning(t *testing.T) {
 		wt := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(wt, ".claude"), 0o755)
 		_ = os.WriteFile(filepath.Join(wt, ".claude", "settings.local.json"), []byte(`{"apiKeyHelper":"x"}`), 0o600)
-		if err := checkSettingsAuth(wt, DefaultSettingSources); err != nil {
+		if err := checkSettingsAuth(wt, DefaultSettingSources, false); err != nil {
 			t.Errorf("refused over a file the session does not load: %v", err)
 		}
-		if err := checkSettingsAuth(wt, "project,local"); !errors.Is(err, adapter.ErrNotPlanAuth) {
+		if err := checkSettingsAuth(wt, "project,local", false); !errors.Is(err, adapter.ErrNotPlanAuth) {
 			t.Errorf("did not refuse a loaded local file: %v", err)
 		}
 	})

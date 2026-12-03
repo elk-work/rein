@@ -18,6 +18,8 @@ import (
 // Credentials and process-local services are deliberately absent. Reconstruct
 // them from the queue on restart; an old proxy address is not a connector.
 type pendingReview struct {
+	SessionCosts                        map[string]float64
+	Auth                                string
 	AgentKind                           string
 	Queue                               string
 	Round                               int
@@ -42,7 +44,7 @@ func (qr *queueRunner) saveReview(c reviewCont) error {
 	if path == "" {
 		return nil
 	}
-	p := pendingReview{Queue: qr.r.opts.Config.QueueLabel(qr.q), AgentKind: qr.q.AgentKind, Round: c.round,
+	p := pendingReview{SessionCosts: qr.sessionCosts, Auth: qr.q.Auth, Queue: qr.r.opts.Config.QueueLabel(qr.q), AgentKind: qr.q.AgentKind, Round: c.round,
 		WorkOrder: c.wo, Worktree: c.wt, Repo: c.repo, SessionID: c.sessionID,
 		SentBack: c.sentBack, Verdict: c.verdict, Prompt: c.spec.Prompt, SystemPrompt: c.spec.SystemPrompt,
 		Model: c.spec.Model, Effort: c.spec.Effort, WorkDir: c.spec.WorktreeDir, Commands: c.rec.commands, PRs: c.rec.prs}
@@ -62,9 +64,12 @@ func (qr *queueRunner) saveReview(c reviewCont) error {
 		case string:
 			return qr.redactString(x)
 		case map[string]any:
+			// Keys too: SessionCosts is keyed by the vendor's session id.
+			out := make(map[string]any, len(x))
 			for k, v := range x {
-				x[k] = redact(v)
+				out[qr.redactString(k)] = redact(v)
 			}
+			return out
 		case []any:
 			for i, v := range x {
 				x[i] = redact(v)
@@ -116,11 +121,17 @@ func (qr *queueRunner) resumeReviews(ctx context.Context) {
 		if p.Queue != qr.r.opts.Config.QueueLabel(qr.q) {
 			continue
 		}
+		if orDefault(p.Auth, "login") != orDefault(qr.q.Auth, "login") {
+			qr.logf("run %s: pending review needs its original authentication (%s); this queue now uses %s",
+				p.WorkOrder.RunID, orDefault(p.Auth, "login"), orDefault(qr.q.Auth, "login"))
+			continue
+		}
 		if p.AgentKind != qr.q.AgentKind {
 			qr.logf("run %s: pending review needs its original agent kind %s", p.WorkOrder.RunID, p.AgentKind)
 			continue
 		}
 		child := qr.forkReview(p.WorkOrder.RunID)
+		child.sessionCosts = p.SessionCosts
 		a, err := adapter.Get(qr.q.AgentKind)
 		if err != nil {
 			qr.logf("resuming pending review: %v", err)
@@ -137,7 +148,7 @@ func (qr *queueRunner) resumeReviews(ctx context.Context) {
 			sessionID: p.SessionID, sentBack: p.SentBack, verdict: p.Verdict,
 			rec: runRecord{commands: p.Commands, prs: p.PRs}, pending: &elk.Usage{}, clean: &cleanupStack{}, restored: true}
 		runtime, _ := SplitRequirements(p.WorkOrder.RequiredCapabilities)
-		c.spec = adapter.RunSpec{RunID: p.WorkOrder.RunID, AgentKind: qr.q.AgentKind,
+		c.spec = adapter.RunSpec{Auth: qr.q.Auth, RunID: p.WorkOrder.RunID, AgentKind: qr.q.AgentKind,
 			Prompt: p.Prompt, SystemPrompt: p.SystemPrompt, Model: p.Model, Effort: p.Effort,
 			WorktreeDir: p.WorkDir, PermissionMode: qr.mode, RequiredCapabilities: runtime, Queue: qr.q.Name,
 			Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
