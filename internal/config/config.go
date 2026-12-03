@@ -533,6 +533,9 @@ type Queue struct {
 	// registers under, e.g. "claude", "codex", "grok", "gemini".
 	AgentKind string `toml:"agent_kind"`
 
+	// Auth selects local Claude authentication; empty preserves login.
+	Auth string `toml:"auth,omitempty"`
+
 	// Workspace overrides Config.Workspace for this queue. Empty means inherit.
 	Workspace string `toml:"workspace"`
 
@@ -871,7 +874,7 @@ func (q Queue) validateSecrets(i int, api ...bool) error {
 			return fmt.Errorf("%s: secrets: %s is a system variable every run already inherits; it cannot come from the keychain", where, name)
 		case strings.HasPrefix(strings.ToUpper(name), "REIN_"):
 			return fmt.Errorf("%s: secrets: %s: the REIN_ prefix is Rein's own", where, name)
-		case hosted.Forbidden(name, enabled):
+		case hosted.Forbidden(name, enabled) && !(q.Auth == "api_key" && name == "ANTHROPIC_API_KEY"):
 			// Every adapter refuses it at Start; saying so at load is kinder
 			// than a stuck run.
 			return fmt.Errorf("%s: secrets: %s %s", where, name, meteredWhy)
@@ -1375,6 +1378,17 @@ func (c Config) Validate() error {
 			if _, ok := c.MCPServers[name]; !ok {
 				return fmt.Errorf("queues[%d] (%s): mcp_servers names %q, which has no [mcp_servers.%s] definition",
 					i, q.Name, name, name)
+			}
+		}
+		if q.Auth != "" && q.Auth != "login" && q.Auth != "api_key" {
+			return fmt.Errorf("queues[%d]: auth must be login or api_key", i)
+		}
+		if q.Auth == "api_key" {
+			if enabled || q.AgentKind != "claude" {
+				return fmt.Errorf("queues[%d]: auth api_key is for local Claude queues only", i)
+			}
+			if q.Secrets["ANTHROPIC_API_KEY"] == "" {
+				return fmt.Errorf("queues[%d]: auth api_key requires an ANTHROPIC_API_KEY keychain mapping in secrets", i)
 			}
 		}
 		if err := q.validateSecrets(i, enabled); err != nil {

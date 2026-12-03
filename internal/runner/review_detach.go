@@ -108,6 +108,7 @@ func (qr *queueRunner) detachReview(ctx context.Context, c reviewCont, st *drive
 func (qr *queueRunner) forkReview(runID string) *queueRunner {
 	root := qr.root()
 	child := &queueRunner{
+		sessionCosts:  qr.sessionCosts,
 		r:             qr.r,
 		q:             qr.q,
 		workspace:     qr.workspace,

@@ -329,10 +329,12 @@ var usageLimitRE = regexp.MustCompile(`(?i)usage limit reached\|(\d{9,})`)
 // It is deliberately free of process and channel concerns so the translation
 // can be tested against recorded fixtures with no subprocess in sight.
 type decoder struct {
-	sessionID string
-	model     string
-	version   string
-	sawInit   bool
+	reportCost   bool
+	costReported float64
+	sessionID    string
+	model        string
+	version      string
+	sawInit      bool
 	// apiKeySource is the init line's own account of where its credential
 	// came from — [planAPIKeySource] on the plan login (planauth.go).
 	apiKeySource string
@@ -777,6 +779,13 @@ func (d *decoder) decodeResult(sl streamLine, raw json.RawMessage) ([]adapter.Ev
 		}
 	}
 	d.turnOutput = 0
+	// Claude reports cumulative session cost. Emit only its increase so
+	// repeated results and subsequent turns cannot charge it twice.
+	if d.reportCost && sl.TotalCostUSD > d.costReported {
+		evs = append(evs, adapter.Event{Kind: adapter.EventUsage,
+			Usage: &adapter.Usage{CostUSD: sl.TotalCostUSD - d.costReported, Model: model}})
+		d.costReported = sl.TotalCostUSD
+	}
 
 	res := &adapter.Result{
 		Status:    status,
@@ -793,6 +802,9 @@ func (d *decoder) decodeResult(sl streamLine, raw json.RawMessage) ([]adapter.Ev
 		// across iterations, so summing them would disagree with what the
 		// vendor bills.
 		res.Usage = sl.Usage.toAdapter(model)
+	}
+	if d.reportCost {
+		res.Usage.CostUSD = d.costReported
 	}
 	return evs, res
 }

@@ -51,14 +51,16 @@ person's typing on — see the footgun below for the window it is open in.
 outright — Anthropic credentials become "strictly `ANTHROPIC_API_KEY` or
 apiKeyHelper", OAuth and keychain are never read. Passing it would silently move
 the fleet onto metered API billing. For the same reason `Start` refuses a spec
-whose `Env` sets any metered key (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+on login auth whose `Env` sets any metered key (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
 …), and a repository whose loaded settings (`--setting-sources`, `project` by
 default) set `apiKeyHelper` or put such a key in their `env` block.
 
 **The init line is the guarantee.** Under `-p`, Claude Code uses
 `ANTHROPIC_API_KEY` whenever it is present, and a managed settings file can
 supply a helper Rein never sees. So the first `system/init` line's
-`apiKeySource` must be `"none"` — the subscription login — or the session is
+`apiKeySource` must be `"none"` for the default subscription login, or
+`"ANTHROPIC_API_KEY"` for a local queue selecting `auth = "api_key"`. See
+[local authentication setup](auth.md). A mismatched source means the session is
 killed (not interrupted: a graceful stop would let the turn keep spending)
 before its first tool call, and fails with `adapter.ErrNotPlanAuth`
 (`planauth.go`). An init line without the field is refused too.

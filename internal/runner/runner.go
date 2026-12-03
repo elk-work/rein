@@ -824,6 +824,8 @@ func (r *Runner) newQueueRunner(q config.Queue) (*queueRunner, error) {
 // A fork's owner is the queue's own runner, the one the loop and the heartbeat
 // read. What belongs to the queue rather than to a run is kept there.
 type queueRunner struct {
+	// Session costs belong to one run and follow its review continuation.
+	sessionCosts map[string]float64
 	// yieldWhy is why claimAndDrive stopped short of claiming for this
 	// machine's GitHub job, for noteClaimOutcome to keep on the beat.
 	yieldWhy string

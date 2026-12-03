@@ -121,7 +121,11 @@ func (qr *queueRunner) subscriptionPath() string {
 	if dir == "" {
 		return ""
 	}
-	return subscriptionFile(dir, qr.r.opts.Config.QueueLabel(qr.q))
+	label := qr.r.opts.Config.QueueLabel(qr.q)
+	if qr.q.Auth == "api_key" {
+		label += "/api_key" // subscription holds must not carry into key billing
+	}
+	return subscriptionFile(dir, label)
 }
 
 func readPersisted(path string) (persistedSubscription, bool) {
@@ -377,6 +381,9 @@ func (qr *queueRunner) holding() (time.Time, string, bool) {
 // headroomReader is this queue's adapter as a [adapter.HeadroomReader], or
 // nil when it cannot read its window without a turn.
 func (qr *queueRunner) headroomReader() adapter.HeadroomReader {
+	if qr.q.Auth == "api_key" {
+		return nil
+	}
 	a, ok := adapter.Lookup(qr.q.AgentKind)
 	if !ok {
 		return nil
@@ -389,7 +396,7 @@ func (qr *queueRunner) headroomReader() adapter.HeadroomReader {
 // when a hold ends: only a serve loop that reads at all, for an adapter that
 // can.
 func (qr *queueRunner) awaitsHeadroomRead() bool {
-	return !qr.r.opts.Hosted && !qr.r.opts.DryRun && qr.headroomReader() != nil
+	return qr.q.Auth != "api_key" && !qr.r.opts.Hosted && !qr.r.opts.DryRun && qr.headroomReader() != nil
 }
 
 // refreshHeadroom reads the window while the queue is idle, when the adapter

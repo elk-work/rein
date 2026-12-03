@@ -956,16 +956,19 @@ onto metered API billing:
   whole environment — harmless under the service, which carries little more
   than `PATH` and `HOME`, but a `rein run` started from a shell handed every
   run that shell, API keys included.
-- **Metered keys are refused on non-hosted queues**: `ANTHROPIC_API_KEY`,
+- **Metered keys are refused on login queues**: `ANTHROPIC_API_KEY`,
   `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `XAI_API_KEY`,
   `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and the `CLAUDE_CODE_USE_BEDROCK` /
   `_VERTEX` / `_FOUNDRY` switches. No run
   inherits one; config naming one in `inherit_env`, `capabilities`, a secrets
-  map or an MCP server is refused at load; and every adapter refuses a spec
+  map or an MCP server is refused at load; and every login adapter refuses a spec
   carrying one. The Claude adapter also refuses a repository whose loaded
   settings set `apiKeyHelper` or put a metered key in their `env` block.
+- A local Claude queue can instead select `auth = "api_key"` and map
+  `ANTHROPIC_API_KEY` to an OS-keychain item. See [API-key setup](docs/auth.md).
+  No other metered variable is allowed by this option.
 - **The start-up line is checked.** Claude Code's `system/init` must say
-  `apiKeySource: "none"`; Codex's `account/read` must say account type
+  `apiKeySource: "none"` for login, or `"ANTHROPIC_API_KEY"` for API-key auth; Codex's `account/read` must say account type
   `chatgpt`; Grok's `initialize` must name the `cached_token` (grok.com)
   sign-in. Anything else — including a line that does not say — stops the
   session before its first tool call, and the run is reported `stuck` as

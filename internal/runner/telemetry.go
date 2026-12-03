@@ -453,7 +453,9 @@ func (qr *queueRunner) beatDue(d time.Duration) bool {
 // It is never nil and always carries a state, because "there is no session" is
 // itself the answer a fleet page needs — a queue that reported nothing would be
 // indistinguishable from a queue whose runner is not running.
-func (qr *queueRunner) sessionReading() *elk.SessionReading {
+func (qr *queueRunner) sessionReading() (reading *elk.SessionReading) {
+	red := qr.redact.Load()
+	defer func() { reading = redactWith(red, reading) }()
 	qr.telMu.Lock()
 	tel := qr.tel
 	qr.telMu.Unlock()
@@ -915,9 +917,21 @@ func (qr *queueRunner) checkAgentSetup(ctx context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := a.Preflight(ctx); err != nil {
+	if err := qr.preflightAgent(ctx, a); err != nil {
 		qr.setPreflightState(agentSetupFailure(err))
 		return
 	}
 	qr.setPreflightState("ready")
+}
+
+// Key queues check the binary without requiring a subscription login. The
+// mapped key is resolved afresh at claim time, before starting any work.
+func (qr *queueRunner) preflightAgent(ctx context.Context, a adapter.Adapter) error {
+	if qr.q.Auth == "api_key" {
+		if p, ok := a.(interface{ PreflightHosted(context.Context) error }); ok {
+			return p.PreflightHosted(ctx)
+		}
+		return &adapter.APIAuthError{Because: "this adapter cannot check API authentication"}
+	}
+	return a.Preflight(ctx)
 }

@@ -84,6 +84,9 @@ func (qr *queueRunner) resolveSecrets() (map[string]string, error) {
 	if src == nil {
 		return nil, errors.New("this Rein was started with no keychain reader, so a scoped queue's secrets cannot be read")
 	}
+	if qr.q.Auth == "api_key" && src.Name() != "os" {
+		return nil, errors.New("auth api_key requires the OS keychain backend; file secrets are not supported")
+	}
 	env := make(map[string]string, len(refs))
 	var problems []string
 	for _, ref := range refs {

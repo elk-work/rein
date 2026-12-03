@@ -245,7 +245,7 @@ func (u *Usage) Add(u2 Usage) {
 // Empty reports whether anything was actually spent.
 func (u *Usage) Empty() bool {
 	return u == nil || (u.InputTokens == 0 && u.OutputTokens == 0 &&
-		u.CacheReadTokens == 0 && u.CacheWriteTokens == 0 && u.ReasoningTokens == 0)
+		u.CacheReadTokens == 0 && u.CacheWriteTokens == 0 && u.ReasoningTokens == 0 && u.CostUSD == 0)
 }
 
 func (u *Usage) put(args map[string]any) {

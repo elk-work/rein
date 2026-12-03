@@ -160,10 +160,11 @@ type PermissionResponse struct {
 
 // Usage is a token increment.
 type Usage struct {
-	InputTokens      int64 `json:"input_tokens"`
-	OutputTokens     int64 `json:"output_tokens"`
-	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
+	CostUSD          float64 `json:"cost_usd,omitempty"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64   `json:"cache_write_tokens,omitempty"`
 	// ReasoningTokens is thinking the provider counts apart from OutputTokens.
 	// Only a provider that reports it that way sets it: Claude and Codex fold
 	// thinking into output, so counting it here would bill it twice.
@@ -173,6 +174,7 @@ type Usage struct {
 
 // Add accumulates u2 into u.
 func (u *Usage) Add(u2 Usage) {
+	u.CostUSD += u2.CostUSD
 	u.InputTokens += u2.InputTokens
 	u.OutputTokens += u2.OutputTokens
 	u.CacheReadTokens += u2.CacheReadTokens

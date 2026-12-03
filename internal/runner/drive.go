@@ -34,6 +34,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	if qr.r.opts.Hosted {
 		qr.hostedDeadline = time.Now().Add(qr.r.opts.Config.Hosted.RunCap())
 	}
+	qr.sessionCosts = make(map[string]float64)
 	var fetchSecrets map[string]string
 	if qr.q.AgentKind == checkadapter.Kind {
 		if c, err := checkadapter.ParsePacket(wo.Text); err == nil {
@@ -152,6 +153,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	spec := adapter.RunSpec{
 		RunID:                wo.RunID,
 		Hosted:               qr.r.opts.Hosted,
+		Auth:                 qr.q.Auth,
 		AgentKind:            qr.q.AgentKind,
 		Prompt:               wo.Text,
 		SystemPrompt:         runSystemPrompt(qr.q, cycle),
@@ -178,6 +180,9 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 
 	if qr.r.opts.Hosted {
 		spec.Timeouts.Total = qr.r.opts.Config.Hosted.RunCap()
+	}
+	if !spec.Hosted && qr.q.AgentKind == "claude" {
+		qr.log.Update(func(m *runlog.Meta) { m.Auth = orDefault(qr.q.Auth, "login") })
 	}
 	if cycle {
 		spec.MCPServers = nil
@@ -228,7 +233,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 			}
 		}
 	} else {
-		preflightErr = a.Preflight(ctx)
+		preflightErr = qr.preflightAgent(ctx, a)
 	}
 	if err := preflightErr; err != nil && errors.Is(err, adapter.ErrWorkOrder) {
 		qr.setPreflightState("ready")
@@ -869,6 +874,7 @@ func (qr *queueRunner) runSession(ctx context.Context, a adapter.Adapter, spec a
 				return sessionResult{done: true}, qr.submitStuck(ctx, wo, "The run hit the hosted run cap", fmt.Sprintf("hit the hosted run cap of %s", qr.r.opts.Config.Hosted.RunCap()), pending)
 			}
 		}
+		spec.CostBaseline = qr.sessionCosts[spec.ResumeID]
 		sess, err := a.Start(ctx, spec)
 		if err != nil && qr.r.opts.Hosted && !time.Now().Before(qr.hostedDeadline) {
 			return sessionResult{done: true}, qr.submitStuck(ctx, wo, "The run hit the hosted run cap", fmt.Sprintf("hit the hosted run cap of %s", qr.r.opts.Config.Hosted.RunCap()), pending)
@@ -1629,7 +1635,14 @@ func (qr *queueRunner) watch(ctx context.Context, sess adapter.Session, wo *elk.
 
 			case adapter.EventUsage:
 				if ev.Usage != nil {
+					if qr.q.Auth == "api_key" && ev.Usage.CostUSD > 0 {
+						if qr.sessionCosts == nil {
+							qr.sessionCosts = make(map[string]float64)
+						}
+						qr.sessionCosts[sess.ID()] += ev.Usage.CostUSD
+					}
 					pending.Add(elk.Usage{
+						CostUSD:          ev.Usage.CostUSD,
 						InputTokens:      ev.Usage.InputTokens,
 						OutputTokens:     ev.Usage.OutputTokens,
 						CacheReadTokens:  ev.Usage.CacheReadTokens,
@@ -1828,6 +1841,7 @@ func (qr *queueRunner) reportProgress(ctx context.Context, p elk.Progress, pendi
 		u := *pending
 		p.Usage = &u
 	}
+	p = redactStructured(qr, p)
 	res, err := qr.elk.ReportProgress(ctx, p)
 	if err != nil {
 		return err
@@ -2046,6 +2060,7 @@ func (qr *queueRunner) submit(ctx context.Context, wo *elk.WorkOrder, s elk.Subm
 		u := *pending
 		s.Usage = &u
 	}
+	s = redactStructured(qr, s)
 	res, err := qr.elk.SubmitDeliverable(ctx, s)
 	if refusal, refused := elk.PersonNextRefusal(err); refused && s.PersonNext != "" {
 		// Elk refused the outcome the agent named because the deliverable

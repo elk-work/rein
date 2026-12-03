@@ -169,6 +169,7 @@ type Session interface {
 // builds it from the Elk packet plus the worktree it just created.
 type RunSpec struct {
 	// Hosted is fixed by the runner config, never by the packet.
+	Auth      string // local queue choice, never supplied by a work packet
 	Hosted    bool
 	AgentKind string
 	// RunID is Elk's action_run id. Adapters use it for logging and for
@@ -225,6 +226,8 @@ type RunSpec struct {
 	// ResumeID continues a prior session instead of starting a new one.
 	// Requires [CapResume].
 	ResumeID string
+	// CostBaseline is already reported cumulative cost for ResumeID.
+	CostBaseline float64
 
 	// MCPServers are the MCP servers to expose to the session, by the vendor's
 	// own configuration shape, opaque here. Requires [CapMCP].
@@ -347,6 +350,20 @@ func (s RunSpec) InheritedEnv() []string {
 // the top of Start. InheritedEnv already drops such variables from what the
 // daemon passes down; Env is the one door left, so it is checked here.
 func (s RunSpec) CheckPlanEnv() error {
+	if !s.Hosted && s.Auth == "api_key" {
+		if s.AgentKind != "claude" {
+			return &APIAuthError{Because: "local API authentication requires a Claude queue"}
+		}
+		for _, name := range secretenv.MeteredIn(s.Env) {
+			if name != "ANTHROPIC_API_KEY" {
+				return &APIAuthError{Because: "the run environment sets forbidden " + name}
+			}
+		}
+		if strings.TrimSpace(s.Env["ANTHROPIC_API_KEY"]) == "" {
+			return &APIAuthError{Because: "ANTHROPIC_API_KEY is required from the queue secrets map"}
+		}
+		return nil
+	}
 	if s.Hosted {
 		if s.AgentKind != "claude" && s.AgentKind != "codex" {
 			return &APIAuthError{Because: "hosted mode requires Claude Code or Codex"}

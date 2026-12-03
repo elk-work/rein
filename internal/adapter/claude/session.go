@@ -413,7 +413,14 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 		// spending on the account it should never have used (planauth.go).
 		if s.dec.sawInit && !authChecked {
 			authChecked = true
-			if err := checkPlanInit(s.dec.apiKeySource, s.spec.Hosted); err != nil {
+			err := checkPlanInit(s.dec.apiKeySource, s.spec.Hosted || s.spec.Auth == "api_key")
+			if err == nil && s.spec.Auth == "api_key" && !s.spec.Hosted {
+				v, ok := parseVersion(s.dec.version)
+				if !ok || olderThan(v, [3]int{2, 1, 277}) {
+					err = &adapter.APIAuthError{Because: "local key billing requires Claude Code 2.1.277 or newer for resumed-session cost accounting"}
+				}
+			}
+			if err != nil {
 				s.mu.Lock()
 				s.authRefused = err
 				s.mu.Unlock()
@@ -1007,7 +1014,7 @@ func (s *Session) resumeChild() (io.ReadCloser, error) {
 	s.stdinMu.Lock()
 	s.stdin, s.stdinClosed = stdin, false
 	s.stdinMu.Unlock()
-	s.dec = &decoder{}
+	s.dec = &decoder{reportCost: s.spec.Auth == "api_key", costReported: s.dec.costReported}
 	s.modelActive = false
 	s.killed.Store(false)
 	s.initSeen.Store(false)
