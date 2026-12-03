@@ -162,7 +162,7 @@ Two deliberate differences from Loom:
   `docs/rein.md` §2), so the matcher has to cope with a name it has never
   seen — and the honest answer to one is a refusal.
 - **Rein manifests declare platforms.** Loom is Unix-only by construction;
-  Rein's Phase 1 is a Windows box. An empty platform list supports nothing.
+  Rein runs on Windows too. An empty platform list supports nothing.
 
 `Satisfies` takes `[]string` rather than `[]Capability` for exactly that
 reason: the point is to catch a name this build has never heard of.
