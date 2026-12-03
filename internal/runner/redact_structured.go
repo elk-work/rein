@@ -3,6 +3,8 @@ package runner
 import (
 	"bytes"
 	"encoding/json"
+
+	"github.com/elk-work/rein/internal/elk"
 	"github.com/elk-work/rein/internal/secretenv"
 )
 
@@ -53,6 +55,31 @@ func redactWith[T any](red *secretenv.Redactor, value T) T {
 	var out T
 	if json.Unmarshal(b, &out) != nil {
 		return zero
+	}
+	return out
+}
+
+// redactString passes s through each redactor in turn; nil ones are skipped.
+func redactString(s string, reds []*secretenv.Redactor) string {
+	for _, red := range reds {
+		s = red.String(s)
+	}
+	return s
+}
+
+// redactReading redacts a session reading with every redactor given. A
+// reading that cannot be redacted is reduced to its state, never sent raw:
+// [queueRunner.sessionReading] promises a reading, and the state alone
+// carries no secret.
+func redactReading(s *elk.SessionReading, reds []*secretenv.Redactor) *elk.SessionReading {
+	if s == nil {
+		return nil
+	}
+	out := s
+	for _, red := range reds {
+		if out = redactWith(red, out); out == nil {
+			return &elk.SessionReading{State: s.State}
+		}
 	}
 	return out
 }

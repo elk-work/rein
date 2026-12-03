@@ -12,6 +12,7 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/control"
 	"github.com/elk-work/rein/internal/runlog"
+	"github.com/elk-work/rein/internal/secretenv"
 )
 
 // AttachApprovalGrace is how long a permission request waits for the attached
@@ -38,6 +39,11 @@ type liveSession struct {
 	manifest  adapter.Manifest
 	log       *runlog.Writer
 	logf      func(string, ...any)
+	// redact is the redactor of the run this session belongs to. A queue
+	// driving runs in parallel, or a run back from Elk's review, has a
+	// session whose secrets are not the queue's own: whatever reads this
+	// session for a report redacts with this, never the queue's.
+	redact *secretenv.Redactor
 
 	// onRelease folds one attachment's totals into the run's, so the
 	// deliverable can say a person took part without the run loop having to

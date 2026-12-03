@@ -12,6 +12,7 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/elk"
 	"github.com/elk-work/rein/internal/runlog"
+	"github.com/elk-work/rein/internal/secretenv"
 )
 
 // Fleet telemetry: what this machine looks like, and what the session on each
@@ -453,9 +454,14 @@ func (qr *queueRunner) beatDue(d time.Duration) bool {
 // It is never nil and always carries a state, because "there is no session" is
 // itself the answer a fleet page needs — a queue that reported nothing would be
 // indistinguishable from a queue whose runner is not running.
+//
+// Everything it returns passes through the queue's own redactor and, when it
+// describes a run another runner drives (a parallel fork, a run back from
+// Elk's review), through that run's redactor too: each run's secrets are its
+// own, and the queue's redactor does not know them.
 func (qr *queueRunner) sessionReading() (reading *elk.SessionReading) {
-	red := qr.redact.Load()
-	defer func() { reading = redactWith(red, reading) }()
+	reds := []*secretenv.Redactor{qr.redact.Load()}
+	defer func() { reading = redactReading(reading, reds) }()
 	qr.telMu.Lock()
 	tel := qr.tel
 	qr.telMu.Unlock()
@@ -469,6 +475,7 @@ func (qr *queueRunner) sessionReading() (reading *elk.SessionReading) {
 		beside.telMu.Lock()
 		run := beside.tel
 		beside.telMu.Unlock()
+		reds = append(reds, beside.redact.Load())
 		tel.runID, tel.started, tel.tokens, tel.asked = run.runID, run.started, run.tokens, run.asked
 	} else if qr.parallel > 1 {
 		// Nothing in its first session, but a run Elk's review sent back may
@@ -477,6 +484,7 @@ func (qr *queueRunner) sessionReading() (reading *elk.SessionReading) {
 		if l := qr.r.sessions.byQueue(qr.r.opts.Config.QueueLabel(qr.q)); l != nil {
 			if fork := qr.reviewFork(l.runID); fork != nil {
 				beside = fork
+				reds = append(reds, fork.redact.Load())
 				fork.telMu.Lock()
 				run := fork.tel
 				fork.telMu.Unlock()
@@ -538,12 +546,17 @@ func (qr *queueRunner) sessionReading() (reading *elk.SessionReading) {
 		qr.putModels(s)
 		return s
 	}
+	reds = append(reds, live.redact)
 	if state, ok := live.state(); ok {
 		s.State = string(state)
 	}
 	fillSessionTelemetry(s, live.sess)
 	qr.fillHeadroom(s, live.sess)
 	if s.Model != "" {
+		// The cached name outlives the session and its redactor, and is
+		// reported on idle beats after both are gone: redact it before
+		// keeping it, with the redactors that know this run's secrets.
+		s.Model = redactString(s.Model, reds)
 		qr.telMu.Lock()
 		qr.tel.model = s.Model
 		qr.telMu.Unlock()

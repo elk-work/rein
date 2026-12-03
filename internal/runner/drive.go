@@ -914,6 +914,7 @@ func (qr *queueRunner) runSession(ctx context.Context, a adapter.Adapter, spec a
 			direction: firstLine(wo.Direction), started: time.Now(),
 			sess: sess, manifest: a.Manifest(), log: qr.log,
 			logf:      qr.logf,
+			redact:    qr.redact.Load(),
 			onRelease: qr.noteHuman,
 			asks:      asks,
 			onAttach:  func() error { return asks.retract(ctx, true) },

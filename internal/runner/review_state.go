@@ -64,9 +64,12 @@ func (qr *queueRunner) saveReview(c reviewCont) error {
 		case string:
 			return qr.redactString(x)
 		case map[string]any:
+			// Keys too: SessionCosts is keyed by the vendor's session id.
+			out := make(map[string]any, len(x))
 			for k, v := range x {
-				x[k] = redact(v)
+				out[qr.redactString(k)] = redact(v)
 			}
+			return out
 		case []any:
 			for i, v := range x {
 				x[i] = redact(v)
