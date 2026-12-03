@@ -50,6 +50,24 @@ Claude reports, as increments across turns. Interrupted runs may end before
 Claude supplies a final cost; this is reported usage, not a billing invoice.
 Mapped values pass through Rein's redactors before logs or reports are written.
 
+**What can read the key.** Claude Code takes the key from its environment, and
+like every variable in the queue's secrets map it is in the environment of what
+the agent runs: its shell commands, the repository's build and test scripts and
+hooks, and stdio MCP servers. A command the agent is told to run, by a task or
+by a hostile repository, can read it. Use a key you can revoke, give the queue
+only the repositories you trust, and set a spending limit on the key in the
+Anthropic Console. Redaction keeps the key out of what Rein writes and sends;
+it cannot stop a program that already has it.
+
+**Repository settings that are refused.** On an API-key queue, Rein refuses to
+start a run whose repository `.claude/settings.json` (or loaded local
+settings) has an `env` block setting a variable that could send the key or its
+traffic away from Anthropic: any `ANTHROPIC_*` or `CLAUDE_CODE_*` name, any
+`NODE_*` name, any `*_PROXY` or `*_CA_CERTS` name, `SSL_CERT_FILE` or
+`SSL_CERT_DIR`. Your own `~/.claude/settings.json` is yours and is not
+judged. The Elk app cannot add `ANTHROPIC_*` or `CLAUDE_CODE_*` variables to
+an API-key queue either; only `config.toml` on this machine can.
+
 To return to subscription login, set `auth = "login"` (or remove `auth`) and
 remove the `ANTHROPIC_API_KEY` mapping. Existing queues with no auth setting keep
 their behavior. The new `api_key` choice supports local Claude queues only;

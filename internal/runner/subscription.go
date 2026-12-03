@@ -121,11 +121,17 @@ func (qr *queueRunner) subscriptionPath() string {
 	if dir == "" {
 		return ""
 	}
-	label := qr.r.opts.Config.QueueLabel(qr.q)
-	if qr.q.Auth == "api_key" {
-		label += "/api_key" // subscription holds must not carry into key billing
+	return subscriptionFile(dir, SubscriptionKey(qr.r.opts.Config.QueueLabel(qr.q), qr.q.Auth))
+}
+
+// SubscriptionKey is the name a queue's subscription state is kept under. A
+// key queue keeps its own, so a hold from the plan login never carries into
+// key billing, nor the other way round.
+func SubscriptionKey(queueLabel, auth string) string {
+	if auth == "api_key" {
+		return queueLabel + "/api_key"
 	}
-	return subscriptionFile(dir, label)
+	return queueLabel
 }
 
 func readPersisted(path string) (persistedSubscription, bool) {
@@ -247,7 +253,9 @@ func (qr *queueRunner) saveSubscription(p persistedSubscription) {
 // and the end of a run can both hand in the same session's reading, and a
 // headroom read can race a run's own events.
 func (qr *queueRunner) absorbRateLimit(rl *adapter.RateLimit) {
-	if rl == nil {
+	// A key queue has no subscription window: an API rate limit is not a
+	// spent plan, and must not hold the queue or tell Elk it is exhausted.
+	if rl == nil || qr.q.Auth == "api_key" {
 		return
 	}
 	now := time.Now()

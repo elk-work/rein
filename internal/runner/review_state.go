@@ -122,7 +122,8 @@ func (qr *queueRunner) resumeReviews(ctx context.Context) {
 			continue
 		}
 		if orDefault(p.Auth, "login") != orDefault(qr.q.Auth, "login") {
-			qr.logf("pending review requires its original authentication mode")
+			qr.logf("run %s: pending review needs its original authentication (%s); this queue now uses %s",
+				p.WorkOrder.RunID, orDefault(p.Auth, "login"), orDefault(qr.q.Auth, "login"))
 			continue
 		}
 		if p.AgentKind != qr.q.AgentKind {

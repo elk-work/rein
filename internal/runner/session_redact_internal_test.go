@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/elk"
 	"github.com/elk-work/rein/internal/runlog"
 	"github.com/elk-work/rein/internal/secretenv"
@@ -134,5 +135,53 @@ func TestRedactStructuredKeepsEveryField(t *testing.T) {
 	u := elk.Usage{CostUSD: 0.125, InputTokens: 3}
 	if got := redactWith(red, u); got != u {
 		t.Fatalf("round trip changed usage: %+v", got)
+	}
+}
+
+// The app cannot give a key queue a variable that steers where Claude Code
+// sends its requests; config.toml on the machine still can, and the person's
+// own key mapping is kept.
+func TestApplyElkSettingsKeepsAuthSteeringOffKeyQueues(t *testing.T) {
+	cfg := settingsCfg(config.Queue{Auth: "api_key", Secrets: map[string]string{"ANTHROPIC_API_KEY": "my-key/rein"}})
+	next, _, err := ApplyElkSettings(cfg, "Elk Scout", "mac-claude",
+		elk.WorkerSettings{Secrets: []string{"ANTHROPIC_BASE_URL", "claude_code_use_bedrock", "POSTHOG_API_KEY"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, _ := next.QueueIn("Elk Scout", "mac-claude")
+	if _, ok := q.Secrets["ANTHROPIC_BASE_URL"]; ok {
+		t.Error("the app gave a key queue ANTHROPIC_BASE_URL")
+	}
+	if _, ok := q.Secrets["claude_code_use_bedrock"]; ok {
+		t.Error("the app gave a key queue a Claude Code switch")
+	}
+	if q.Secrets["POSTHOG_API_KEY"] == "" || q.Secrets["ANTHROPIC_API_KEY"] != "my-key/rein" {
+		t.Errorf("secrets = %v", q.Secrets)
+	}
+
+	login := settingsCfg(config.Queue{})
+	next, _, err = ApplyElkSettings(login, "Elk Scout", "mac-claude",
+		elk.WorkerSettings{Secrets: []string{"ANTHROPIC_BASE_URL"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q, _ := next.QueueIn("Elk Scout", "mac-claude"); q.Secrets["ANTHROPIC_BASE_URL"] == "" {
+		t.Error("login queues changed: the app's choice was dropped")
+	}
+}
+
+// A key queue has no plan window: an API rate limit must not hold it.
+func TestKeyQueueTakesNoSubscriptionHold(t *testing.T) {
+	r := testRunner(fullMachine())
+	qr := testQueueRunner(r)
+	qr.q.Auth = "api_key"
+	qr.absorbRateLimit(&adapter.RateLimit{Status: "rejected", Exhausted: true, ExhaustedUntil: time.Now().Add(time.Hour), ResetsAt: time.Now().Add(time.Hour), SampledAt: time.Now()})
+	if _, _, held := qr.holding(); held {
+		t.Fatal("a key queue took a subscription hold")
+	}
+	qr.q.Auth = ""
+	qr.absorbRateLimit(&adapter.RateLimit{Status: "rejected", Exhausted: true, ExhaustedUntil: time.Now().Add(time.Hour), ResetsAt: time.Now().Add(time.Hour), SampledAt: time.Now()})
+	if _, _, held := qr.holding(); !held {
+		t.Fatal("a login queue no longer takes the hold its window says")
 	}
 }
