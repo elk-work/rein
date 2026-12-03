@@ -186,11 +186,25 @@ Three consequences worth expecting:
   the queue in Elk, else Rein's config.toml; README, "Model and effort, per
   queue"), passed as the thread's and turn's `model` and the turn's `effort` —
   but it is a visible difference for a queue that sets neither.
-- **Plan login only.** Right after `initialized`, before any thread, the
+- **Plan login by default.** Right after `initialized`, before any thread, the
   adapter calls `account/read` and stops the session unless `account.type` is
   `chatgpt` — an `apiKey` or `amazonBedrock` account, or none, fails with
   `adapter.ErrNotPlanAuth` (`planauth.go`). `Start` also refuses a spec whose
   `Env` carries `OPENAI_API_KEY` or `CODEX_API_KEY`.
+- **Or the person's own key** (`auth = "api_key"`, [auth.md](auth.md)). The
+  private home then has no `auth.json` link and the app server is started with
+  `cli_auth_credentials_store="ephemeral"`, so a key Codex stores is held in
+  memory and can never be written through to the developer's ChatGPT login.
+  The adapter logs in with `account/login/start` (`type: "apiKey"`), then
+  requires `account/read` to report `apiKey` (`adapter.ErrNotAPIAuth`
+  otherwise). The key is passed in that call only and left out of the app
+  server's environment, so the commands Codex runs do not inherit it.
+  Verified against 0.170.0 on 2026-12-03 with a synthetic key: login answers
+  `apiKey`, nothing written under the private home holds the key, and an
+  untrusted worktree's `.codex/config.toml` is not applied. `Start` still
+  refuses a repository config naming `openai_base_url`, `chatgpt_base_url`,
+  `model_provider` or `model_providers`, in case a later Codex applies it
+  (`apikey.go`). Hosted mode takes the same login path.
 - **The developer's hooks no longer fire** in a run. Same inheritance, same
   reasoning.
 - **Rein's threads are not in the developer's Codex history** and his are not

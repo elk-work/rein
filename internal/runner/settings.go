@@ -77,10 +77,10 @@ func ApplyElkSettings(cfg config.Config, workspace, queue string, s elk.WorkerSe
 			continue
 		}
 		// A queue on the person's own API key takes nothing from the app
-		// that could steer how Claude Code reaches Anthropic: a base URL or
-		// a Claude Code switch would send the key, or its spend, elsewhere.
-		// Only config.toml, written on this machine, may name those.
-		if q.Auth == "api_key" && steersClaudeAuth(name) {
+		// that could steer how its agent reaches the vendor: a base URL or
+		// a Claude Code or Codex switch would send the key, or its spend,
+		// elsewhere. Only config.toml, written on this machine, may name those.
+		if q.Auth == "api_key" && steersAuth(q.AgentKind, name) {
 			continue
 		}
 		if _, mine := secrets[name]; !mine {
@@ -295,9 +295,15 @@ func permissionOf(cfg config.Config, workspace, name string) string {
 	return q.PermissionModeOrDefault()
 }
 
-// steersClaudeAuth reports whether a variable name is one Claude Code reads
-// to decide where its requests and credentials go.
-func steersClaudeAuth(name string) bool {
+// steersAuth reports whether a variable name is one this kind of agent reads
+// to decide where its requests and credentials go: ANTHROPIC_* and
+// CLAUDE_CODE_* for Claude Code, OPENAI_* and CODEX_* for Codex.
+func steersAuth(kind, name string) bool {
 	u := strings.ToUpper(name)
-	return strings.HasPrefix(u, "ANTHROPIC_") || strings.HasPrefix(u, "CLAUDE_CODE_")
+	switch kind {
+	case "codex":
+		return strings.HasPrefix(u, "OPENAI_") || strings.HasPrefix(u, "CODEX_")
+	default:
+		return strings.HasPrefix(u, "ANTHROPIC_") || strings.HasPrefix(u, "CLAUDE_CODE_")
+	}
 }

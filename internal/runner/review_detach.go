@@ -209,7 +209,11 @@ func (qr *queueRunner) continueReview(ctx context.Context, c reviewCont) {
 	sessionID := c.sessionID
 	// The serve goroutine already logged this wait and gave the slot back.
 	announced := true
+	defer func() { qr.onCost = nil }()
 	for {
+		// Set again below for the length of one revision, until it is
+		// submitted and the checkpoint is saved at the top of this loop.
+		qr.onCost = nil
 		if !announced {
 			qr.logf("run %s: submitted; Elk is reviewing it. Waiting up to %s (round %d), with the slot given back",
 				c.wo.RunID, qr.reviewTimeout(), round)
@@ -333,6 +337,15 @@ func (qr *queueRunner) continueReview(ctx context.Context, c reviewCont) {
 		}
 		qr.trace.revision(round)
 		qr.logStatus = runlog.StatusInterrupted
+		// Elk receives a key run's cost as the revision goes. If Rein is
+		// killed outright partway through, the restart reruns this revision
+		// from the checkpoint and counts the session's cost from the map it
+		// finds there, so that map is saved again each time it grows. What
+		// is saved with it is the checkpoint as it stood before the revision
+		// began, verdict and all, so a restart still reruns the revision. It
+		// holds for every session the revision runs, the deliverable's
+		// follow-ups included.
+		qr.onCost = qr.saveCostsFor(c, verdict)
 		res, err := qr.runSession(ctx, c.a, spec, c.wo, c.wt, c.repo, c.pending)
 		if err != nil {
 			qr.logf("run %s: %v", c.wo.RunID, err)
@@ -361,5 +374,18 @@ func (qr *queueRunner) continueReview(ctx context.Context, c reviewCont) {
 		}
 		sentBack = agentAccount(res.out)
 		sessionID = res.sessionID
+	}
+}
+
+// saveCostsFor is the [queueRunner.onCost] of one revision: it saves the
+// review checkpoint as it stood before the revision began, with the verdict
+// that asked for it, so a restart reruns the revision; only the session cost
+// map is newer.
+func (qr *queueRunner) saveCostsFor(c reviewCont, verdict string) func() {
+	c.verdict = verdict
+	return func() {
+		if err := qr.saveReview(c); err != nil {
+			qr.logf("run %s: saving the review's reported cost: %v", c.wo.RunID, err)
+		}
 	}
 }

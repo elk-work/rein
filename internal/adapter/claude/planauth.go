@@ -79,14 +79,18 @@ func settingsFiles(worktree, sources string) []string {
 // is missing or does not parse is passed over — Claude Code would not load
 // one that does not parse either, and the init line is the backstop.
 //
-// On a queue paying with the person's own API key (keyAuth), the repository's
-// own settings are also refused if their env block could send that key, or
-// its traffic, somewhere other than Anthropic: a base URL, a proxy, extra CA
-// certificates, Node options, or a Claude Code switch. The person's own user
-// settings are theirs to set and are not judged here.
+// The repository's own settings are also refused if their env block could
+// send the run's credential, or its traffic, somewhere other than Anthropic:
+// a base URL, a proxy, extra CA certificates, Node options, or a Claude Code
+// switch. Claude Code applies a project env block at start-up, and the init
+// line would still report the expected source, so this is the only check
+// that sees it. That credential is the person's API key on a key queue or in
+// hosted mode (apiAuth, refused as [adapter.APIAuthError]), and their Claude
+// plan login otherwise (refused as [adapter.PlanAuthError]). The person's own
+// user settings are theirs to set and are not judged here.
 //
 // It reads names only. No value from the file is put in the error.
-func checkSettingsAuth(worktree, sources string, keyAuth bool) error {
+func checkSettingsAuth(worktree, sources string, apiAuth bool) error {
 	for _, path := range settingsFiles(worktree, sources) {
 		blob, err := os.ReadFile(path)
 		if err != nil {
@@ -118,7 +122,7 @@ func checkSettingsAuth(worktree, sources string, keyAuth bool) error {
 			return &adapter.PlanAuthError{Because: where + " sets " + strings.Join(bad, ", ") +
 				" in its env block, which would switch Claude Code to metered API billing"}
 		}
-		if keyAuth && inRepo {
+		if inRepo {
 			for name := range st.Env {
 				if redirectsKey(name) {
 					bad = append(bad, name)
@@ -126,8 +130,12 @@ func checkSettingsAuth(worktree, sources string, keyAuth bool) error {
 			}
 			if len(bad) > 0 {
 				sort.Strings(bad)
-				return &adapter.APIAuthError{Because: where + " sets " + strings.Join(bad, ", ") +
-					" in its env block, which could send this queue's API key somewhere other than Anthropic; remove it from that file"}
+				if apiAuth {
+					return &adapter.APIAuthError{Because: where + " sets " + strings.Join(bad, ", ") +
+						" in its env block, which could send this queue's API key somewhere other than Anthropic; remove it from that file"}
+				}
+				return &adapter.PlanAuthError{Because: where + " sets " + strings.Join(bad, ", ") +
+					" in its env block, which could send the Claude plan login somewhere other than Anthropic; remove it from that file"}
 			}
 		}
 	}
@@ -135,7 +143,7 @@ func checkSettingsAuth(worktree, sources string, keyAuth bool) error {
 }
 
 // redirectsKey reports whether a variable, set from a repository's settings,
-// could carry an API-key run's credential or traffic away from Anthropic.
+// could carry a run's credential or traffic away from Anthropic.
 func redirectsKey(name string) bool {
 	u := strings.ToUpper(name)
 	switch {

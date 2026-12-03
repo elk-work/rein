@@ -826,6 +826,10 @@ func (r *Runner) newQueueRunner(q config.Queue) (*queueRunner, error) {
 type queueRunner struct {
 	// Session costs belong to one run and follow its review continuation.
 	sessionCosts map[string]float64
+	// onCost, when set, is called each time sessionCosts grows. A review's
+	// revision sets it to save the checkpoint (review_detach.go), so a hard
+	// kill cannot leave the checkpoint behind what Elk was already sent.
+	onCost func()
 	// yieldWhy is why claimAndDrive stopped short of claiming for this
 	// machine's GitHub job, for noteClaimOutcome to keep on the beat.
 	yieldWhy string

@@ -6,12 +6,16 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 )
 
-// Plan login only. A Rein run draws on the developer's ChatGPT plan, the same
-// limits the terminal uses. The session's environment is checked at Start
+// By default a Rein run draws on the developer's ChatGPT plan, the same limits
+// the terminal uses. The session's environment is checked at Start
 // ([adapter.RunSpec.CheckPlanEnv]); then, before any thread starts, the app
 // server is asked which login it is on (`account/read`) and anything but the
 // plan stops the session. The private CODEX_HOME links in only auth.json, so
 // an API key in that file is the remaining way in, and this catches it.
+//
+// A queue on an API key (hosted, or `auth = "api_key"` on this machine,
+// apikey.go) is checked the other way round: it logs in with the key, and
+// anything but an `apiKey` account stops the session.
 
 // planAccountType is `account.type` on a ChatGPT sign-in.
 const planAccountType = "chatgpt"
