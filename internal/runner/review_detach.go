@@ -340,7 +340,8 @@ func (qr *queueRunner) continueReview(ctx context.Context, c reviewCont) {
 		// Elk receives a key run's cost as the revision goes. If Rein is
 		// killed outright partway through, the restart reruns this revision
 		// from the checkpoint and counts the session's cost from the map it
-		// finds there, so that map is saved again each time it grows. What
+		// finds there, so that map is saved again each time Elk accepts
+		// usage that carried cost. What
 		// is saved with it is the checkpoint as it stood before the revision
 		// began, verdict and all, so a restart still reruns the revision. It
 		// holds for every session the revision runs, the deliverable's

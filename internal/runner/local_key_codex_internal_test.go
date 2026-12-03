@@ -52,16 +52,26 @@ func containsKey(b []byte, key string) bool {
 	return ok
 }
 
-// A revision saves the review checkpoint each time its cost grows, so a hard
-// kill partway through cannot restore an older map and count again what Elk
-// already received (ark:rein#202). The checkpoint keeps the verdict, so the
-// restart still reruns the revision.
+// A revision saves the review checkpoint each time Elk accepts usage that
+// carried cost, so a hard kill partway through restores the map Elk has: it
+// neither counts again what Elk received nor drops what it did not
+// (ark:rein#202). The checkpoint keeps the verdict, so the restart still
+// reruns the revision.
 func TestRevisionCostIsCheckpointedAsItGrows(t *testing.T) {
 	dir := t.TempDir()
 	qr := &queueRunner{q: config.Queue{Auth: "api_key"}, sessionCosts: map[string]float64{"s1": 0.25}, r: &Runner{opts: Options{StateDir: dir}}}
 	c := reviewCont{round: 1, wo: &elk.WorkOrder{RunID: "run-cost"}, sessionID: "s1"}
 	qr.onCost = qr.saveCostsFor(c, "please fix the tests")
+	pending := &elk.Usage{}
 	qr.addSessionCost("s1", 0.5)
+	pending.Add(elk.Usage{CostUSD: 0.5})
+	if _, err := os.Stat(reviewFile(dir, "run-cost")); !os.IsNotExist(err) {
+		t.Fatal("checkpoint saved ahead of what Elk received")
+	}
+	qr.usageSent(pending)
+	if !pending.Empty() {
+		t.Fatal("pending not emptied")
+	}
 
 	b, err := os.ReadFile(reviewFile(dir, "run-cost"))
 	if err != nil {

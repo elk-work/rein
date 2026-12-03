@@ -1780,17 +1780,24 @@ func (qr *queueRunner) statusLine(out watchOutcome) string {
 		out.events, len(out.tools), out.tools[len(out.tools)-1])
 }
 
-// provider guesses the provider from a model id, because Elk requires one and
-// an adapter reports only the model. A wrong guess is visible in Elk's own
-// pricing; a missing one silently drops the whole usage record.
-// addSessionCost records cost a session reported, which Elk is about to be
-// sent, and tells whoever is keeping a checkpoint of it ([queueRunner.onCost]).
+// addSessionCost records cost a session reported. It goes into pending in
+// the same step, so once pending is sent, the map is exactly what Elk has.
 func (qr *queueRunner) addSessionCost(sessionID string, cost float64) {
 	if qr.sessionCosts == nil {
 		qr.sessionCosts = make(map[string]float64)
 	}
 	qr.sessionCosts[sessionID] += cost
-	if qr.onCost != nil {
+}
+
+// usageSent empties pending once Elk has accepted it. When what was sent
+// carried cost, whoever keeps a checkpoint of the session costs
+// ([queueRunner.onCost]) saves it now: the map then matches what Elk
+// received, neither behind it (counted twice after a restart) nor ahead of
+// it (never counted).
+func (qr *queueRunner) usageSent(pending *elk.Usage) {
+	cost := pending.CostUSD > 0
+	*pending = elk.Usage{}
+	if cost && qr.onCost != nil {
 		qr.onCost()
 	}
 }
@@ -1812,6 +1819,9 @@ func (qr *queueRunner) billing() string {
 	return ""
 }
 
+// provider guesses the provider from a model id, because Elk requires one and
+// an adapter reports only the model. A wrong guess is visible in Elk's own
+// pricing; a missing one silently drops the whole usage record.
 func (qr *queueRunner) provider(model string) string {
 	m := strings.ToLower(model)
 	switch {
@@ -1878,7 +1888,7 @@ func (qr *queueRunner) reportProgress(ctx context.Context, p elk.Progress, pendi
 	qr.holdComments(res.Text)
 	qr.log.Runner(runlog.KindReport, "report_progress %s: %s", p.Kind, firstLine(p.Body))
 	if p.Usage != nil {
-		*pending = elk.Usage{}
+		qr.usageSent(pending)
 	}
 	return nil
 }
@@ -2129,7 +2139,7 @@ func (qr *queueRunner) submit(ctx context.Context, wo *elk.WorkOrder, s elk.Subm
 		}
 		return res, errors.New("hosted run refused or failed: " + s.Title)
 	}
-	*pending = elk.Usage{}
+	qr.usageSent(pending)
 	qr.logf("run %s: submitted %s", wo.RunID, res.Status)
 	qr.log.Runner(runlog.KindSubmit, "submitted %s — %s", res.Status, firstLine(s.Title))
 	return res, nil

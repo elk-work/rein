@@ -164,7 +164,7 @@ func (qr *queueRunner) handBackAs(ctx context.Context, runID, branch, title, wha
 		return err
 	}
 	if err == nil && usage != nil {
-		*pending = elk.Usage{}
+		qr.usageSent(pending)
 	}
 
 	body := "## " + title + "\n\n" + what + " It did not finish and it did not fail. " +
