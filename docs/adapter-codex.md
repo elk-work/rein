@@ -202,9 +202,11 @@ Three consequences worth expecting:
   Verified against 0.170.0 on 2026-12-03 with a synthetic key: login answers
   `apiKey`, nothing written under the private home holds the key, and an
   untrusted worktree's `.codex/config.toml` is not applied. `Start` still
-  refuses a repository config naming `openai_base_url`, `chatgpt_base_url`,
-  `model_provider` or `model_providers`, in case a later Codex applies it
-  (`apikey.go`). Hosted mode takes the same login path.
+  refuses, on every queue, a repository config naming `openai_base_url`,
+  `chatgpt_base_url`, `model_provider` or `model_providers`, or one it cannot
+  parse, in case a later Codex applies it (`apikey.go`). The run's private
+  `CODEX_HOME` always wins over a queue's own mapping of that name. Hosted
+  mode takes the same login path.
 - **The developer's hooks no longer fire** in a run. Same inheritance, same
   reasoning.
 - **Rein's threads are not in the developer's Codex history** and his are not

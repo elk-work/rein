@@ -2,6 +2,8 @@ package claude
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -92,20 +94,27 @@ func settingsFiles(worktree, sources string) []string {
 // It reads names only. No value from the file is put in the error.
 func checkSettingsAuth(worktree, sources string, apiAuth bool) error {
 	for _, path := range settingsFiles(worktree, sources) {
-		blob, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var st struct {
-			APIKeyHelper string         `json:"apiKeyHelper"`
-			Env          map[string]any `json:"env"`
-		}
-		if json.Unmarshal(blob, &st) != nil {
-			continue
-		}
 		where, inRepo := path, false
 		if rel, err := filepath.Rel(worktree, path); err == nil && !strings.HasPrefix(rel, "..") {
 			where, inRepo = filepath.ToSlash(rel)+" in the repository", true
+		}
+		blob, err := os.ReadFile(path)
+		if err != nil {
+			if inRepo && !errors.Is(err, fs.ErrNotExist) {
+				return settingsRefusal(apiAuth, where+" cannot be read, so Rein cannot check what it sets; nothing was run")
+			}
+			continue
+		}
+		st, ok := parseSettings(blob)
+		if !ok {
+			// Claude Code's parser and Go's differ at the edges. A
+			// repository's file Rein cannot read is refused, never passed:
+			// passing it would let a file Claude Code still loads skip
+			// every check below. The person's own files are passed over.
+			if inRepo {
+				return settingsRefusal(apiAuth, where+" is not JSON Rein can check; fix the file")
+			}
+			continue
 		}
 		if strings.TrimSpace(st.APIKeyHelper) != "" {
 			return &adapter.PlanAuthError{Because: where + " sets apiKeyHelper, which makes Claude Code " +
@@ -140,6 +149,45 @@ func checkSettingsAuth(worktree, sources string, apiAuth bool) error {
 		}
 	}
 	return nil
+}
+
+// claudeSettings is what checkSettingsAuth reads from a settings file.
+type claudeSettings struct {
+	APIKeyHelper string
+	Env          map[string]json.RawMessage
+}
+
+// parseSettings reads the two keys Claude Code acts on, by their exact names
+// as Claude Code's own JSON parser reads them. Go's struct decoding matches
+// field names regardless of case, so `"Env": null` after a real `"env"`
+// block would empty it; reading into a map does not. Values stay raw, so a
+// number Go cannot hold does not fail the whole file.
+func parseSettings(blob []byte) (claudeSettings, bool) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(blob, &top) != nil {
+		return claudeSettings{}, false
+	}
+	var st claudeSettings
+	if raw, ok := top["apiKeyHelper"]; ok && string(raw) != "null" {
+		if json.Unmarshal(raw, &st.APIKeyHelper) != nil {
+			st.APIKeyHelper = "(not a string)"
+		}
+	}
+	if raw, ok := top["env"]; ok && string(raw) != "null" {
+		if json.Unmarshal(raw, &st.Env) != nil {
+			return claudeSettings{}, false
+		}
+	}
+	return st, true
+}
+
+// settingsRefusal is the refusal for a repository settings file Rein cannot
+// check, in the queue's own terms.
+func settingsRefusal(apiAuth bool, why string) error {
+	if apiAuth {
+		return &adapter.APIAuthError{Because: why}
+	}
+	return &adapter.PlanAuthError{Because: why}
 }
 
 // redirectsKey reports whether a variable, set from a repository's settings,

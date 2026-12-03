@@ -1,6 +1,8 @@
 package codex
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,7 +21,8 @@ import (
 // call, over stdin, into a run-private CODEX_HOME that has no auth.json and an
 // in-memory credential store (`cli_auth_credentials_store="ephemeral"`). It is
 // not put in the app server's environment, so the shell commands, scripts and
-// MCP servers the agent starts do not inherit it either.
+// MCP servers the agent starts do not inherit it either. And CODEX_HOME is
+// always the run's own: a queue cannot map it back to the real home.
 
 // processEnv is the Env the app server process is started with. On a local
 // key queue the key itself is left out: Codex gets it through the login call,
@@ -39,28 +42,40 @@ func processEnv(spec adapter.RunSpec) map[string]string {
 	return out
 }
 
-// checkRepoConfig refuses a key run whose repository carries a Codex project
+// checkRepoConfig refuses a run whose repository carries a Codex project
 // config that names where model requests go: a base URL or a model provider.
+// On a key run (local or hosted) those requests carry the person's API key;
+// on a login run, their ChatGPT plan login.
 //
 // Codex 0.170 does not load a project's .codex/config.toml in a directory it
 // does not trust, and a run's private CODEX_HOME trusts none. This is the
 // second lock, so that a later Codex that changed that cannot be pointed by a
-// repository at a host that would receive the person's key. A config that
-// does not parse is passed over; Codex would not load it either.
+// repository at a host that would receive the credential. So it fails
+// closed: a file that is there but cannot be read or parsed is refused, since
+// Codex's own TOML parser may still accept it.
 //
 // It reads names only. No value from the file is put in the error.
-func checkRepoConfig(worktree string) error {
+func checkRepoConfig(worktree string, apiAuth bool) error {
 	if worktree == "" {
 		return nil
 	}
-	rel := filepath.Join(".codex", "config.toml")
-	blob, err := os.ReadFile(filepath.Join(worktree, rel))
-	if err != nil {
+	rel := filepath.ToSlash(filepath.Join(".codex", "config.toml"))
+	refuse := func(why string) error {
+		if apiAuth {
+			return &adapter.APIAuthError{Because: rel + " in the repository " + why}
+		}
+		return &adapter.PlanAuthError{Because: rel + " in the repository " + why}
+	}
+	blob, err := os.ReadFile(filepath.Join(worktree, ".codex", "config.toml"))
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	if err != nil {
+		return refuse("cannot be read, so Rein cannot check where it sends requests; nothing was run")
 	}
 	var cfg map[string]any
 	if _, err := toml.Decode(string(blob), &cfg); err != nil {
-		return nil
+		return refuse("is not TOML Rein can check; fix the file")
 	}
 	bad := map[string]bool{}
 	scan := func(table map[string]any, prefix string) {
@@ -86,8 +101,12 @@ func checkRepoConfig(worktree string) error {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	return &adapter.APIAuthError{Because: filepath.ToSlash(rel) + " in the repository sets " +
-		strings.Join(names, ", ") + ", which could send this queue's API key somewhere other than OpenAI; remove it from that file"}
+	credential := "the ChatGPT plan login"
+	if apiAuth {
+		credential = "this queue's API key"
+	}
+	return refuse("sets " + strings.Join(names, ", ") + ", which could send " + credential +
+		" somewhere other than OpenAI; remove it from that file")
 }
 
 // redirectsKey reports whether a Codex config key decides which host model

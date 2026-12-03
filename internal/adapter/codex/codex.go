@@ -194,10 +194,8 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err := spec.CheckPlanEnv(); err != nil {
 		return nil, err
 	}
-	if spec.LocalKey() {
-		if err := checkRepoConfig(spec.WorktreeDir); err != nil {
-			return nil, err
-		}
+	if err := checkRepoConfig(spec.WorktreeDir, spec.APIKeyAuth()); err != nil {
+		return nil, err
 	}
 	connectorURL := ""
 	if spec.WranglerConnectorAccount != "" {
@@ -316,7 +314,10 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 	}
 	cmd := exec.Command(a.binary, args...)
 	cmd.Dir = spec.WorktreeDir
-	cmd.Env = mergeEnv(spec.InheritedEnv(), mergeMaps(home.env(), processEnv(spec)))
+	// The private home is laid over the queue's own variables, never under:
+	// a mapped CODEX_HOME would put the run back in the real home, with the
+	// developer's config.toml and, on a key run, beside their auth.json.
+	cmd.Env = mergeEnv(spec.InheritedEnv(), mergeMaps(processEnv(spec), home.env()))
 
 	stdin, stdout, stderr, err := pipes(cmd)
 	if err != nil {

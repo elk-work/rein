@@ -101,10 +101,11 @@ run, on any queue, whose repository `.claude/settings.json` (or loaded local
 settings) has an `env` block setting a variable that could send its credential
 or traffic away from Anthropic: any `ANTHROPIC_*` or `CLAUDE_CODE_*` name, any
 `NODE_*` name, any `*_PROXY` or `*_CA_CERTS` name, `SSL_CERT_FILE` or
-`SSL_CERT_DIR`. On a Codex key queue it refuses a repository
-`.codex/config.toml` that sets `openai_base_url`, `chatgpt_base_url`,
-`model_provider` or `model_providers`, at the top level or in a profile. Your
-own `~/.claude/settings.json` is yours and is not judged. The Elk app cannot
+`SSL_CERT_DIR`. It refuses a Codex run, on any queue, whose repository
+`.codex/config.toml` sets `openai_base_url`, `chatgpt_base_url`,
+`model_provider` or `model_providers`, at the top level or in a profile. A
+repository settings file Rein cannot parse is refused too, rather than passed
+unchecked. Your own `~/.claude/settings.json` is yours and is not judged. The Elk app cannot
 add `ANTHROPIC_*` or `CLAUDE_CODE_*` variables to a Claude key queue, or
 `OPENAI_*` or `CODEX_*` variables to a Codex key queue; only `config.toml` on
 this machine can.

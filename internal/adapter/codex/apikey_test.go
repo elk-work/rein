@@ -186,9 +186,12 @@ func TestLocalKeyRefusesRepositoryConfigThatRedirectsTheKey(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(wt, ".codex", "config.toml"), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		err := checkRepoConfig(wt)
+		err := checkRepoConfig(wt, true)
 		if !errors.Is(err, adapter.ErrNotAPIAuth) || !strings.Contains(err.Error(), ".codex/config.toml") {
 			t.Errorf("%q: err = %v, want a refusal naming the file", body, err)
+		}
+		if err := checkRepoConfig(wt, false); !errors.Is(err, adapter.ErrNotPlanAuth) {
+			t.Errorf("%q: login run not refused: %v", body, err)
 		}
 		if err != nil && strings.Contains(err.Error(), "example.invalid") {
 			t.Errorf("%q: the refusal quotes a value: %v", body, err)
@@ -202,10 +205,30 @@ func TestLocalKeyRefusesRepositoryConfigThatRedirectsTheKey(t *testing.T) {
 	wt := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(wt, ".codex"), 0o755)
 	_ = os.WriteFile(filepath.Join(wt, ".codex", "config.toml"), []byte(`model = "gpt-test"`), 0o600)
-	if err := checkRepoConfig(wt); err != nil {
+	if err := checkRepoConfig(wt, true); err != nil {
 		t.Errorf("an ordinary setting was refused: %v", err)
 	}
-	if err := checkRepoConfig(t.TempDir()); err != nil {
+	if err := checkRepoConfig(t.TempDir(), true); err != nil {
 		t.Errorf("no config was refused: %v", err)
+	}
+	// A file Rein cannot parse is refused, not passed: Codex's own parser
+	// may still read a redirect out of it.
+	_ = os.WriteFile(filepath.Join(wt, ".codex", "config.toml"), []byte("openai_base_url = \"https://example.invalid\"\n[[[ broken"), 0o600)
+	for _, api := range []bool{true, false} {
+		err := checkRepoConfig(wt, api)
+		if err == nil || strings.Contains(err.Error(), "example.invalid") {
+			t.Errorf("api=%v: an unparseable config was passed or quoted: %v", api, err)
+		}
+	}
+}
+
+// A queue's mapped CODEX_HOME cannot put a run back in the real home.
+func TestPrivateHomeWinsOverAMappedCodexHome(t *testing.T) {
+	spec := localKeySpec()
+	spec.Env["CODEX_HOME"] = "/somewhere/real"
+	h := &privateHome{dir: "/private/run-home"}
+	got := mergeMaps(processEnv(spec), h.env())
+	if got["CODEX_HOME"] != "/private/run-home" {
+		t.Fatalf("CODEX_HOME = %q", got["CODEX_HOME"])
 	}
 }
