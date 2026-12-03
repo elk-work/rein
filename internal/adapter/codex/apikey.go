@@ -24,17 +24,19 @@ import (
 // MCP servers the agent starts do not inherit it either. And CODEX_HOME is
 // always the run's own: a queue cannot map it back to the real home.
 
-// processEnv is the Env the app server process is started with. On a local
-// key queue the key itself is left out: Codex gets it through the login call,
-// and nothing the agent runs should be able to read it from its environment.
-// Hosted mode is left as it was.
+// processEnv is the Env the app server process is started with. It never
+// carries CODEX_HOME, in any case: the run's private home is the only one
+// (on Windows a lowercase name is the same variable, and would otherwise
+// race the private home's). On a local key queue the key itself is left out
+// too: Codex gets it through the login call, and nothing the agent runs
+// should be able to read it from its environment. Hosted mode keeps its key.
 func processEnv(spec adapter.RunSpec) map[string]string {
-	if !spec.LocalKey() {
-		return spec.Env
-	}
 	out := make(map[string]string, len(spec.Env))
 	for k, v := range spec.Env {
-		if strings.EqualFold(k, "OPENAI_API_KEY") || strings.EqualFold(k, "CODEX_API_KEY") {
+		if strings.EqualFold(k, "CODEX_HOME") {
+			continue
+		}
+		if spec.LocalKey() && (strings.EqualFold(k, "OPENAI_API_KEY") || strings.EqualFold(k, "CODEX_API_KEY")) {
 			continue
 		}
 		out[k] = v

@@ -226,9 +226,17 @@ func TestLocalKeyRefusesRepositoryConfigThatRedirectsTheKey(t *testing.T) {
 func TestPrivateHomeWinsOverAMappedCodexHome(t *testing.T) {
 	spec := localKeySpec()
 	spec.Env["CODEX_HOME"] = "/somewhere/real"
+	spec.Env["codex_home"] = "/somewhere/real"
 	h := &privateHome{dir: "/private/run-home"}
 	got := mergeMaps(processEnv(spec), h.env())
-	if got["CODEX_HOME"] != "/private/run-home" {
-		t.Fatalf("CODEX_HOME = %q", got["CODEX_HOME"])
+	for k, v := range got {
+		if strings.EqualFold(k, "CODEX_HOME") && v != "/private/run-home" {
+			t.Fatalf("%s = %q", k, v)
+		}
+	}
+	login := baseSpec(adapter.PermissionFull)
+	login.Env = map[string]string{"Codex_Home": "/somewhere/real"}
+	if _, ok := processEnv(login)["Codex_Home"]; ok {
+		t.Fatal("a login queue kept a mapped CODEX_HOME")
 	}
 }
