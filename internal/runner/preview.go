@@ -27,14 +27,21 @@ import (
 // previewGetTimeout bounds each port's `GET /`.
 const previewGetTimeout = 2 * time.Second
 
-// scanPreview is the build's Preview port in dir, 0 for none.
-func scanPreview(ctx context.Context, dir string) int {
+// preview is a build's Preview: the port and the exact URL probed (literal
+// loopback address, never localhost); zero for none.
+type preview struct {
+	port int
+	url  string
+}
+
+// scanPreview is the build's Preview in dir.
+func scanPreview(ctx context.Context, dir string) preview {
 	if _, err := os.Stat(dir); err != nil {
-		return 0
+		return preview{}
 	}
 	procs, err := worktree.ProcessesIn(dir)
 	if err != nil {
-		return 0
+		return preview{}
 	}
 	self := os.Getpid()
 	pids := map[int]bool{}
@@ -45,10 +52,10 @@ func scanPreview(ctx context.Context, dir string) int {
 	}
 	ls, err := listeningOn(ctx, pids)
 	if err != nil {
-		return 0
+		return preview{}
 	}
-	port, _ := previewTarget(ctx, ls, getContentType)
-	return port
+	port, url := previewTarget(ctx, ls, getContentType)
+	return preview{port, url}
 }
 
 // listener is one TCP socket a build's process listens on: the process, the

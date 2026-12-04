@@ -116,7 +116,7 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		if p := scanPreview(context.Background(), dir); p > 0 {
+		if p := scanPreview(context.Background(), dir); p.port > 0 && strings.HasPrefix(p.url, "http://127.0.0.1:") {
 			return
 		}
 		if time.Now().After(deadline) {

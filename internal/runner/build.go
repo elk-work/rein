@@ -95,7 +95,8 @@ type buildRecord struct {
 	Goal       string `json:"goal,omitempty"`
 	GoalChecks int    `json:"goal_checks,omitempty"`
 	// PreviewPort is the Preview port last sent to Elk, 0 for none.
-	PreviewPort int `json:"preview_port,omitempty"`
+	PreviewPort int    `json:"preview_port,omitempty"`
+	PreviewURL  string `json:"preview_url,omitempty"`
 	// BaseRef is the ref the branch was cut from, by name: what a pull
 	// request is opened against. ActionID is the task the pull request
 	// closes, and Title its title.
@@ -713,7 +714,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// The Preview is looked for off the loop (lsof reads every process),
 	// one look at a time, at every turn end and every tick while a session
 	// runs; Elk hears only a change.
-	previews := make(chan int, 1)
+	previews := make(chan preview, 1)
 	looking := false
 	lookForPreview := func() {
 		if looking {
@@ -735,13 +736,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			// Shutting down: the build carries on at the next start.
 			return nil
 
-		case port := <-previews:
+		case pv := <-previews:
 			looking = false
-			if port != rec.PreviewPort {
-				qr.logf("build %s: Preview port %d (was %d)", runID, port, rec.PreviewPort)
-				rec.PreviewPort = port
+			if pv.url != rec.PreviewURL {
+				qr.logf("build %s: Preview at %q (was %q)", runID, pv.url, rec.PreviewURL)
+				rec.PreviewPort, rec.PreviewURL = pv.port, pv.url
+				port := pv.port
 				qr.saveBuild(rec)
-				if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, PreviewPort: &port}); err != nil {
+				if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, PreviewPort: &port, PreviewURL: pv.url}); err != nil {
 					qr.logf("build %s: update_build preview_port: %v", runID, err)
 				}
 			}

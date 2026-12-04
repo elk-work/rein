@@ -1036,8 +1036,10 @@ type BuildUpdate struct {
 	TroubleUntil time.Time
 	// GoalState is the goal's state: `working`, `met` or `stopped`.
 	GoalState string
-	// PreviewPort, when not nil, is the Preview's port; 0 clears it.
+	// PreviewPort, when not nil, is the Preview's port, and PreviewURL the
+	// exact loopback URL it answered at; 0 clears both.
 	PreviewPort *int
+	PreviewURL  string
 	// PRURL is the pull request a Ship opened or found: it ships the build
 	// and ends the request. ShipDone ends a refused request without one.
 	PRURL    string
@@ -1081,6 +1083,11 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 			port = *u.PreviewPort
 		}
 		args["preview_port"] = port
+		var url any
+		if *u.PreviewPort > 0 && u.PreviewURL != "" {
+			url = u.PreviewURL
+		}
+		args["preview_url"] = url
 	}
 	res, err := c.call(ctx, ToolUpdateBuild, args)
 	if err != nil {

@@ -171,3 +171,19 @@ func TestBuildShipWire(t *testing.T) {
 		t.Errorf("action id = %q", got)
 	}
 }
+
+func TestUpdateBuildPreview(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Text("update_build", "Build updated.")
+	c := newClient(t, s)
+	port, none := 5173, 0
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", PreviewPort: &port, PreviewURL: "http://127.0.0.1:5173/"})
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", PreviewPort: &none})
+	calls := s.CallsTo("update_build")
+	if calls[0].Args["preview_port"] != float64(5173) || calls[0].Arg("preview_url") != "http://127.0.0.1:5173/" {
+		t.Errorf("preview = %v", calls[0].Args)
+	}
+	if v, ok := calls[1].Args["preview_url"]; !ok || v != nil || calls[1].Args["preview_port"] != nil {
+		t.Errorf("cleared preview = %v, want both null", calls[1].Args)
+	}
+}

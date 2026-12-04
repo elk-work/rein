@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +145,18 @@ func (h *harness) previewPorts() []int {
 	return out
 }
 
+// previewURLs is every preview_url update_build sent, "" for null.
+func (h *harness) previewURLs() []string {
+	var out []string
+	for _, c := range h.elk.CallsTo("update_build") {
+		if v, ok := c.Args["preview_url"]; ok {
+			s, _ := v.(string)
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // Preview follows the app: the port once it serves, null once it stops, and
 // nothing in between however often the Mac looks.
 func TestPreviewReportsOnlyChanges(t *testing.T) {
@@ -164,6 +177,9 @@ func TestPreviewReportsOnlyChanges(t *testing.T) {
 	if h.previewPorts()[0] <= 0 {
 		t.Fatalf("preview = %v", h.previewPorts())
 	}
+	if got, want := h.previewURLs()[0], "http://127.0.0.1:"+strconv.Itoa(h.previewPorts()[0])+"/"; got != want {
+		t.Errorf("preview_url = %q, want %q", got, want)
+	}
 	time.Sleep(time.Second)
 	if got := h.previewPorts(); len(got) != 1 {
 		t.Fatalf("an unchanged preview was sent again: %v", got)
@@ -173,5 +189,8 @@ func TestPreviewReportsOnlyChanges(t *testing.T) {
 	eventually(t, "the preview cleared", 90*time.Second, func() bool { return len(h.previewPorts()) == 2 })
 	if got := h.previewPorts(); got[1] != 0 {
 		t.Errorf("preview after the server stopped = %v, want null", got)
+	}
+	if got := h.previewURLs(); got[1] != "" {
+		t.Errorf("preview_url after the server stopped = %q, want null", got)
 	}
 }
