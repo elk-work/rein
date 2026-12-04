@@ -19,6 +19,10 @@ import (
 	"github.com/elk-work/rein/internal/power"
 )
 
+// noConversation is how claude says a --resume named a session it does not
+// have (measured on 2.1.336).
+const noConversation = "No conversation found with session ID"
+
 // maxStreamLine bounds one NDJSON line. The `system/init` line alone runs to
 // tens of kilobytes on a machine with plugins and MCP servers, and a tool
 // result can be far larger, so the scanner needs a much bigger ceiling than
@@ -136,8 +140,10 @@ type Session struct {
 	// abandoned is set when the session ended with the agent's background
 	// work unfinished — the run failed, whatever its last result said.
 	abandoned string
-	result    adapter.Result
-	err       error
+	// notFound is a live resume of a session claude no longer has.
+	notFound bool
+	result   adapter.Result
+	err      error
 }
 
 // ID implements [adapter.Session]. It is empty until the vendor's
@@ -488,6 +494,13 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 			// A live session's result is a turn boundary, never its end: the
 			// process waits for the next message, and stdin stays open. The
 			// resume flush's empty turn is not the agent's and ends nothing.
+			if res != nil && res.Status != adapter.StatusSucceeded && strings.Contains(res.Summary, noConversation) {
+				// A resume of a session claude no longer has: no turn ran.
+				s.mu.Lock()
+				s.notFound = true
+				s.mu.Unlock()
+				continue
+			}
 			if res != nil && !s.dec.emptyTurn {
 				last = res
 				s.endTurn(res)
@@ -645,6 +658,7 @@ func (s *Session) terminalEvent(result *adapter.Result, scanErr, waitErr error) 
 	reason := s.timeoutReason
 	authRefused := s.authRefused
 	abandoned := s.abandoned
+	notFound := s.notFound
 	transcript := s.transcriptPath
 	sessionID := s.sessionID
 	s.mu.Unlock()
@@ -674,6 +688,10 @@ func (s *Session) terminalEvent(result *adapter.Result, scanErr, waitErr error) 
 		final.Status = adapter.StatusFailed
 		final.Summary = authRefused.Error()
 		err = authRefused
+
+	case notFound:
+		final.Status = adapter.StatusFailed
+		err = fmt.Errorf("%w: claude has no conversation %s", adapter.ErrSessionNotFound, s.spec.ResumeID)
 
 	case timedOut:
 		// A timeout outranks everything: the process was killed by us, so its

@@ -47,8 +47,10 @@ var buildInboxFloor = time.Second
 
 // buildRecord is what survives a restart.
 type buildRecord struct {
-	RunID       string `json:"run_id"`
-	BuildID     string `json:"build_id"`
+	RunID   string `json:"run_id"`
+	BuildID string `json:"build_id"`
+	// SessionID is the agent's own session id, as the session reported it;
+	// empty until a session has been established.
 	SessionID   string `json:"session_id"`
 	WorktreeDir string `json:"worktree_dir"`
 	Branch      string `json:"branch"`
@@ -64,6 +66,9 @@ type buildRecord struct {
 	InTurn bool `json:"in_turn,omitempty"`
 	// CampInstructions are the camp's, from the claim, kept for a resume.
 	CampInstructions string `json:"camp_instructions,omitempty"`
+	// FirstPrompt is the build's work order, the first message of any
+	// session started from scratch.
+	FirstPrompt string `json:"first_prompt,omitempty"`
 }
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
@@ -275,13 +280,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			trouble("crashed", time.Time{})
 			return err
 		}
-		sid := wo.Build.SessionID
-		if sid == "" {
-			sid = newSessionID()
-		}
-		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: sid, WorktreeDir: wt.Dir,
+		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
-			CampInstructions: wo.Build.CampInstructions}
+			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text}
 	}
 	qr.saveBuild(rec)
 
@@ -296,7 +297,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		Model:          choice.Model, Effort: choice.Effort,
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
 		Queue:    qr.q.Name, Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
-		Live: true, SessionID: rec.SessionID, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir,
+		Live: true, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir,
 	}
 	values := map[string]string{}
 	if qr.q.Scoped() {
@@ -327,9 +328,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		turn   bool
 		hold   *slotHold
 		askID  string
-		// begun is whether the session has ever started, here or before a
-		// restart: until it has, there is nothing to resume.
-		begun = resuming || wo.Build.SessionID != ""
+		// fresh is true once a resume found the session gone: the next
+		// message starts a new one.
+		fresh bool
+		// resent is a message given to a resumed session that has not yet
+		// shown it is alive, for a new session should it turn out gone.
+		resent string
 	)
 	beginTurn := func() bool {
 		if turn {
@@ -368,24 +372,38 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			qr.saveBuild(rec)
 		}
 	}
+	// start runs a session: a resume of the build's, or a new one, which
+	// Claude is told to call by a fresh UUID. Either way the id is the one
+	// the session reports (noteSession).
 	start := func(prompt string, resume bool) error {
 		sp := spec
 		sp.Prompt = prompt
 		if resume {
 			sp.ResumeID = rec.SessionID
+		} else {
+			sp.SessionID = newSessionID()
 		}
 		s, err := a.Start(ctx, sp)
 		if err != nil {
 			return err
 		}
-		sess, events, begun = s, s.Events(), true
-		if !resume {
-			// D3 (RESUME-1): the id is the build's for good, so it is said once.
-			if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, SessionID: rec.SessionID}); err != nil {
+		sess, events = s, s.Events()
+		return nil
+	}
+	// noteSession records the session's own id once it has one, and tells
+	// Elk whenever it changes: once per build, and again after a new session
+	// replaced a lost one. Whatever its shape.
+	noteSession := func() {
+		if sess == nil {
+			return
+		}
+		if id := sess.ID(); id != "" && id != rec.SessionID {
+			rec.SessionID = id
+			qr.saveBuild(rec)
+			if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, SessionID: id}); err != nil {
 				qr.logf("build %s: update_build session: %v", runID, err)
 			}
 		}
-		return nil
 	}
 	stopSession := func() {
 		if sess != nil {
@@ -406,7 +424,31 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		post(elk.Progress{Kind: elk.ProgressRetract, Body: why})
 		closeAsk()
 	}
-	// tell gives the session a message, resuming it first when it is gone.
+	// startFresh starts a new session on the build's sentence, then gives it
+	// text, the message that asked for it, if any. replacing says it takes
+	// the place of a session the agent lost.
+	startFresh := func(text string, replacing bool) {
+		prompt := orDefault(rec.FirstPrompt, text)
+		if err := start(prompt, false); err != nil {
+			qr.logf("build %s: starting the session: %v", runID, err)
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
+			trouble("crashed", time.Time{})
+			endTurn()
+			return
+		}
+		fresh = false
+		noteSession()
+		if replacing {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Started a new session; the earlier conversation is in the build."})
+		}
+		if text != "" && text != prompt {
+			if err := sess.Send(ctx, text); err != nil {
+				qr.logf("build %s: sending to the new session: %v", runID, err)
+			}
+		}
+	}
+	// tell gives the session a message, resuming it first when it is gone,
+	// or starting one when there is none to resume.
 	tell := func(text string) {
 		if !beginTurn() {
 			return
@@ -417,16 +459,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			stopSession()
 		}
-		if !begun {
-			// The first start failed: this message starts the session.
-			if err := start(text, false); err != nil {
-				qr.logf("build %s: starting the session: %v", runID, err)
-				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
-				trouble("crashed", time.Time{})
-				endTurn()
-			}
+		if rec.SessionID == "" || fresh {
+			startFresh(text, rec.SessionID != "")
 			return
 		}
+		resent = text
 		if err := start("", true); err != nil {
 			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session stopped unexpectedly."})
@@ -439,21 +476,19 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 
-	if !begun {
+	if !resuming && rec.SessionID == "" {
 		// The first turn: the builder's sentence, in a new session.
 		if beginTurn() {
-			if err := start(wo.Text, false); err != nil {
-				qr.logf("build %s: starting the session: %v", runID, err)
-				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
-				trouble("crashed", time.Time{})
-				endTurn()
-			}
+			startFresh("", false)
 		}
 	} else {
 		// A resume: the session comes back idle, and whatever it was doing
-		// when the last Rein stopped is over.
-		if err := start("", true); err != nil {
-			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+		// when the last Rein stopped is over. With no session established
+		// there is nothing to resume; the next message starts one.
+		if rec.SessionID != "" {
+			if err := start("", true); err != nil {
+				qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+			}
 		}
 		if rec.AskStep > 0 {
 			post(elk.Progress{Kind: elk.ProgressRetract, Body: "The session restarted before an answer."})
@@ -519,6 +554,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			if !ok {
 				events = nil
 				continue
+			}
+			if !ev.Kind.Terminal() {
+				noteSession()
+				resent = "" // the resumed session is alive and has it
 			}
 			switch ev.Kind {
 			case adapter.EventText, adapter.EventToolUse, adapter.EventPermissionRequest:
@@ -590,13 +629,36 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				endTurn()
 			case adapter.EventDone, adapter.EventError:
-				// The session ended on its own, outside a stop or a drop.
-				// One resume at once; if that fails, the build shows it.
-				qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
 				sess, events = nil, nil
 				if askID != "" {
 					retract("The session stopped before an answer.")
 				}
+				if errors.Is(ev.Err, adapter.ErrSessionNotFound) {
+					// The agent no longer has the session. A message that was
+					// waiting starts a new one now; otherwise the next does.
+					qr.logf("build %s: session %s is gone; the next message starts a new one", runID, rec.SessionID)
+					fresh = true
+					if text := resent; text != "" {
+						resent = ""
+						startFresh(text, true)
+					}
+					break
+				}
+				resent = ""
+				if rec.SessionID == "" {
+					// It never got going: nothing to resume, and the next
+					// message starts afresh.
+					qr.logf("build %s: the session ended before it started (%s: %s)", runID, ev.Kind, ev.Text)
+					if turn {
+						post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
+						endTurn()
+					}
+					trouble("crashed", time.Time{})
+					break
+				}
+				// The session ended on its own, outside a stop or a drop.
+				// One resume at once; if that fails, the build shows it.
+				qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
 				err := start("", true)
 				if turn {
 					post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})

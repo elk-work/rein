@@ -4,6 +4,7 @@ package claude
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -510,5 +511,21 @@ func TestSteerQueuedBehindATurnIsItsOwnTurn(t *testing.T) {
 	}
 	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd); !ev.TurnEnd.Stopped {
 		t.Errorf("the steer's turn did not stop: %+v", ev.TurnEnd)
+	}
+}
+
+// Resuming a session claude no longer has (measured on 2.1.336): one failed
+// result naming it, no init, and the process exits 1. That is no turn; the
+// session ends with ErrSessionNotFound so the build can start afresh.
+func TestResumeOfAMissingSessionSaysSo(t *testing.T) {
+	missing := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"gone","errors":["No conversation found with session ID: gone"]}`
+	path := filepath.Join(t.TempDir(), "claude-gone")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho '"+missing+"'\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := startLive(t, path, adapter.RunSpec{ResumeID: "gone", Prompt: "-"})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventError, adapter.EventDone, adapter.EventTurnEnd)
+	if ev.Kind != adapter.EventError || !errors.Is(ev.Err, adapter.ErrSessionNotFound) {
+		t.Fatalf("got %s %v, want an error that is ErrSessionNotFound", ev.Kind, ev.Err)
 	}
 }

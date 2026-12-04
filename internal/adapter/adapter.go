@@ -626,6 +626,10 @@ var (
 	// person reads; the run loop treats it as a missing sign-in.
 	ErrNoProviderKey = errors.New("adapter: no provider key")
 
+	// ErrSessionNotFound — a resume named a session the vendor no longer
+	// has. Nothing ran; a caller that needs the session starts a new one.
+	ErrSessionNotFound = errors.New("adapter: the session to resume was not found")
+
 	// ErrSessionClosed — an operation was attempted on a session that has
 	// already ended.
 	ErrSessionClosed = errors.New("adapter: session closed")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,7 +169,7 @@ func TestBuildTwoSteersOneSession(t *testing.T) {
 		t.Errorf("sent = %q", sent)
 	}
 	ups := h.elk.CallsTo("update_build")
-	if len(ups) == 0 || ups[0].Arg("session_id") != spec.SessionID {
+	if len(ups) == 0 || ups[0].Arg("session_id") != h.session(0).ID() {
 		t.Errorf("the session id was not reported once: %v", ups)
 	}
 	if n := len(h.elk.CallsTo("submit_deliverable")); n != 0 {
@@ -381,7 +382,7 @@ func writeRecord(t *testing.T, h *harness, wt string) {
 	_ = os.MkdirAll(wt, 0o700)
 	rec := map[string]any{"run_id": "run-1", "build_id": "bld-1", "session_id": "sess-1", "worktree_dir": wt,
 		"branch": buildBranch, "repo": filepath.Join(filepath.Dir(h.cfg.WorkDir), "scout"), "base_sha": "abc",
-		"queue": queue, "cursor": 4, "camp_instructions": "Ship small."}
+		"queue": queue, "cursor": 4, "camp_instructions": "Ship small.", "first_prompt": "Add a dark mode toggle"}
 	blob, _ := json.Marshal(rec)
 	dir := filepath.Join(h.state(), "builds")
 	_ = os.MkdirAll(dir, 0o700)
@@ -451,8 +452,8 @@ func TestDeadSessionResumesOnNextMessage(t *testing.T) {
 	first.End(errors.New("claude crashed"))
 	b.push(comment("still there?"))
 	second := h.session(1)
-	if sp := second.Spec(); sp.ResumeID != h.agent.Specs()[0].SessionID {
-		t.Errorf("resume id = %q, want the first session's %q", sp.ResumeID, h.agent.Specs()[0].SessionID)
+	if sp := second.Spec(); sp.ResumeID != first.ID() {
+		t.Errorf("resume id = %q, want the first session's %q", sp.ResumeID, first.ID())
 	}
 	waitFor(t, "the message in the resumed session", func() bool { return len(second.Sent()) == 1 })
 }
@@ -601,4 +602,76 @@ func TestResumeOfADroppedBuildEndsIt(t *testing.T) {
 		_, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json"))
 		return os.IsNotExist(err)
 	})
+}
+
+// The session id is the agent's own, whatever its shape: Claude is handed a
+// UUID with --session-id, and Rein reports what the session says it is.
+func TestBuildReportsTheSessionsOwnID(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Result.SessionID = "thread_not-a-uuid"
+	h.startLoop(runner.Options{})
+	waitFor(t, "the session id", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("session_id") == "thread_not-a-uuid" {
+				return true
+			}
+		}
+		return false
+	})
+	if minted := h.agent.Specs()[0].SessionID; len(minted) != 36 {
+		t.Errorf("claude was not handed a UUID: %q", minted)
+	}
+}
+
+// A first start that failed leaves no session: the next message (Try again's
+// "Carry on.") starts one with the builder's sentence first, never instead
+// of it, and keeps doing so until a session is established.
+func TestFailedFirstStartRetriesFreshWithTheSentence(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.StartErr = errors.New("claude is not signed in")
+	h.startLoop(runner.Options{})
+	waitFor(t, "the failed start", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.push(comment("Carry on."))
+	waitFor(t, "the second failure", func() bool { return len(h.reports("turn_end")) == 2 })
+	h.agent.StartErr = nil
+	b.push(comment("Carry on."))
+	s := h.session(0)
+	if sp := s.Spec(); sp.ResumeID != "" || !strings.Contains(sp.Prompt, "Claimed Elk run") {
+		t.Fatalf("retry = resume %q prompt %q, want a fresh start on the sentence", sp.ResumeID, sp.Prompt)
+	}
+	waitFor(t, "Carry on. after the sentence", func() bool {
+		sent := s.Sent()
+		return len(sent) == 1 && strings.Contains(sent[0], "Carry on.")
+	})
+}
+
+// A resume of a session the agent no longer has starts a new one in the same
+// worktree, sentence first, and says so on the build.
+func TestMissingSessionStartsANewOne(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	h.startLoop(runner.Options{})
+	h.session(0).End(fmt.Errorf("%w: gone", adapter.ErrSessionNotFound))
+	b.push(comment("Use the system setting"))
+	fresh := h.session(1)
+	if sp := fresh.Spec(); sp.ResumeID != "" || sp.Prompt != "Add a dark mode toggle" || sp.WorktreeDir != wt {
+		t.Fatalf("fallback = resume %q prompt %q dir %q", sp.ResumeID, sp.Prompt, sp.WorktreeDir)
+	}
+	waitFor(t, "the message after the sentence", func() bool { return len(fresh.Sent()) == 1 })
+	waitFor(t, "the note", func() bool {
+		for _, body := range h.reports("turn_end") {
+			if body == "Started a new session; the earlier conversation is in the build." {
+				return true
+			}
+		}
+		return false
+	})
+	if n := len(h.agent.Sessions()); n != 2 {
+		t.Errorf("sessions = %d, want the dead resume and one fresh start", n)
+	}
 }
