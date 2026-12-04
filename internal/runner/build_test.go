@@ -162,8 +162,8 @@ func TestBuildTwoSteersOneSession(t *testing.T) {
 	if !spec.Live || spec.SessionID == "" || spec.ResumeID != "" || spec.PermissionMode != adapter.PermissionFull {
 		t.Errorf("spec = live %v session %q resume %q mode %s", spec.Live, spec.SessionID, spec.ResumeID, spec.PermissionMode)
 	}
-	if req := h.wts.lastRequest(); req.Branch != buildBranch {
-		t.Errorf("worktree branch = %q, want the build's", req.Branch)
+	if req := h.wts.lastRequest(); req.Branch != buildBranch || req.BuildID != "bld-1" {
+		t.Errorf("worktree request = branch %q build %q, want the build's", req.Branch, req.BuildID)
 	}
 	if sent := h.session(0).Sent(); len(sent) != 2 || !strings.Contains(sent[1], "Keep the toggle label short") {
 		t.Errorf("sent = %q", sent)

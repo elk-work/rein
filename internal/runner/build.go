@@ -276,7 +276,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		repo, err := ResolveRepo(qr.r.opts.Config, qr.q, wo.Text)
 		if err == nil {
 			wt, err = qr.r.opts.Worktrees.Create(ctx, worktree.Request{Repo: repo.Path, RunID: runID,
-				BaseRef: qr.baseRefFor(repo), Branch: wo.Build.Branch})
+				BaseRef: qr.baseRefFor(repo), Branch: wo.Build.Branch, BuildID: wo.Build.ID})
 		}
 		if err != nil {
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Elk couldn't set up the build's folder on this Mac."})

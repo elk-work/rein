@@ -106,9 +106,14 @@ type Request struct {
 	// Must be a full 40- or 64-character hex object name.
 	Commit string
 
-	// Branch, when set, names the branch in place of the run's own: an Elk V2
-	// build's, which outlives the worktree ([Manager.Remove]).
+	// Branch, when set, makes this an Elk V2 build's worktree (createBuild):
+	// the build's own branch, which must start with elk/ and outlives the
+	// worktree ([Manager.Remove]).
 	Branch string
+
+	// BuildID names a build's worktree folder, so every run of the build
+	// finds the same one.
+	BuildID string
 }
 
 // Worktree is one checkout Rein owns.
@@ -215,6 +220,9 @@ func (m *Manager) Create(ctx context.Context, req Request) (*Worktree, error) {
 	if err := m.assertRepo(ctx, repoAbs); err != nil {
 		return nil, err
 	}
+	if req.Branch != "" {
+		return m.createBuild(ctx, repoAbs, req)
+	}
 	// The commit comes first, before any directory is touched: a run whose
 	// revision cannot be had leaves nothing on disk.
 	commitNote := ""
@@ -249,9 +257,6 @@ func (m *Manager) Create(ctx context.Context, req Request) (*Worktree, error) {
 	m.log("worktree: basing run %s on %s (%s)", req.RunID, base, note)
 
 	branch := BranchPrefix + id
-	if req.Branch != "" {
-		branch = req.Branch
-	}
 	if err := m.run(ctx, repoAbs, "worktree", "add", "-B", branch, dir, base); err != nil {
 		return nil, err
 	}
@@ -731,4 +736,76 @@ func redactURL(s string) string {
 	}
 	u.User = nil
 	return u.String()
+}
+
+// BuildBranchPrefix is what every Elk V2 build branch starts with.
+const BuildBranchPrefix = "elk/"
+
+// createBuild is Create for an Elk V2 build. A build's worktree holds the
+// builder's work between runs, so it is never wiped and its branch never
+// reset: a folder already there is reused when it is this build's worktree
+// and refused otherwise, an existing branch is checked out as it is, and
+// only a new one is cut from the base.
+func (m *Manager) createBuild(ctx context.Context, repo string, req Request) (*Worktree, error) {
+	if !strings.HasPrefix(req.Branch, BuildBranchPrefix) || strings.Contains(req.Branch, "..") {
+		return nil, fmt.Errorf("worktree: build branch %q does not start with %s", req.Branch, BuildBranchPrefix)
+	}
+	id := SafeID(req.BuildID)
+	if id == "" {
+		return nil, fmt.Errorf("worktree: build id %q has nothing usable in it", req.BuildID)
+	}
+	dir := filepath.Join(m.Root, id)
+	base, note := m.resolveBase(ctx, repo, req.BaseRef)
+	// The base as a commit, read in the source repository: "HEAD" there is
+	// not HEAD in the build's worktree.
+	base = orRef(strings.TrimSpace(m.output(ctx, repo, "rev-parse", "--verify", "--quiet", base+"^{commit}")), base)
+	wt := &Worktree{Dir: dir, Repo: repo, Branch: req.Branch, RunID: req.RunID, BaseRef: base, BaseNote: note}
+
+	if _, err := os.Stat(dir); err == nil {
+		top := strings.TrimSpace(m.output(ctx, dir, "rev-parse", "--show-toplevel"))
+		head := strings.TrimSpace(m.output(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"))
+		if !sameDir(top, dir) || head != req.Branch {
+			return nil, fmt.Errorf("worktree: %s exists and is not the worktree of branch %s; left as it is", dir, req.Branch)
+		}
+		m.log("worktree: build %s reuses %s on %s", req.BuildID, dir, req.Branch)
+		wt.BaseSHA = strings.TrimSpace(m.output(ctx, dir, "merge-base", base, "HEAD"))
+		return wt, nil // never re-initialised: its own state is the builder's
+	}
+	if err := os.MkdirAll(m.Root, 0o700); err != nil {
+		return nil, fmt.Errorf("worktree: create %s: %w", m.Root, err)
+	}
+	_ = m.run(ctx, repo, "worktree", "prune")
+	if m.refExists(ctx, repo, "refs/heads/"+req.Branch) {
+		if err := m.run(ctx, repo, "worktree", "add", dir, req.Branch); err != nil {
+			return nil, err
+		}
+	} else if err := m.run(ctx, repo, "worktree", "add", "-b", req.Branch, dir, base); err != nil {
+		return nil, err
+	}
+	wt.BaseSHA = strings.TrimSpace(m.output(ctx, dir, "merge-base", base, "HEAD"))
+	wt.Ark = m.provisionArk(ctx, repo, dir)
+	init, err := m.runInitScript(ctx, dir)
+	if err != nil {
+		_ = m.Remove(ctx, wt)
+		return nil, err
+	}
+	wt.Initialised = init
+	return wt, nil
+}
+
+// sameDir reports whether two paths name one folder, symlinks resolved.
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ra, err1 := filepath.EvalSymlinks(a)
+	rb, err2 := filepath.EvalSymlinks(b)
+	return err1 == nil && err2 == nil && ra == rb
+}
+
+func orRef(sha, ref string) string {
+	if sha != "" {
+		return sha
+	}
+	return ref
 }

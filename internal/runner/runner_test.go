@@ -65,6 +65,9 @@ func (f *fakeWorktrees) Create(_ context.Context, req worktree.Request) (*worktr
 		return nil, f.err
 	}
 	dir := filepath.Join(f.root, req.RunID)
+	if req.BuildID != "" {
+		dir = filepath.Join(f.root, req.BuildID)
+	}
 	f.created = append(f.created, dir)
 	f.requests = append(f.requests, req)
 	base := req.BaseRef
