@@ -115,8 +115,20 @@ func (l *mcpAllowList) addRunConnector(endpoint string, a adapter.Adapter) {
 
 // startRunConnector starts this run's Elk proxy and points spec's elk server
 // at it. The caller closes the proxy when the run ends.
-func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec) (*elkProxy, error) {
-	p, err := startElkProxy(qr.r.opts.Config.Elk.MCPURL, qr.elkToken, adapter.RunConnectorDeniedTools)
+//
+// allowed, when not nil, is a build's allow-list (BuildConnectorTools), and
+// stampRunID the build's run, written over every call's run_id. With no
+// connector config for this queue's agent there is nothing to start: nil,
+// nil, and the session runs without Elk's tools.
+func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string, stampRunID string) (*elkProxy, error) {
+	if qr.mcp.conf == nil {
+		return nil, nil
+	}
+	denied := adapter.RunConnectorDeniedTools
+	if allowed != nil {
+		denied = nil
+	}
+	p, err := startElkProxy(qr.r.opts.Config.Elk.MCPURL, qr.elkToken, denied, allowed, stampRunID)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +143,9 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec) (*elkProxy, erro
 	spec.MCPServers[adapter.RunConnectorName] = v
 	return p, nil
 }
+
+// BuildConnectorTools are the only Elk tools a build's session reaches.
+var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant"}
 
 // resolveMCP builds a queue's allow-list. A server is left out, and said so,
 // when the queue's adapter cannot express it (Grok and a stdio server), when

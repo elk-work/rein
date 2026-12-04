@@ -496,6 +496,15 @@ type WorkOrder struct {
 	Build *BuildOrder
 }
 
+// BuildTask is one task a build holds (scout 0915), in the build's order.
+type BuildTask struct {
+	ID    string `json:"id"`
+	Ref   string `json:"ref"`
+	Title string `json:"title"`
+	// State is `todo`, `active` or `done`.
+	State string `json:"state"`
+}
+
 // BuildOrder is the claim's `build`.
 type BuildOrder struct {
 	ID, Branch, Repository string
@@ -507,6 +516,8 @@ type BuildOrder struct {
 	// its revision; run_inbox hands over a newer one (scout 0914).
 	Goal    string
 	GoalRev int
+	// Tasks are the build's tasks, in order, nil for none.
+	Tasks []BuildTask
 }
 
 // ActionIDIn reads the List item id out of a work order's text, "" when it
@@ -701,13 +712,14 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 	wo.TaskNumber = claimTaskNumber(res.Structured)
 	var b struct {
 		Build *struct {
-			ID         string  `json:"id"`
-			Branch     string  `json:"branch"`
-			Repository string  `json:"repository"`
-			SessionID  *string `json:"session_id"`
-			Camp       *string `json:"camp_instructions"`
-			Goal       *string `json:"goal"`
-			GoalRev    int     `json:"goal_rev"`
+			ID         string      `json:"id"`
+			Branch     string      `json:"branch"`
+			Repository string      `json:"repository"`
+			SessionID  *string     `json:"session_id"`
+			Camp       *string     `json:"camp_instructions"`
+			Goal       *string     `json:"goal"`
+			GoalRev    int         `json:"goal_rev"`
+			Tasks      []BuildTask `json:"tasks"`
 		} `json:"build"`
 	}
 	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
@@ -721,7 +733,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 		if b.Build.Goal != nil {
 			wo.Build.Goal = strings.TrimSpace(*b.Build.Goal)
 		}
-		wo.Build.GoalRev = b.Build.GoalRev
+		wo.Build.GoalRev, wo.Build.Tasks = b.Build.GoalRev, b.Build.Tasks
 	}
 	return wo, nil
 }

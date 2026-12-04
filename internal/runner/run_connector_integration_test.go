@@ -93,7 +93,7 @@ func TestIntegrationRunConnectorThroughTheProxy(t *testing.T) {
 		PermissionMode: adapter.PermissionReadOnly,
 		DeniedTools:    l.denied,
 	}
-	proxy, err := qr.startRunConnector(&spec)
+	proxy, err := qr.startRunConnector(&spec, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

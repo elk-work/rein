@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/elk-work/rein/internal/elk"
 )
 
 // The Elk run connector's proxy (ark:rein#112).
@@ -39,15 +41,25 @@ type elkProxy struct {
 	upstream string
 	token    string
 	denied   map[string]bool
-	secret   string
-	srv      *http.Server
-	ln       net.Listener
-	client   *http.Client
+	// allowed, when not nil, is a build's allow-list: every other tool, and
+	// a call with no name, is refused, and tools/list shows only these.
+	allowed map[string]bool
+	// stamp is the build's run id, written over every call's run_id: one
+	// Mac queue carries many builds, and a session names none of them.
+	stamp string
+	// onTasks hears a build's tasks from each finish_build_task reply.
+	onTasks func([]elk.BuildTask)
+	secret  string
+	srv     *http.Server
+	ln      net.Listener
+	client  *http.Client
 }
 
 // startElkProxy listens on a fresh loopback port. upstream is the Elk MCP
 // endpoint, token the queue's own, denied the bare tool names to refuse.
-func startElkProxy(upstream, token string, denied []string) (*elkProxy, error) {
+// A non-nil allowed refuses every tool but those (a build's), and a non-empty
+// stampRunID is written over each allowed call's run_id.
+func startElkProxy(upstream, token string, denied, allowed []string, stampRunID string) (*elkProxy, error) {
 	if upstream == "" || token == "" {
 		return nil, errors.New("no Elk endpoint or no queue token")
 	}
@@ -70,6 +82,13 @@ func startElkProxy(upstream, token string, denied []string) (*elkProxy, error) {
 	for _, d := range denied {
 		p.denied[d] = true
 	}
+	if allowed != nil {
+		p.allowed = map[string]bool{}
+		for _, a := range allowed {
+			p.allowed[a] = true
+		}
+	}
+	p.stamp = stampRunID
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
 	go func() { _ = p.srv.Serve(ln) }()
 	return p, nil
@@ -83,6 +102,9 @@ func (p *elkProxy) URL() string {
 
 // Close stops the proxy; the URL stops answering at once.
 func (p *elkProxy) Close() {
+	if p == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if p.srv.Shutdown(ctx) != nil {
@@ -147,15 +169,29 @@ func (p *elkProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"unreadable JSON-RPC request"}`, http.StatusBadRequest)
 		return
 	}
-	listsTools := false
+	listsTools, finishes := false, false
 	for _, m := range msgs {
 		if m.Method == "tools/list" {
 			listsTools = true
 		}
-		if m.Method == "tools/call" && p.denied[m.Tool] {
-			// One refused call refuses the whole request: nothing in it is
-			// forwarded, so a batch cannot smuggle a denied call past.
+		if m.Method != "tools/call" {
+			continue
+		}
+		// One refused call refuses the whole request: nothing in it is
+		// forwarded, so a batch cannot smuggle a refused call past.
+		if p.allowed != nil && (m.Tool == "" || !p.allowed[m.Tool]) {
+			writeRPCErrorText(w, m.ID, "That tool is not available in a build.")
+			return
+		}
+		if p.denied[m.Tool] {
 			writeRPCError(w, m.ID, m.Tool)
+			return
+		}
+		finishes = finishes || m.Tool == "finish_build_task"
+	}
+	if p.stamp != "" {
+		if body, ok = stampRunID(body, p.stamp); !ok {
+			http.Error(w, `{"error":"unreadable JSON-RPC request"}`, http.StatusBadRequest)
 			return
 		}
 	}
@@ -195,7 +231,18 @@ func (p *elkProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if listsTools {
-		out = p.filterToolsList(out, resp.Header.Get("Content-Type"))
+		filtered, ok := p.filterToolsList(out, resp.Header.Get("Content-Type"))
+		if !ok && p.allowed != nil {
+			// Fail closed: a list the proxy cannot read is never shown whole.
+			writeRPCErrorText(w, msgs[0].ID, "Elk's tool list could not be read.")
+			return
+		}
+		out = filtered
+	}
+	if finishes && p.onTasks != nil {
+		if ts, ok := tasksIn(out); ok {
+			p.onTasks(ts)
+		}
 	}
 	for _, h := range []string{"Content-Type", "Mcp-Session-Id"} {
 		if v := resp.Header.Get(h); v != "" {
@@ -233,86 +280,164 @@ func parseRPC(body []byte) ([]rpcMessage, bool) {
 }
 
 func writeRPCError(w http.ResponseWriter, id json.RawMessage, tool string) {
+	writeRPCErrorText(w, id, "Rein reports this run, so "+tool+" is not available to it. "+
+		"Finish the task and say what you did in your final message.")
+}
+
+func writeRPCErrorText(w http.ResponseWriter, id json.RawMessage, message string) {
 	if len(id) == 0 {
 		id = json.RawMessage("null")
 	}
 	blob, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
-		"error": map[string]any{
-			"code": -32601,
-			"message": "Rein reports this run, so " + tool + " is not available to it. " +
-				"Finish the task and say what you did in your final message.",
-		},
+		"error":   map[string]any{"code": -32601, "message": message},
 	})
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(blob)
 }
 
-// filterToolsList drops Rein's own tools from a tools/list answer, in JSON or
-// in a server-sent event's data lines. Anything it cannot parse is returned
-// as it came: the call refusal above holds either way.
-func (p *elkProxy) filterToolsList(out []byte, contentType string) []byte {
+// filterToolsList drops the tools a run may not call from a tools/list
+// answer, in JSON or in a server-sent event's data lines. ok is false when
+// some of it could not be read; that part is returned as it came, which a
+// deny-list run accepts (its call refusal holds either way) and a build does
+// not.
+func (p *elkProxy) filterToolsList(out []byte, contentType string) ([]byte, bool) {
 	if strings.HasPrefix(contentType, "text/event-stream") {
+		all := true
 		lines := strings.Split(string(out), "\n")
 		for i, line := range lines {
 			if data, ok := strings.CutPrefix(line, "data:"); ok {
-				lines[i] = "data: " + string(p.filterMessages([]byte(strings.TrimSpace(data))))
+				b, ok := p.filterMessages([]byte(strings.TrimSpace(data)))
+				all = all && ok
+				lines[i] = "data: " + string(b)
 			}
 		}
-		return []byte(strings.Join(lines, "\n"))
+		return []byte(strings.Join(lines, "\n")), all
 	}
 	return p.filterMessages(out)
 }
 
-func (p *elkProxy) filterMessages(raw []byte) []byte {
+func (p *elkProxy) filterMessages(raw []byte) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return raw
+		return raw, false
 	}
-	if trimmed[0] == '[' {
-		var batch []map[string]any
-		if json.Unmarshal(trimmed, &batch) != nil {
-			return raw
+	var batch []map[string]any
+	single := trimmed[0] != '['
+	if single {
+		var m map[string]any
+		if json.Unmarshal(trimmed, &m) != nil {
+			return raw, false
 		}
-		for _, m := range batch {
-			p.filterOne(m)
-		}
-		b, err := json.Marshal(batch)
-		if err != nil {
-			return raw
-		}
-		return b
+		batch = []map[string]any{m}
+	} else if json.Unmarshal(trimmed, &batch) != nil {
+		return raw, false
 	}
-	var m map[string]any
-	if json.Unmarshal(trimmed, &m) != nil {
-		return raw
+	for _, m := range batch {
+		if !p.filterOne(m) {
+			return raw, false
+		}
 	}
-	p.filterOne(m)
-	b, err := json.Marshal(m)
+	var v any = batch
+	if single {
+		v = batch[0]
+	}
+	b, err := json.Marshal(v)
 	if err != nil {
-		return raw
+		return raw, false
 	}
-	return b
+	return b, true
 }
 
-func (p *elkProxy) filterOne(m map[string]any) {
+// filterOne filters one message's tools; false when it holds a result whose
+// tools cannot be read.
+func (p *elkProxy) filterOne(m map[string]any) bool {
 	result, ok := m["result"].(map[string]any)
 	if !ok {
-		return
+		return m["error"] != nil || p.allowed == nil
 	}
 	tools, ok := result["tools"].([]any)
 	if !ok {
-		return
+		return false
 	}
-	kept := tools[:0]
+	kept := []any{}
 	for _, t := range tools {
-		if tm, ok := t.(map[string]any); ok {
-			if name, _ := tm["name"].(string); p.denied[name] {
-				continue
-			}
+		tm, ok := t.(map[string]any)
+		if !ok {
+			return false
+		}
+		name, _ := tm["name"].(string)
+		if p.denied[name] || p.allowed != nil && !p.allowed[name] {
+			continue
 		}
 		kept = append(kept, t)
 	}
 	result["tools"] = kept
+	return true
+}
+
+// stampRunID writes runID over the run_id of every tools/call in body.
+func stampRunID(body []byte, runID string) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(body)
+	batch := trimmed[0] == '['
+	var raws []map[string]json.RawMessage
+	if batch {
+		if json.Unmarshal(trimmed, &raws) != nil {
+			return nil, false
+		}
+	} else {
+		var one map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &one) != nil {
+			return nil, false
+		}
+		raws = []map[string]json.RawMessage{one}
+	}
+	id, _ := json.Marshal(runID)
+	for _, m := range raws {
+		var method string
+		_ = json.Unmarshal(m["method"], &method)
+		if method != "tools/call" {
+			continue
+		}
+		var params map[string]json.RawMessage
+		if json.Unmarshal(m["params"], &params) != nil {
+			return nil, false
+		}
+		var args map[string]json.RawMessage
+		if a, ok := params["arguments"]; ok && json.Unmarshal(a, &args) != nil {
+			return nil, false
+		}
+		if args == nil {
+			args = map[string]json.RawMessage{}
+		}
+		args["run_id"] = id
+		params["arguments"], _ = json.Marshal(args)
+		m["params"], _ = json.Marshal(params)
+	}
+	var v any = raws
+	if !batch {
+		v = raws[0]
+	}
+	out, err := json.Marshal(v)
+	return out, err == nil
+}
+
+// tasksIn reads a build's tasks from a finish_build_task reply (JSON or a
+// server-sent event's data): the result's structuredContent.tasks.
+func tasksIn(out []byte) ([]elk.BuildTask, bool) {
+	for _, line := range append([]string{string(out)}, strings.Split(string(out), "\n")...) {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "data:"))
+		var m struct {
+			Result *struct {
+				Structured *struct {
+					Tasks []elk.BuildTask `json:"tasks"`
+				} `json:"structuredContent"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(line), &m) == nil && m.Result != nil && m.Result.Structured != nil && m.Result.Structured.Tasks != nil {
+			return m.Result.Structured.Tasks, true
+		}
+	}
+	return nil, false
 }

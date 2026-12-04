@@ -217,7 +217,7 @@ func (qr *queueRunner) restoreReviewRuntime(c *reviewCont) error {
 	}
 	qr.applySecrets(qr.withOwnToken(values))
 	if qr.mcp.connector && !cycle {
-		proxy, err := qr.startRunConnector(spec)
+		proxy, err := qr.startRunConnector(spec, nil, "")
 		if err != nil {
 			return err
 		}
