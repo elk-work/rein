@@ -11,11 +11,11 @@ import (
 	"time"
 )
 
-// processesIn lists the processes whose working directory is inside dir, as
+// ProcessesIn lists the processes whose working directory is inside dir, as
 // "<pid> <command>", using lsof — present on every macOS and on the Linux
 // hosts Rein runs on. lsof exits 1 when some processes could not be read,
 // which is normal for an unprivileged user, so its output is used either way.
-func processesIn(dir string) ([]string, error) {
+func ProcessesIn(dir string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "lsof", "-w", "-a", "-d", "cwd", "-Fpcn").Output()

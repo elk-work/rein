@@ -351,6 +351,9 @@ type WorktreeManager interface {
 	Reap(ctx context.Context, wt *worktree.Worktree) error
 	// Remove takes the worktree away and keeps its branch: a dropped build.
 	Remove(ctx context.Context, wt *worktree.Worktree) error
+	// StopProcessesIn stops everything still working in a build's folder
+	// before it is removed, and says what it stopped.
+	StopProcessesIn(ctx context.Context, dir string) []string
 }
 
 // Runner serves one or more queues.

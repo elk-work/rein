@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -118,5 +119,26 @@ func TestReapStopsNothingButBuildDaemons(t *testing.T) {
 	}
 	if _, err := os.Stat(wt.Dir); err != nil {
 		t.Fatalf("the worktree was removed under a working process: %v", err)
+	}
+}
+
+// A build that ends stops everything still working in its folder, a dev
+// server included, so its worktree can go. Rein itself, also listed when its
+// own working directory is there, is never signalled.
+func TestStopProcessesInSparesRein(t *testing.T) {
+	dir := t.TempDir()
+	server, serverGone := standIn(t, dir, "a-dev-server")
+	self := os.Getpid()
+	m := &worktree.Manager{Root: t.TempDir(), LiveProcesses: func(string) ([]string, error) {
+		return []string{strconv.Itoa(self) + " rein", strconv.Itoa(server) + " node"}, nil
+	}}
+	stopped := m.StopProcessesIn(context.Background(), dir)
+	select {
+	case <-serverGone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the server (pid %d) was not stopped", server)
+	}
+	if len(stopped) != 1 || !strings.Contains(stopped[0], strconv.Itoa(server)) {
+		t.Errorf("stopped = %q, want the server alone", stopped)
 	}
 }

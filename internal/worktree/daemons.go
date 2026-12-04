@@ -1,8 +1,10 @@
 package worktree
 
 import (
+	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -55,7 +57,7 @@ const daemonStopGrace = 10 * time.Second
 func (m *Manager) stopBuildDaemons(dir string) []string {
 	probe := m.LiveProcesses
 	if probe == nil {
-		probe = processesIn
+		probe = ProcessesIn
 	}
 	procs, err := probe(dir)
 	if err != nil || len(procs) == 0 {
@@ -82,5 +84,56 @@ func (m *Manager) stopBuildDaemons(dir string) []string {
 		m.log("worktree: stopped the %s (pid %d) a finished run left in %s", name, pid, dir)
 		stopped = append(stopped, name+" (pid "+strconv.Itoa(pid)+")")
 	}
+	return stopped
+}
+
+// processStopGrace is how long a build's leftover processes have to exit
+// before they are killed.
+const processStopGrace = 5 * time.Second
+
+// StopProcessesIn stops every process of the user Rein runs as whose working
+// directory is inside dir, except Rein itself: SIGTERM, up to five seconds,
+// then SIGKILL. It returns what it stopped, as "<pid> <command>", for the log.
+//
+// It is for a build's end (Drop, or its pull request merged), whose folder is
+// going and whose dev server, started by the agent, would otherwise hold it
+// for ever: [Manager.Remove] refuses while anything works there. A run's reap
+// never calls it; there, what is still working is work.
+func (m *Manager) StopProcessesIn(_ context.Context, dir string) []string {
+	probe := m.LiveProcesses
+	if probe == nil {
+		probe = ProcessesIn
+	}
+	procs, err := probe(dir)
+	if err != nil {
+		m.log("worktree: could not list the processes in %s: %v", dir, err)
+		return nil
+	}
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		stopped []string
+	)
+	for _, p := range procs {
+		pid, err := strconv.Atoi(strings.SplitN(p, " ", 2)[0])
+		if err != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		if mine, _, err := processOwnerAndCommand(pid); err != nil || !mine {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := stopProcess(pid, processStopGrace); err != nil {
+				m.log("worktree: could not stop pid %d in %s: %v", pid, dir, err)
+				return
+			}
+			mu.Lock()
+			stopped = append(stopped, p)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
 	return stopped
 }

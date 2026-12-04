@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -151,9 +152,15 @@ func (qr *queueRunner) resumeBuilds(ctx context.Context) {
 	}
 }
 
+// removeBuildWorktree ends a build's folder: whatever still works in it (the
+// app's dev server, above all) is stopped, then the folder goes and the
+// branch stays.
 func (qr *queueRunner) removeBuildWorktree(rec *buildRecord) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if stopped := qr.r.opts.Worktrees.StopProcessesIn(ctx, rec.WorktreeDir); len(stopped) > 0 {
+		qr.logf("build %s: stopped what still ran in its folder: %s", rec.RunID, strings.Join(stopped, "; "))
+	}
 	wt := &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: rec.RunID}
 	if err := qr.r.opts.Worktrees.Remove(ctx, wt); err != nil {
 		qr.logf("build %s: removing worktree %s: %v", rec.RunID, rec.WorktreeDir, err)
@@ -481,6 +488,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// the place of a session the agent lost.
 	startFresh := func(text string, replacing bool) {
 		prompt := orDefault(rec.FirstPrompt, text)
+		if prompt != "" && rec.BaseSHA != "" && commitsSince(ctx, wt, rec.BaseSHA) > 0 {
+			prompt += "\n\nThis build continues on its branch. Read `git log --oneline " + rec.BaseSHA +
+				"..HEAD` and `git diff " + rec.BaseSHA + "` first to see what was done."
+		}
 		if err := start(prompt, false); err != nil {
 			qr.logf("build %s: starting the session: %v", runID, err)
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
@@ -493,7 +504,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		if replacing {
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Started a new session; the earlier conversation is in the build."})
 		}
-		if text != "" && text != prompt {
+		if text != "" && text != orDefault(rec.FirstPrompt, text) {
 			if err := sess.Send(ctx, text); err != nil {
 				qr.logf("build %s: sending to the new session: %v", runID, err)
 			}
@@ -747,20 +758,20 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 	// The run is over: its session ends and its record goes. The folder
-	// goes only when the builder dropped the build (the run was cancelled)
-	// and no other run on this Mac holds the same build, such as the run a
-	// re-issued build carries on in. When unsure, the folder stays. The
-	// branch always stays.
+	// goes only when the build is over, dropped (the run was cancelled) or
+	// its pull request merged (done), and no other run on this Mac holds the
+	// same build, such as the run a re-issued build carries on in. When
+	// unsure, the folder stays. The branch always stays.
 	stopSession()
 	endTurn()
 	qr.forgetBuild(runID)
 	switch {
-	case endStatus != "cancelled":
+	case endStatus != "cancelled" && endStatus != "done":
 		qr.logf("build %s: the run is %q, not dropped; keeping %s", runID, endStatus, rec.WorktreeDir)
 	case qr.buildHeldElsewhere(rec):
 		qr.logf("build %s: another run holds build %s; keeping %s", runID, rec.BuildID, rec.WorktreeDir)
 	default:
-		qr.logf("build %s: dropped; removing %s, keeping branch %s", runID, rec.WorktreeDir, rec.Branch)
+		qr.logf("build %s: %s; removing %s, keeping branch %s", runID, endStatus, rec.WorktreeDir, rec.Branch)
 		qr.removeBuildWorktree(rec)
 	}
 	return nil
@@ -841,4 +852,19 @@ func (qr *queueRunner) relayChanges(ctx context.Context, runID string, wt *workt
 	if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, Changes: changes}); err != nil {
 		qr.logf("build %s: update_build changes: %v", runID, err)
 	}
+}
+
+// commitsSince counts the commits on the build's branch beyond base, read
+// through the source repository as a ship reads them; 0 when git cannot say.
+func commitsSince(ctx context.Context, wt *worktree.Worktree, base string) int {
+	dir, env, ref, err := wt.PinnedGit(ctx, "git")
+	if err != nil {
+		return 0
+	}
+	out, err := GitHubLanding{}.runEnv(ctx, dir, env, "git", worktree.SafeGit("rev-list", "--count", base+".."+ref)...)
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(out))
+	return n
 }

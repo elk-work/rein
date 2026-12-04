@@ -33,7 +33,7 @@ func inside(path, dir string) bool {
 func (m *Manager) checkLive(dir string) error {
 	probe := m.LiveProcesses
 	if probe == nil {
-		probe = processesIn
+		probe = ProcessesIn
 	}
 	procs, err := probe(dir)
 	if err != nil {

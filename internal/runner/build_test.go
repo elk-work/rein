@@ -904,3 +904,31 @@ func TestUpgradeEndsABuildsWaitForASlot(t *testing.T) {
 		t.Errorf("the answer was delivered (%d) while the ordinary run held the slot", n)
 	}
 }
+
+// Continue after Drop: a new run on the same build, its record gone with the
+// old run. The claim's session id resumes the same conversation in the
+// build's own folder.
+func TestContinueAfterDropResumesSameSession(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk("sess-1")
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	if sp := s.Spec(); sp.ResumeID != "sess-1" || sp.WorktreeDir != filepath.Join(h.wts.root, "bld-1") {
+		t.Errorf("continue = resume %q dir %q, want sess-1 in the build's folder", sp.ResumeID, sp.WorktreeDir)
+	}
+}
+
+// A merged pull request ends the build's run as done: the build is over,
+// like a drop, so its folder goes and its branch stays.
+func TestMergedBuildEndsLikeADrop(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.push(map[string]any{"status": "done"})
+	waitFor(t, "the worktree removed", func() bool {
+		h.wts.mu.Lock()
+		defer h.wts.mu.Unlock()
+		return len(h.wts.removed) == 1 && len(h.wts.stopped) == 1
+	})
+}

@@ -54,6 +54,7 @@ type fakeWorktrees struct {
 	requests []worktree.Request
 	reaped   []string
 	removed  []string
+	stopped  []string
 	err      error
 	ark      worktree.ArkState
 }
@@ -105,6 +106,13 @@ func (f *fakeWorktrees) Remove(_ context.Context, wt *worktree.Worktree) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.removed = append(f.removed, wt.Dir)
+	return nil
+}
+
+func (f *fakeWorktrees) StopProcessesIn(_ context.Context, dir string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = append(f.stopped, dir)
 	return nil
 }
 
@@ -229,7 +237,9 @@ func (h *harness) prepare(opts runner.Options) runner.Options {
 	h.t.Helper()
 	opts.Config = h.cfg
 	opts.Store = h.store
-	opts.Worktrees = h.wts
+	if opts.Worktrees == nil {
+		opts.Worktrees = h.wts
+	}
 	opts.Out = h.log
 	if opts.HostCapabilities == nil {
 		// Injected, so that whether the machine running the tests happens to
