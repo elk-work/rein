@@ -738,6 +738,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		case port := <-previews:
 			looking = false
 			if port != rec.PreviewPort {
+				qr.logf("build %s: Preview port %d (was %d)", runID, port, rec.PreviewPort)
 				rec.PreviewPort = port
 				qr.saveBuild(rec)
 				if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, PreviewPort: &port}); err != nil {

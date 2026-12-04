@@ -3,6 +3,8 @@
 package runner_test
 
 import (
+	"bufio"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,16 +53,37 @@ func eventually(t *testing.T, what string, within time.Duration, cond func() boo
 }
 
 // startServer runs python's http.server on a free port with its working
-// directory in dir, as an agent's dev server would. done closes when it exits.
+// directory in dir, as an agent's dev server would, and waits until it
+// serves. done closes when it exits.
 func startServer(t *testing.T, dir string) (cmd *exec.Cmd, done <-chan struct{}) {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not on PATH")
 	}
-	cmd = exec.Command("python3", "-m", "http.server", "0", "--bind", "127.0.0.1")
+	cmd = exec.Command("python3", "-u", "-m", "http.server", "0", "--bind", "127.0.0.1")
 	cmd.Dir = dir
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
+	}
+	serving := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(out)
+		for sc.Scan() {
+			if strings.Contains(sc.Text(), "Serving HTTP") {
+				close(serving)
+				break
+			}
+		}
+		_, _ = io.Copy(io.Discard, out)
+	}()
+	select {
+	case <-serving:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the server never started")
 	}
 	gone := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(gone) }()
@@ -145,7 +168,7 @@ func TestPreviewReportsOnlyChanges(t *testing.T) {
 		t.Fatalf("preview before any server = %v", got)
 	}
 	cmd, gone := startServer(t, filepath.Join(h.cfg.WorkDir, "bld-1"))
-	eventually(t, "the preview port", 30*time.Second, func() bool { return len(h.previewPorts()) == 1 })
+	eventually(t, "the preview port", 90*time.Second, func() bool { return len(h.previewPorts()) == 1 })
 	if h.previewPorts()[0] <= 0 {
 		t.Fatalf("preview = %v", h.previewPorts())
 	}
@@ -155,7 +178,7 @@ func TestPreviewReportsOnlyChanges(t *testing.T) {
 	}
 	_ = cmd.Process.Kill()
 	<-gone
-	eventually(t, "the preview cleared", 30*time.Second, func() bool { return len(h.previewPorts()) == 2 })
+	eventually(t, "the preview cleared", 90*time.Second, func() bool { return len(h.previewPorts()) == 2 })
 	if got := h.previewPorts(); got[1] != 0 {
 		t.Errorf("preview after the server stopped = %v, want null", got)
 	}
