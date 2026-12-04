@@ -111,6 +111,9 @@ type buildRecord struct {
 	// Tasks are the build's tasks as Elk last said them: at the claim, then
 	// from each finish_build_task reply.
 	Tasks []elk.BuildTask `json:"tasks,omitempty"`
+	// SnapshotSHA is the sha256 of the last snapshot of the Preview Elk
+	// recorded: an unchanged picture is not sent again.
+	SnapshotSHA string `json:"snapshot_sha,omitempty"`
 }
 
 // taskLines is the build's task list as the session reads it, the work
@@ -502,7 +505,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	var askStep atomic.Int64 // what the next poll passes as ask_step
 	var goalRev atomic.Int64 // and as goal_rev
 	goalRev.Store(int64(rec.GoalRev))
-	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, &askStep, &goalRev, inbox)
+	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, wo.Build.Snapshots, &askStep, &goalRev, inbox)
 	setGoalState := func(state string) {
 		if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, GoalState: state}); err != nil {
 			qr.logf("build %s: update_build goal_state: %v", runID, err)
@@ -849,7 +852,31 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			return
 		}
 		looking = true
-		go func() { previews <- scanPreview(ctx, wt.Dir) }()
+		scan := previewScan // read on the loop: a test swaps it
+		go func() { previews <- scan(ctx, wt.Dir) }()
+	}
+	// Snapshots of the Preview, while the builder has them on: taken off the
+	// loop, one at a time, at each turn end, when the Preview moves, and when
+	// they are switched on. A look asked for while one runs follows it.
+	snapshotsOn := wo.Build.Snapshots
+	snaps := make(chan string, 1)
+	snapping, snapAgain, saidNoChrome := false, false, false
+	snapshot := func() {
+		switch {
+		case !snapshotsOn:
+		case !qr.r.chrome.OK():
+			if !saidNoChrome {
+				saidNoChrome = true
+				post(elk.Progress{Kind: elk.ProgressStep, Body: "Snapshots need Google Chrome on this Mac."})
+			}
+		case rec.PreviewURL == "":
+		case snapping:
+			snapAgain = true
+		default:
+			snapping = true
+			url, last := rec.PreviewURL, rec.SnapshotSHA
+			go func() { snaps <- qr.snapshotBuild(ctx, runID, url, last) }()
+		}
 	}
 
 	for !over {
@@ -884,6 +911,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, PreviewPort: &port, PreviewURL: pv.url}); err != nil {
 					qr.logf("build %s: update_build preview_port: %v", runID, err)
 				}
+				snapshot()
+			}
+
+		case sha := <-snaps:
+			snapping = false
+			if sha != rec.SnapshotSHA {
+				rec.SnapshotSHA = sha
+				qr.saveBuild(rec)
+			}
+			if snapAgain {
+				snapAgain = false
+				snapshot()
 			}
 
 		case <-tick.C:
@@ -962,6 +1001,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 						qr.logf("build %s: stopping the turn: %v", runID, err)
 					}
 				}
+			}
+			if in.Snapshots != snapshotsOn {
+				snapshotsOn = in.Snapshots
+				snapshot()
 			}
 			shipWanted = in.Ship && in.Comments == "" && in.Goal == nil
 			if in.Comments != "" {
@@ -1080,6 +1123,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				qr.relayChanges(ctx, runID, wt)
 				lookForPreview()
+				snapshot()
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 				if !te.LimitUntil.IsZero() {
 					trouble("limit", te.LimitUntil)
@@ -1192,10 +1236,14 @@ func sameFolder(a, b string) bool {
 // so the answer can wait up to one poll (about 25 seconds). Cancelling the
 // poll would risk a comment Elk hands out as it is cancelled; the fix is Elk
 // ending a poll when the run's holder posts an ask.
-func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep, goalRev *atomic.Int64, news chan<- elk.Inbox) {
+func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, snapshots bool,
+	askStep, goalRev *atomic.Int64, news chan<- elk.Inbox) {
 	fails := 0
 	// shipSaid is the last Ship handed on: a reply that ends it is news too.
 	shipSaid := false
+	// snapshotsSaid is the snapshots switch as the loop last heard it, from
+	// the claim and then each reply handed on: a switch alone is news.
+	snapshotsSaid := snapshots
 	for ctx.Err() == nil {
 		start := time.Now()
 		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()), int(goalRev.Load()))
@@ -1210,8 +1258,8 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor 
 			fails = 0
 			cursor = in.Cursor
 			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil ||
-				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) || in.Ship || shipSaid {
-				shipSaid = in.Ship
+				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) || in.Ship || shipSaid || in.Snapshots != snapshotsSaid {
+				shipSaid, snapshotsSaid = in.Ship, in.Snapshots
 				select {
 				case news <- *in:
 				case <-ctx.Done():

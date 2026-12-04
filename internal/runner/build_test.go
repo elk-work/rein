@@ -40,6 +40,15 @@ type buildElk struct {
 	// ship is the builder's Ship, on every reply until a pull request (or a
 	// refusal) ends it or a message cancels it, as Elk does.
 	ship bool
+	// snapshots is the builder's snapshots switch, on the claim and on every
+	// run_inbox reply, as Elk says it.
+	snapshots bool
+}
+
+func (b *buildElk) setSnapshots(on bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.snapshots = on
 }
 
 func (b *buildElk) requestShip() {
@@ -73,9 +82,13 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
 		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
 		once.Do(func() {
+			b.mu.Lock()
+			snapshots := b.snapshots
+			b.mu.Unlock()
 			reply = elktest.Reply{Text: order("run-1"), Structured: map[string]any{
 				"run_id": "run-1",
-				"build":  map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID},
+				"build": map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID,
+					"snapshots": snapshots},
 			}}
 		})
 		return reply
@@ -105,6 +118,7 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		}
 		cur := b.cur
 		ship := b.ship
+		snapshots := b.snapshots
 		b.mu.Unlock()
 		if next == nil {
 			time.Sleep(10 * time.Millisecond)
@@ -114,6 +128,9 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 			next["status"] = "running"
 		}
 		next["cursor"] = cur
+		if next["snapshots"] == nil {
+			next["snapshots"] = snapshots
+		}
 		if _, ok := args["goal_rev"]; ok {
 			next["ship"] = ship
 		}
