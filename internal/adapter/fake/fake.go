@@ -275,6 +275,13 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		s.rateLimit = &rl
 	}
 	s.ctx, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	if spec.Live {
+		// Made before the session is published below: a test that fetches it
+		// from a.sessions may call End or Emit at once.
+		s.inputs = make(chan string, 64)
+		s.inject = make(chan adapter.Event)
+		s.end = make(chan error, 1)
+	}
 
 	a.mu.Lock()
 	n := len(a.sessions)
@@ -291,9 +298,6 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		}
 	}
 	if spec.Live {
-		s.inputs = make(chan string, 64)
-		s.inject = make(chan adapter.Event)
-		s.end = make(chan error, 1)
 		go s.live(a.Turn)
 		return s, nil
 	}
