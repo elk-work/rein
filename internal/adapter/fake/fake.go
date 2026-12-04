@@ -305,6 +305,9 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	return s, nil
 }
 
+// LiveSessions implements [adapter.LiveCapable].
+func (a *Adapter) LiveSessions() bool { return true }
+
 // Specs returns every [adapter.RunSpec] this adapter was started with, in
 // order — what a test asserts the run loop actually asked for.
 func (a *Adapter) Specs() []adapter.RunSpec {

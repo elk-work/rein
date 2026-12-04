@@ -254,8 +254,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 
 	a, err := adapter.Get(qr.q.AgentKind)
+	if live, ok := a.(adapter.LiveCapable); err == nil && (!ok || !live.LiveSessions()) {
+		err = fmt.Errorf("agent kind %s cannot keep a session open across turns", qr.q.AgentKind)
+	}
 	if err != nil {
-		post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "This Mac can't run this kind of agent."})
+		post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "This Mac can't run builds with this kind of agent."})
 		trouble("crashed", time.Time{})
 		return err
 	}
@@ -334,6 +337,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// resent is a message given to a resumed session that has not yet
 		// shown it is alive, for a new session should it turn out gone.
 		resent string
+		// autoResumed is whether a session that ended on its own has been
+		// resumed since the builder last wrote: once, never in a loop.
+		autoResumed bool
 	)
 	beginTurn := func() bool {
 		if turn {
@@ -345,6 +351,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		hold, turn = h, true
 		h.setRun(runID)
+		autoResumed = false
 		if troubled {
 			trouble("", time.Time{})
 		}
@@ -657,9 +664,16 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					break
 				}
 				// The session ended on its own, outside a stop or a drop.
-				// One resume at once; if that fails, the build shows it.
-				qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
-				err := start("", true)
+				// One resume at once; if that fails, or that session ends
+				// too before the builder writes again, the build shows it.
+				var err error
+				if autoResumed {
+					err = fmt.Errorf("it ended again after one resume (%s)", ev.Text)
+				} else {
+					qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
+					autoResumed = true
+					err = start("", true)
+				}
 				if turn {
 					post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
 					endTurn()

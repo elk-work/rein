@@ -675,3 +675,66 @@ func TestMissingSessionStartsANewOne(t *testing.T) {
 		t.Errorf("sessions = %d, want the dead resume and one fresh start", n)
 	}
 }
+
+// A session that dies as it starts is resumed once, not for ever: the
+// second death reports crashed and waits for the builder.
+func TestResumeCrashLoopStopsAfterOneResume(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	s.End(errors.New("claude crashed"))
+	deadline := time.Now().Add(time.Second)
+	ended := 1
+	for time.Now().Before(deadline) {
+		ss := h.agent.Sessions()
+		for ; ended < len(ss); ended++ {
+			ss[ended].End(errors.New("claude crashed again"))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(h.agent.Sessions()); n != 2 {
+		t.Fatalf("sessions started in 1s of crashing: %d, want the first and one resume", n)
+	}
+	crashed := func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "crashed" {
+				return true
+			}
+		}
+		return false
+	}
+	waitFor(t, "crashed", crashed)
+	// The builder's next message tries again.
+	b.push(comment("Carry on."))
+	waitFor(t, "a resume for the message", func() bool { return len(h.agent.Sessions()) == 3 })
+}
+
+// liveless is an agent whose adapter cannot keep a session open.
+type liveless struct{ adapter.Adapter }
+
+func TestBuildRefusesAnAgentWithoutLiveSessions(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	adapter.Unregister(kind)
+	if err := adapter.Register(liveless{h.agent}); err != nil {
+		t.Fatal(err)
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the refusal", func() bool { return len(h.reports("turn_end")) == 1 })
+	if got := h.reports("turn_end")[0]; strings.Contains(got, "Rein") || got == "" {
+		t.Errorf("refusal = %q", got)
+	}
+	if n := len(h.agent.Sessions()); n != 0 {
+		t.Errorf("sessions = %d, want none", n)
+	}
+	waitFor(t, "crashed", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "crashed" {
+				return true
+			}
+		}
+		return false
+	})
+}

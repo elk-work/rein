@@ -300,6 +300,13 @@ type RunSpec struct {
 	Settings map[string]string
 }
 
+// LiveCapable is an adapter that serves [RunSpec.Live]: its sessions stay
+// open across turns and implement [TurnStopper]. A build is refused on any
+// other.
+type LiveCapable interface {
+	LiveSessions() bool
+}
+
 // TurnStopper is a session whose current turn can be stopped without ending
 // the session: a live session's Stop. The turn ends with an [EventTurnEnd]
 // whose Stopped is true, and the session takes the next message as before.
