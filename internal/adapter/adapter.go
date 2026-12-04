@@ -226,6 +226,21 @@ type RunSpec struct {
 	// ResumeID continues a prior session instead of starting a new one.
 	// Requires [CapResume].
 	ResumeID string
+
+	// Live keeps the session open across turns (an Elk V2 build): a turn's
+	// end is [EventTurnEnd], never [EventDone], and the session takes the
+	// next message through [Session.Send] until it is interrupted. Only an
+	// adapter that implements [TurnStopper] serves it.
+	Live bool
+
+	// SessionID is the vendor session id a live session starts with when
+	// ResumeID is empty, so the caller knows it before the first event.
+	SessionID string
+
+	// BaseSHA is the commit the live session's worktree was cut from. What
+	// was tracked there existed before the build; asks read it (deletes of
+	// what was there ask, deletes of what the build made do not).
+	BaseSHA string
 	// CostBaseline is already reported cumulative cost for ResumeID.
 	CostBaseline float64
 
@@ -283,6 +298,13 @@ type RunSpec struct {
 	// refuse a value it does not understand rather than guess; every other
 	// adapter ignores the table. The run loop fills it and never reads it.
 	Settings map[string]string
+}
+
+// TurnStopper is a session whose current turn can be stopped without ending
+// the session: a live session's Stop. The turn ends with an [EventTurnEnd]
+// whose Stopped is true, and the session takes the next message as before.
+type TurnStopper interface {
+	StopTurn(ctx context.Context) error
 }
 
 // RunPreparer is implemented by an adapter whose work order names something

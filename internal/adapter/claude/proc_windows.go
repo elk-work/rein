@@ -41,3 +41,7 @@ func killProcess(cmd *exec.Cmd) error {
 	}
 	return nil
 }
+
+// reapGroupExceptLeader is a no-op on Windows, which has no process group to
+// enumerate; a stopped turn's background tasks there end with the session.
+func reapGroupExceptLeader(*exec.Cmd) {}

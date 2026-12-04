@@ -565,8 +565,13 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 		args = append(args, "--disallowedTools")
 		args = append(args, spec.DeniedTools...)
 	}
+	// A live session's first start names its id, so the caller has it before
+	// any event; a resume re-passes every other flag unchanged (claude drops
+	// back to the default permission mode otherwise: the V2 spike, D3).
 	if spec.ResumeID != "" {
 		args = append(args, "--resume", spec.ResumeID)
+	} else if spec.Live && spec.SessionID != "" {
+		args = append(args, "--session-id", spec.SessionID)
 	}
 
 	// The MCP config is written and passed on EVERY run, including one whose

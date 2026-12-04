@@ -385,6 +385,11 @@ type decoder struct {
 	// on Oct 14 (ark:rein#83).
 	emptyTurn bool
 
+	// aborted reports whether the last result line was a turn the agent's
+	// interrupt cut short: `error_during_execution` with terminal_reason
+	// `aborted_tools` (measured on 2.1.336).
+	aborted bool
+
 	// clock stamps a rate-limit reading's SampledAt. Nil is the wall clock;
 	// tests set it so a fixture decodes to the same reading every time.
 	clock func() time.Time
@@ -758,6 +763,7 @@ func (d *decoder) decodeResult(sl streamLine, raw json.RawMessage) ([]adapter.Ev
 		}
 	}
 
+	d.aborted = sl.Subtype == "error_during_execution" && sl.TerminalReason == "aborted_tools"
 	d.emptyTurn = status == adapter.StatusSucceeded && sl.NumTurns == 0 &&
 		strings.TrimSpace(sl.Result) == "" &&
 		(sl.Usage == nil || sl.Usage.InputTokens == 0 && sl.Usage.OutputTokens == 0)

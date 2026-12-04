@@ -88,6 +88,16 @@ type Session struct {
 	bgSummary atomic.Value // string
 	bgGivenUp atomic.Bool
 
+	// Live sessions (spec.Live). inTurn is true from a message written to
+	// the agent until its turn's result; turnStarted is when that turn began
+	// and firstWrite when anything was first written, both awake readings.
+	// stopRequested marks the turn a StopTurn ended.
+	inTurn        atomic.Bool
+	turnStarted   atomic.Int64
+	firstWrite    atomic.Int64
+	stopRequested atomic.Bool
+	stopSeq       atomic.Int64
+
 	emitMu     sync.Mutex
 	seq        uint64
 	emitClosed bool
@@ -254,7 +264,8 @@ func (s *Session) killNow() error {
 // killRepeat is how long killNow waits before signalling the group again.
 const killRepeat = 250 * time.Millisecond
 
-// writeUserMessage puts one stream-json user message on stdin.
+// writeUserMessage puts one stream-json user message on stdin. On a live
+// session it also starts a turn, which is what arms the turn's clocks.
 func (s *Session) writeUserMessage(text string) error {
 	blob, err := json.Marshal(map[string]any{
 		"type": "user",
@@ -266,7 +277,19 @@ func (s *Session) writeUserMessage(text string) error {
 	if err != nil {
 		return fmt.Errorf("claude: encoding the user message: %w", err)
 	}
+	if s.spec.Live {
+		now := s.awakeNow()
+		s.firstWrite.CompareAndSwap(0, now)
+		if !s.inTurn.Swap(true) {
+			s.turnStarted.Store(now)
+		}
+		s.markActivity()
+	}
+	return s.writeLine(blob)
+}
 
+// writeLine puts one NDJSON line on stdin.
+func (s *Session) writeLine(blob []byte) error {
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
 	if s.stdinClosed {
@@ -383,6 +406,9 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 	// empty is a result line for a turn with no work in it (decoder.emptyTurn).
 	// It ends nothing; it stands only if the stream ends with no other result.
 	var empty *adapter.Result
+	// last is a live session's latest turn result, which stands as the
+	// session's when the process ends.
+	var last *adapter.Result
 	authChecked := false
 	for scanner.Scan() {
 		s.markActivity()
@@ -429,6 +455,16 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 			}
 		}
 
+		if s.spec.Live {
+			// A live session's result is a turn boundary, never its end: the
+			// process waits for the next message, and stdin stays open. The
+			// resume flush's empty turn is not the agent's and ends nothing.
+			if res != nil && !s.dec.emptyTurn {
+				last = res
+				s.endTurn(res)
+			}
+			continue
+		}
 		if res == nil || result != nil {
 			continue
 		}
@@ -494,12 +530,70 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 	if result == nil && pending == nil {
 		result = empty
 	}
+	if result == nil {
+		result = last
+	}
 
 	// The stream is finished; make sure the process is too, then reap it.
 	s.closeStdin()
 	waitErr := s.cmd.Wait()
 
 	return s.terminalEvent(result, scanErr, waitErr)
+}
+
+// endTurn reports a live session's turn as over.
+func (s *Session) endTurn(res *adapter.Result) {
+	te := &adapter.TurnEnd{Text: res.Summary}
+	te.Stopped = s.stopRequested.Swap(false) || s.dec.aborted
+	if res.Status != adapter.StatusSucceeded {
+		if rl := s.dec.rateLimit; rl != nil && rl.Exhausted && rl.ExhaustedUntil.After(time.Now()) {
+			te.LimitUntil = rl.ExhaustedUntil
+		}
+	}
+	s.inTurn.Store(false)
+	s.emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: te, Text: res.Summary})
+}
+
+// StopTurn implements [adapter.TurnStopper] for a live session: Claude
+// Code's own `interrupt` control request, which ends the turn in about a
+// quarter of a second and keeps the process (measured on 2.1.336, the V2
+// spike). Never SIGINT: that ends the whole process.
+//
+// The interrupt does not reap the agent's background tasks, so StopTurn also
+// kills every other process in the session's process group, never claude
+// itself. The group is claude and whatever it started — tool shells,
+// background tasks, hook commands. A live session is started with no MCP
+// servers of its own (--strict-mcp-config with an empty set), so nothing in
+// the group is a server the next turn needs.
+func (s *Session) StopTurn(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.spec.Live {
+		return fmt.Errorf("%w: only a live session stops a turn", adapter.ErrNotSupported)
+	}
+	select {
+	case <-s.done:
+		return adapter.ErrSessionClosed
+	default:
+	}
+	if !s.inTurn.Load() {
+		return nil
+	}
+	s.stopRequested.Store(true)
+	blob, _ := json.Marshal(map[string]any{
+		"type":       "control_request",
+		"request_id": fmt.Sprintf("rein-stop-%d", s.stopSeq.Add(1)),
+		"request":    map[string]any{"subtype": "interrupt"},
+	})
+	if err := s.writeLine(blob); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	cmd := s.cmd
+	s.mu.Unlock()
+	reapGroupExceptLeader(cmd)
+	return nil
 }
 
 // abandon records that the session ended with the agent's background work
@@ -660,6 +754,12 @@ func (s *Session) watch(stop <-chan struct{}) {
 			// shell watching a CI run is silent for as long as the run takes.
 			// The wait has its own bound instead.
 			waitingOnWork := s.bgSince.Load() != 0 && s.bgLive.Load() > 0
+			if s.spec.Live {
+				if s.watchLive(now, startup, idle, total) {
+					return
+				}
+				continue
+			}
 			switch {
 			case !s.initSeen.Load() && since(now, attemptStarted) > startup:
 				s.timeout(fmt.Sprintf("no session start within %s", startup))
@@ -683,6 +783,27 @@ func (s *Session) watch(stop <-chan struct{}) {
 			}
 		}
 	}
+}
+
+// watchLive is watch for a live session: startup is measured from the first
+// message written (a resume without a prompt says nothing until spoken to),
+// and idle and total run only inside a turn, total per turn. A session idle
+// between turns is a builder thinking, not an agent gone silent.
+func (s *Session) watchLive(now int64, startup, idle, total time.Duration) bool {
+	first := s.firstWrite.Load()
+	inTurn := s.inTurn.Load()
+	switch {
+	case first != 0 && !s.initSeen.Load() && since(now, first) > startup:
+		s.timeout(fmt.Sprintf("no session start within %s", startup))
+		return true
+	case inTurn && total > 0 && since(now, s.turnStarted.Load()) > total:
+		s.timeout(fmt.Sprintf("a turn exceeded its budget of %s", total))
+		return true
+	case inTurn && idle > 0 && s.initSeen.Load() && since(now, s.lastActivity.Load()) > idle:
+		s.timeout(s.redact(fmt.Sprintf("no event for %s in a turn", idle)))
+		return true
+	}
+	return false
 }
 
 // bgWaitState is watch's own memory of one background-work wait. Every field
@@ -954,7 +1075,7 @@ func (s *Session) trackRequest(raw []byte) {
 
 func (s *Session) idleTimeout(idle time.Duration) {
 	s.mu.Lock()
-	if s.modelActive && len(s.unanswered) == 0 && s.sessionID != "" && !s.resumed && !s.interrupted && !s.timedOut {
+	if !s.spec.Live && s.modelActive && len(s.unanswered) == 0 && s.sessionID != "" && !s.resumed && !s.interrupted && !s.timedOut {
 		s.resumed, s.resumePending = true, true
 		s.mu.Unlock()
 		_ = s.killNow()

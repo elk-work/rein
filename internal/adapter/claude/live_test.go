@@ -1,0 +1,321 @@
+//go:build !windows
+
+package claude
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/elk-work/rein/internal/adapter"
+)
+
+// Live sessions (Elk V2 builds): one claude process kept open across turns.
+// The stub below stands in for `claude -p --input-format stream-json` the
+// way claude 2.1.336 behaved in the V2 spike (docs: the scout repo's
+// 2026-12-03-elk-v2-claude-headless-spike.md): a result line per turn, the
+// process alive after it, and an `interrupt` control request ending the turn
+// with `error_during_execution` / `aborted_tools`.
+
+const liveInit = `{"type":"system","subtype":"init","session_id":"live-1","model":"m","permissionMode":"bypassPermissions","claude_code_version":"2.1.336","apiKeySource":"none"}`
+
+// liveResult is a successful turn's result line.
+func liveResult(text string) string {
+	return `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"live-1","result":"` + text + `","usage":{"input_tokens":1,"output_tokens":1}}`
+}
+
+// liveStub writes a stub claude. onUser is shell run for every user message,
+// with $n the message's number from 1 and $line the line itself; empty means
+// "answer the turn at once". An interrupt request ends the turn as claude
+// does, and the process stays.
+func liveStub(t *testing.T, onUser string) string {
+	t.Helper()
+	if onUser == "" {
+		onUser = `echo '` + liveResult("turn '$n'") + `'`
+	}
+	script := "#!/bin/sh\n" +
+		"echo '" + liveInit + "'\n" +
+		"n=0\n" +
+		"while IFS= read -r line; do\n" +
+		"  case \"$line\" in\n" +
+		"    *'\"subtype\":\"interrupt\"'*)\n" +
+		"      echo '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"x\",\"response\":{\"still_queued\":[]}}}'\n" +
+		"      echo '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"stop_reason\":\"tool_use\",\"terminal_reason\":\"aborted_tools\",\"session_id\":\"live-1\"}' ;;\n" +
+		"    *'\"type\":\"user\"'*)\n" +
+		"      n=$((n+1))\n" +
+		"      " + strings.ReplaceAll(onUser, "\n", "\n      ") + " ;;\n" +
+		"  esac\n" +
+		"done\n"
+	path := filepath.Join(t.TempDir(), "claude-live")
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func startLive(t *testing.T, bin string, spec adapter.RunSpec) *Session {
+	t.Helper()
+	spec.Live = true
+	if spec.WorktreeDir == "" {
+		spec.WorktreeDir = t.TempDir()
+	}
+	if spec.Prompt == "" {
+		spec.Prompt = "first"
+	}
+	if spec.PermissionMode == "" {
+		spec.PermissionMode = adapter.PermissionFull
+	}
+	a := &Adapter{Binary: bin, DisableWatchdog: true}
+	sess, err := a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	s := sess.(*Session)
+	t.Cleanup(func() {
+		_ = s.killNow()
+		for range s.Events() {
+		}
+	})
+	return s
+}
+
+// nextEvent waits for the next event of one of kinds, skipping others. It
+// fails on a terminal event unless one of kinds is terminal.
+func nextEvent(t *testing.T, s adapter.Session, within time.Duration, kinds ...adapter.EventKind) adapter.Event {
+	t.Helper()
+	deadline := time.After(within)
+	for {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok {
+				t.Fatalf("the session ended while waiting for %v", kinds)
+			}
+			if slices.Contains(kinds, ev.Kind) {
+				return ev
+			}
+			if ev.Kind.Terminal() {
+				t.Fatalf("the session ended (%s: %v) while waiting for %v", ev.Kind, ev.Err, kinds)
+			}
+		case <-deadline:
+			t.Fatalf("no %v within %s", kinds, within)
+		}
+	}
+}
+
+// quietFor reports whether the session emitted nothing terminal for d.
+func quietFor(s adapter.Session, d time.Duration) bool {
+	deadline := time.After(d)
+	for {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok || ev.Kind.Terminal() {
+				return false
+			}
+		case <-deadline:
+			return true
+		}
+	}
+}
+
+func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+func TestLiveSessionStaysOpenAfterResult(t *testing.T) {
+	s := startLive(t, liveStub(t, ""), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if ev.TurnEnd == nil || ev.TurnEnd.Stopped || ev.TurnEnd.Text != "turn 1" {
+		t.Fatalf("first turn end = %+v", ev.TurnEnd)
+	}
+	if err := s.Send(context.Background(), "second"); err != nil {
+		t.Fatalf("Send between turns: %v", err)
+	}
+	ev = nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if ev.TurnEnd.Text != "turn 2" {
+		t.Fatalf("second turn end = %+v", ev.TurnEnd)
+	}
+	if !alive(s.cmd.Process.Pid) {
+		t.Fatal("the process ended after a turn")
+	}
+}
+
+func TestNonLiveSessionStillClosesAtResult(t *testing.T) {
+	sess := startStub(t, liveStub(t, ""), adapter.RunSpec{})
+	evs := drain(t, sess)
+	last := evs[len(evs)-1]
+	if last.Kind != adapter.EventDone || last.Result.Summary != "turn 1" {
+		t.Fatalf("last event = %s %+v", last.Kind, last.Result)
+	}
+	for _, ev := range evs {
+		if ev.Kind == adapter.EventTurnEnd {
+			t.Fatal("a run session emitted a turn end")
+		}
+	}
+}
+
+func TestLiveIdleClockOnlyRunsInATurn(t *testing.T) {
+	// Turn 2 never answers.
+	s := startLive(t, liveStub(t, `[ "$n" = 1 ] && echo '`+liveResult("turn '$n'")+`'`),
+		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: 50 * time.Millisecond}})
+	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if !quietFor(s, 300*time.Millisecond) {
+		t.Fatal("an idle session between turns was killed")
+	}
+	if err := s.Send(context.Background(), "second"); err != nil {
+		t.Fatal(err)
+	}
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventError, adapter.EventDone)
+	if ev.Result == nil || ev.Result.Status != adapter.StatusTimedOut {
+		t.Fatalf("a silent turn ended %s %+v, want timed out", ev.Kind, ev.Result)
+	}
+}
+
+func TestLiveTotalTimeoutIsPerTurn(t *testing.T) {
+	// Turns 1 and 2 answer at once; turn 3 keeps talking and never ends.
+	chatter := `{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"still going"}]}}`
+	s := startLive(t, liveStub(t, `if [ "$n" -lt 3 ]; then echo '`+liveResult("turn '$n'")+`'; else
+( while :; do echo '`+chatter+`'; sleep 0.05; done ) &
+fi`), adapter.RunSpec{Timeouts: adapter.Timeouts{Total: 400 * time.Millisecond}})
+	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if !quietFor(s, 500*time.Millisecond) {
+		t.Fatal("the session was killed between turns")
+	}
+	_ = s.Send(context.Background(), "two")
+	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	_ = s.Send(context.Background(), "three")
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventError, adapter.EventDone)
+	if ev.Result == nil || ev.Result.Status != adapter.StatusTimedOut {
+		t.Fatalf("an endless turn ended %s %+v, want timed out", ev.Kind, ev.Result)
+	}
+}
+
+// Review Focus 3: Stop during a long tool call. The turn ends, the tool's
+// children are gone, the process stays, and the next message runs in the
+// same session. The stub starts a long child the way a background Bash does.
+func TestStopTurnDuringBashKeepsSession(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child")
+	toolUse := `{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"python3 -c \"import time; time.sleep(60)\""}}]}}`
+	s := startLive(t, liveStub(t, `if [ "$n" = 1 ]; then echo '`+toolUse+`'; sleep 60 & echo $! > `+pidFile+`; else echo '`+liveResult("turn '$n'")+`'; fi`), adapter.RunSpec{})
+	nextEvent(t, s, 10*time.Second, adapter.EventToolUse)
+	var child int
+	for i := 0; i < 200 && child == 0; i++ {
+		b, _ := os.ReadFile(pidFile)
+		child, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		time.Sleep(10 * time.Millisecond)
+	}
+	if child == 0 || !alive(child) {
+		t.Fatal("the stub's tool child never started")
+	}
+
+	var stopper adapter.TurnStopper = s
+	start := time.Now()
+	if err := stopper.StopTurn(context.Background()); err != nil {
+		t.Fatalf("StopTurn: %v", err)
+	}
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if !ev.TurnEnd.Stopped {
+		t.Errorf("turn end after a stop = %+v, want Stopped", ev.TurnEnd)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("the stop took %s", d)
+	}
+	for i := 0; i < 100 && alive(child); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if alive(child) {
+		t.Error("the tool's child process outlived the stop")
+	}
+	if !alive(s.cmd.Process.Pid) {
+		t.Fatal("Stop ended claude itself")
+	}
+	_ = s.Send(context.Background(), "next")
+	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd); ev.TurnEnd.Stopped || ev.TurnEnd.Text != "turn 2" {
+		t.Errorf("the next message's turn = %+v", ev.TurnEnd)
+	}
+}
+
+func TestStopTurnSendsInterruptNotASignal(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "stdin")
+	s := startLive(t, liveStub(t, `echo "$line" >> `+log+`; [ "$n" = 1 ] && echo '`+liveResult("turn '$n'")+`'`), adapter.RunSpec{})
+	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	_ = s.Send(context.Background(), "hang")
+	time.Sleep(100 * time.Millisecond)
+	if err := s.StopTurn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd); !ev.TurnEnd.Stopped {
+		t.Errorf("turn end = %+v", ev.TurnEnd)
+	}
+	if !alive(s.cmd.Process.Pid) {
+		t.Fatal("the process died")
+	}
+}
+
+func liveArgs(t *testing.T, spec adapter.RunSpec) []string {
+	t.Helper()
+	a := &Adapter{DisableWatchdog: true}
+	spec.Live = true
+	spec.WorktreeDir = "/wt"
+	spec.PermissionMode = adapter.PermissionFull
+	s := &Session{tmpDir: t.TempDir()}
+	args, err := a.buildArgs(spec, "bypassPermissions", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return args
+}
+
+func TestBuildArgsLiveFirstStartUsesSessionID(t *testing.T) {
+	args := liveArgs(t, adapter.RunSpec{SessionID: "11111111-1111-4111-8111-111111111111", Prompt: "go"})
+	if !containsSeq(args, []string{"--session-id", "11111111-1111-4111-8111-111111111111"}) {
+		t.Errorf("argv has no --session-id: %v", args)
+	}
+	if slices.Contains(args, "--resume") {
+		t.Errorf("a first start resumes: %v", args)
+	}
+}
+
+// D3: resume keeps the session id but drops back to the default permission
+// mode unless re-passed, so the resume argv is the first start's with only
+// --session-id X swapped for --resume X.
+func TestBuildArgsResumeRepassesEveryFlag(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	spec := adapter.RunSpec{SessionID: id, Prompt: "go", Model: "m", Effort: "high",
+		SystemPrompt: "sys", DeniedTools: []string{"X"}}
+	first := liveArgs(t, spec)
+	spec.ResumeID = id
+	resumed := liveArgs(t, spec)
+	want := slices.Clone(first)
+	i := slices.Index(want, "--session-id")
+	want[i] = "--resume"
+	norm := func(a []string) []string {
+		out := slices.Clone(a)
+		for j, v := range out {
+			if j > 0 && (out[j-1] == "--mcp-config" || out[j-1] == "--settings") {
+				out[j] = filepath.Base(v)
+			}
+		}
+		return out
+	}
+	if !slices.Equal(norm(resumed), norm(want)) {
+		t.Errorf("resume argv\n got %v\nwant %v", resumed, want)
+	}
+}
+
+func TestLimitTurnEndCarriesResetTime(t *testing.T) {
+	reset := time.Now().Add(2 * time.Hour).Unix()
+	rl := `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":` + strconv.FormatInt(reset, 10) + `}}`
+	failed := `{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"live-1","result":"limit"}`
+	s := startLive(t, liveStub(t, `echo '`+rl+`'; echo '`+failed+`'`), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if ev.TurnEnd.LimitUntil.Unix() != reset {
+		t.Errorf("LimitUntil = %v, want %v", ev.TurnEnd.LimitUntil, time.Unix(reset, 0))
+	}
+	if ev.TurnEnd.Stopped {
+		t.Error("a limit turn read as a stop")
+	}
+}
