@@ -433,3 +433,69 @@ func TestNonBuildRunUnchanged(t *testing.T) {
 		t.Errorf("submitted %q, want ready", got)
 	}
 }
+
+// Review Focus 4: the subscription limit runs out mid-turn. The build says
+// when it resets and offers Try again; Rein neither resumes nor calls it
+// crashed, and the next turn clears it.
+func TestLimitTurnSetsTroubleNotCrash(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	until := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	first := true
+	h.agent.Turn = func(string) []adapter.Event {
+		if first {
+			first = false
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{LimitUntil: until}}}
+		}
+		return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the limit", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "limit" {
+				return c.Arg("trouble_until") == until.UTC().Format(time.RFC3339)
+			}
+		}
+		return false
+	})
+	want := "Your Claude Code limit resets at " + until.Local().Format("3:04 PM") + "."
+	if got := h.reports("turn_end"); len(got) != 1 || got[0] != want {
+		t.Errorf("turn end = %q, want %q", got, want)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := len(h.agent.Sessions()); n != 1 {
+		t.Errorf("sessions = %d; a limit is not a crash to resume from", n)
+	}
+	for _, c := range h.elk.CallsTo("update_build") {
+		if c.Arg("trouble") == "crashed" {
+			t.Error("a limit was reported as a crash")
+		}
+	}
+	b.push(comment("Carry on."))
+	waitFor(t, "trouble cleared by the next turn", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if v, ok := c.Args["trouble"]; ok && v == nil {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestCrashAfterFailedResumeSetsCrashed(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	h.agent.StartErr = errors.New("claude will not start")
+	s.End(errors.New("claude crashed"))
+	waitFor(t, "crashed", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "crashed" {
+				return true
+			}
+		}
+		return false
+	})
+}

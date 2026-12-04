@@ -163,9 +163,9 @@ func TestNonLiveSessionStillClosesAtResult(t *testing.T) {
 func TestLiveIdleClockOnlyRunsInATurn(t *testing.T) {
 	// Turn 2 never answers.
 	s := startLive(t, liveStub(t, `[ "$n" = 1 ] && echo '`+liveResult("turn '$n'")+`'`),
-		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: 200 * time.Millisecond}})
+		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: 500 * time.Millisecond}})
 	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
-	if !quietFor(s, 600*time.Millisecond) {
+	if !quietFor(s, 1200*time.Millisecond) {
 		t.Fatal("an idle session between turns was killed")
 	}
 	if err := s.Send(context.Background(), "second"); err != nil {
@@ -182,9 +182,9 @@ func TestLiveTotalTimeoutIsPerTurn(t *testing.T) {
 	chatter := `{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"still going"}]}}`
 	s := startLive(t, liveStub(t, `if [ "$n" -lt 3 ]; then echo '`+liveResult("turn '$n'")+`'; else
 ( while :; do echo '`+chatter+`'; sleep 0.05; done ) &
-fi`), adapter.RunSpec{Timeouts: adapter.Timeouts{Total: 400 * time.Millisecond}})
+fi`), adapter.RunSpec{Timeouts: adapter.Timeouts{Total: 1500 * time.Millisecond}})
 	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
-	if !quietFor(s, 500*time.Millisecond) {
+	if !quietFor(s, 2*time.Second) {
 		t.Fatal("the session was killed between turns")
 	}
 	_ = s.Send(context.Background(), "two")
@@ -430,9 +430,9 @@ func TestOpenAskPausesWatchdogs(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "responses")
 	// After the answer the turn goes silent, so the clocks must kill it.
 	s := startLive(t, liveStub(t, `echo '`+canUse("r1", "npm install x")+`'`, onResponse(log, ":")),
-		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: 400 * time.Millisecond, Total: 400 * time.Millisecond}})
+		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: time.Second, Total: 1500 * time.Millisecond}})
 	nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest)
-	if !quietFor(s, 1200*time.Millisecond) {
+	if !quietFor(s, 3*time.Second) {
 		t.Fatal("a turn waiting on the builder was killed")
 	}
 	_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: "r1", Allow: true})

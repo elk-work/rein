@@ -213,7 +213,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			qr.logf("build %s: %v", runID, err)
 		}
 	}
+	// troubled is whether the build shows trouble now; the next turn clears
+	// it.
+	troubled := false
 	trouble := func(what string, until time.Time) {
+		troubled = what != ""
 		if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, Trouble: &what, TroubleUntil: until}); err != nil {
 			qr.logf("build %s: update_build trouble: %v", runID, err)
 		}
@@ -280,10 +284,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	} else {
 		spec.PassEnv = qr.passEnv(false)
 	}
-	qr.redact.Store(secretenv.NewRedactor(qr.withOwnToken(values)))
+	// Asks and Changes leave the Mac, so a build's redactor also scans for
+	// common key formats whatever the queue holds (answer 6).
+	qr.redact.Store(secretenv.NewRedactor(qr.withOwnToken(values)).WithKeyScan())
 
-	// The inbox, polled beside the loop. askStep is what the next poll
-	// passes: above zero while an ask is open.
+	// The inbox, polled beside the loop.
 	inbox := make(chan elk.Inbox)
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer stopPoll()
@@ -296,6 +301,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		hold    *slotHold
 		askID   string
 		dropped int // asks withdrawn whose release Elk has still to send
+		// begun is whether the session has ever started, here or before a
+		// restart: until it has, there is nothing to resume.
+		begun = resuming || wo.Build.SessionID != ""
 	)
 	beginTurn := func() bool {
 		if turn {
@@ -307,6 +315,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		hold, turn = h, true
 		h.setRun(runID)
+		if troubled {
+			trouble("", time.Time{})
+		}
 		qr.r.awake.Hold()
 		rec.InTurn = true
 		qr.saveBuild(rec)
@@ -341,7 +352,13 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		if err != nil {
 			return err
 		}
-		sess, events = s, s.Events()
+		sess, events, begun = s, s.Events(), true
+		if !resume {
+			// D3 (RESUME-1): the id is the build's for good, so it is said once.
+			if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, SessionID: rec.SessionID}); err != nil {
+				qr.logf("build %s: update_build session: %v", runID, err)
+			}
+		}
 		return nil
 	}
 	stopSession := func() {
@@ -363,6 +380,16 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			stopSession()
 		}
+		if !begun {
+			// The first start failed: this message starts the session.
+			if err := start(text, false); err != nil {
+				qr.logf("build %s: starting the session: %v", runID, err)
+				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
+				trouble("crashed", time.Time{})
+				endTurn()
+			}
+			return
+		}
 		if err := start("", true); err != nil {
 			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session stopped unexpectedly."})
@@ -375,7 +402,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 
-	if !resuming && wo.Build.SessionID == "" {
+	if !begun {
 		// The first turn: the builder's sentence, in a new session.
 		if beginTurn() {
 			if err := start(wo.Text, false); err != nil {
@@ -383,8 +410,6 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
 				trouble("crashed", time.Time{})
 				endTurn()
-			} else if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, SessionID: rec.SessionID}); err != nil {
-				qr.logf("build %s: update_build session: %v", runID, err)
 			}
 		}
 	} else {
@@ -510,19 +535,43 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				post(elk.Progress{Kind: elk.ProgressAsk, Body: orDefault(p.Summary, p.Tool), Why: askWhy(p.Kind)})
 			case adapter.EventTurnEnd:
 				body := "Done for now"
-				if te := ev.TurnEnd; te != nil && te.Stopped {
+				te := ev.TurnEnd
+				if te == nil {
+					te = &adapter.TurnEnd{}
+				}
+				if te.Stopped {
 					body = "Stopped"
 				}
+				if !te.LimitUntil.IsZero() {
+					// No resume until the builder says Try again.
+					body = "Your Claude Code limit resets at " + te.LimitUntil.Local().Format("3:04 PM") + "."
+				}
+				qr.relayChanges(ctx, runID, wt)
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
+				if !te.LimitUntil.IsZero() {
+					trouble("limit", te.LimitUntil)
+				}
 				endTurn()
 			case adapter.EventDone, adapter.EventError:
-				// The session ended on its own. The next message resumes it.
-				qr.logf("build %s: the session ended (%s); the next message resumes it", runID, ev.Kind)
+				// The session ended on its own, outside a stop or a drop.
+				// One resume at once; if that fails, the build shows it.
+				qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
 				sess, events = nil, nil
-				askID = ""
+				if askID != "" {
+					askID = ""
+					dropped++
+					if err := qr.elk.RetractAsk(ctx, runID, "The session stopped before an answer."); err != nil {
+						qr.logf("build %s: retracting the dead session's ask: %v", runID, err)
+					}
+				}
+				err := start("", true)
 				if turn {
 					post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
 					endTurn()
+				}
+				if err != nil {
+					qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+					trouble("crashed", time.Time{})
 				}
 			}
 		}
@@ -575,5 +624,20 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor,
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// relayChanges sends the build's Changes, redacted, after a turn.
+func (qr *queueRunner) relayChanges(ctx context.Context, runID string, wt *worktree.Worktree) {
+	changes, err := buildChanges(ctx, wt, qr.redactString)
+	if err != nil {
+		qr.logf("build %s: reading its changes: %v", runID, err)
+		return
+	}
+	if changes == nil {
+		changes = []elk.BuildChange{}
+	}
+	if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, Changes: changes}); err != nil {
+		qr.logf("build %s: update_build changes: %v", runID, err)
 	}
 }
