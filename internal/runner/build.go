@@ -977,6 +977,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					post(elk.Progress{Kind: elk.ProgressStep, Body: "Updated the plan", Plan: p})
 					break
 				}
+				if ev.Tool != nil && strings.HasSuffix(ev.Tool.Name, "set_build_steps") {
+					break // the step count rides the next line; the call itself is not news
+				}
 				body := "Used " + ev.Text
 				if cmd := toolCommand(ev.Tool); cmd != "" {
 					body = "Ran `" + firstLine(cmd) + "`"
