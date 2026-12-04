@@ -55,7 +55,8 @@ const (
 	GoalTimeCap  = 2 * time.Hour
 )
 
-// buildTick is a build's periodic tick: the goal's time cap.
+// buildTick is a build's periodic tick: the goal's time cap, and a look for
+// the Preview.
 var buildTick = 30 * time.Second
 
 // buildClock is what a goal's turn time is measured on.
@@ -93,6 +94,8 @@ type buildRecord struct {
 	GoalRev    int    `json:"goal_rev,omitempty"`
 	Goal       string `json:"goal,omitempty"`
 	GoalChecks int    `json:"goal_checks,omitempty"`
+	// PreviewPort is the Preview port last sent to Elk, 0 for none.
+	PreviewPort int `json:"preview_port,omitempty"`
 }
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
@@ -219,7 +222,10 @@ func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
 		"belongs to, or offer to hand it to the Assistant, rather than doing it here.\n\n" +
 		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
 		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
-		"say so. Never push or open a pull request unless they ask.")
+		"say so. Never push or open a pull request yourself: the builder ships from Elk.\n\n" +
+		"Commit your work with a clear message when a piece of it is done: the builder ships what you committed.\n\n" +
+		"When there is something to see, keep the app's dev server running in the background from this folder, " +
+		"on localhost, and say so; the builder sees it in Preview.")
 	if camp = strings.TrimSpace(camp); camp != "" {
 		b.WriteString("\n\n## This camp\n\n" + camp)
 	}
@@ -659,6 +665,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	tick := time.NewTicker(buildTick)
 	defer tick.Stop()
+	// The Preview is looked for off the loop (lsof reads every process),
+	// one look at a time, at every turn end and every tick while a session
+	// runs; Elk hears only a change.
+	previews := make(chan int, 1)
+	looking := false
+	lookForPreview := func() {
+		if looking {
+			return
+		}
+		looking = true
+		go func() { previews <- scanPreview(ctx, wt.Dir) }()
+	}
 
 	for !over {
 		// A message Elk handed back on a report's reply rather than on
@@ -672,7 +690,20 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			// Shutting down: the build carries on at the next start.
 			return nil
 
+		case port := <-previews:
+			looking = false
+			if port != rec.PreviewPort {
+				rec.PreviewPort = port
+				qr.saveBuild(rec)
+				if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, PreviewPort: &port}); err != nil {
+					qr.logf("build %s: update_build preview_port: %v", runID, err)
+				}
+			}
+
 		case <-tick.C:
+			if sess != nil {
+				lookForPreview()
+			}
 			now := buildClock.Awake()
 			if rec.Goal != "" && turn && hold != nil {
 				// Turn time only: not while an ask waits on the builder.
@@ -852,6 +883,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					}
 				}
 				qr.relayChanges(ctx, runID, wt)
+				lookForPreview()
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 				if !te.LimitUntil.IsZero() {
 					trouble("limit", te.LimitUntil)

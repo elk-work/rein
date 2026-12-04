@@ -1023,6 +1023,8 @@ type BuildUpdate struct {
 	TroubleUntil time.Time
 	// GoalState is the goal's state: `working`, `met` or `stopped`.
 	GoalState string
+	// PreviewPort, when not nil, is the Preview's port; 0 clears it.
+	PreviewPort *int
 }
 
 // UpdateBuild records a build's session id, changes or trouble on the build
@@ -1052,6 +1054,13 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 		args["trouble_until"] = u.TroubleUntil.UTC().Format(time.RFC3339)
 	}
 	putIf(args, "goal_state", u.GoalState)
+	if u.PreviewPort != nil {
+		var port any
+		if *u.PreviewPort > 0 {
+			port = *u.PreviewPort
+		}
+		args["preview_port"] = port
+	}
 	res, err := c.call(ctx, ToolUpdateBuild, args)
 	if err != nil {
 		return err

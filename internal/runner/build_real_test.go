@@ -113,3 +113,50 @@ func TestFreshStartOnAnExistingBranchSaysSo(t *testing.T) {
 		t.Errorf("fresh start = resume %q prompt %q", sp.ResumeID, sp.Prompt)
 	}
 }
+
+// previewPorts is every preview_port update_build sent: the port, or 0 for
+// an explicit null.
+func (h *harness) previewPorts() []int {
+	var out []int
+	for _, c := range h.elk.CallsTo("update_build") {
+		v, ok := c.Args["preview_port"]
+		if !ok {
+			continue
+		}
+		f, _ := v.(float64)
+		out = append(out, int(f))
+	}
+	return out
+}
+
+// Preview follows the app: the port once it serves, null once it stops, and
+// nothing in between however often the Mac looks.
+func TestPreviewReportsOnlyChanges(t *testing.T) {
+	old := *runner.BuildTick
+	*runner.BuildTick = 100 * time.Millisecond
+	t.Cleanup(func() { *runner.BuildTick = old })
+	h := newHarness(t)
+	_, m := h.realRepo()
+	h.buildElk(nil)
+	h.startLoop(runner.Options{Worktrees: m})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	time.Sleep(500 * time.Millisecond)
+	if got := h.previewPorts(); len(got) != 0 {
+		t.Fatalf("preview before any server = %v", got)
+	}
+	cmd, gone := startServer(t, filepath.Join(h.cfg.WorkDir, "bld-1"))
+	eventually(t, "the preview port", 30*time.Second, func() bool { return len(h.previewPorts()) == 1 })
+	if h.previewPorts()[0] <= 0 {
+		t.Fatalf("preview = %v", h.previewPorts())
+	}
+	time.Sleep(time.Second)
+	if got := h.previewPorts(); len(got) != 1 {
+		t.Fatalf("an unchanged preview was sent again: %v", got)
+	}
+	_ = cmd.Process.Kill()
+	<-gone
+	eventually(t, "the preview cleared", 30*time.Second, func() bool { return len(h.previewPorts()) == 2 })
+	if got := h.previewPorts(); got[1] != 0 {
+		t.Errorf("preview after the server stopped = %v, want null", got)
+	}
+}
