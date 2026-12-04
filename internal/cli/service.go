@@ -204,7 +204,7 @@ func runServiceInstall(cmd *cobra.Command) error {
 		return err
 	}
 
-	fmt.Fprintf(out, "installed %s (%s)\n", service.Name, m.Platform())
+	fmt.Fprintf(out, "installed %s (%s)\n", m.Name(), m.Platform())
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	if p := m.DefinitionPath(); p != "" {
 		fmt.Fprintf(w, "  definition\t%s\n", p)
@@ -261,18 +261,18 @@ func runServiceSimple(cmd *cobra.Command, action string) error {
 		if err := m.Uninstall(); err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "uninstalled %s\n", service.Name)
+		fmt.Fprintf(cmd.OutOrStdout(), "uninstalled %s\n", m.Name())
 	case "start":
 		if err := m.Start(); err != nil {
 			return err
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "started %s — `rein service status` to confirm, logs in %s\n",
-			service.Name, m.LogDir())
+			m.Name(), m.LogDir())
 	case "stop":
 		if err := m.Stop(); err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "stopped %s\n", service.Name)
+		fmt.Fprintf(cmd.OutOrStdout(), "stopped %s\n", m.Name())
 	default:
 		return fmt.Errorf("service: unknown action %q", action)
 	}
@@ -302,7 +302,7 @@ func runServiceStatus(cmd *cobra.Command) error {
 		return err
 	}
 
-	fmt.Fprintf(out, "%s: %s\n", service.Name, st)
+	fmt.Fprintf(out, "%s: %s\n", m.Name(), st)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(w, "  platform\t%s\n", m.Platform())
 	if p := m.DefinitionPath(); p != "" {
