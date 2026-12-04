@@ -127,7 +127,19 @@ func quietFor(s adapter.Session, d time.Duration) bool {
 	}
 }
 
-func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+// alive reports whether pid is a running process. A killed child its parent
+// has not yet reaped is a zombie, and kill(pid, 0) still succeeds on it: the
+// stub's parent is a plain sh blocked in `read`, and Ubuntu's dash reaps a
+// background child only when it next waits, where macOS's sh reaps at once.
+// A zombie runs nothing, so it is not alive.
+func alive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	stat := strings.TrimSpace(string(out))
+	return err == nil && stat != "" && !strings.HasPrefix(stat, "Z")
+}
 
 func TestLiveSessionStaysOpenAfterResult(t *testing.T) {
 	s := startLive(t, liveStub(t, ""), adapter.RunSpec{})
