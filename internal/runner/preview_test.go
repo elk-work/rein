@@ -22,58 +22,84 @@ import (
 // process working inside the build's folder, lowest port first.
 
 func TestListeningPortsParsesLsof(t *testing.T) {
-	out := "p501\nf12\nn*:5173\np502\nf8\nn127.0.0.1:3000\nf9\nn[::1]:24678\nf10\nn*:5173\n"
-	if got := parseListening(out); !reflect.DeepEqual(got, []int{3000, 5173, 24678}) {
-		t.Errorf("ports = %v", got)
+	out := "p501\nf12\nn*:5173\np502\nf8\nn127.0.0.1:3000\nf9\nn[::1]:24678\nf10\nn*:5173\np999\nf3\nn127.0.0.1:80\n"
+	got := parseListening(out, map[int]bool{501: true, 502: true})
+	want := []listener{{502, "127.0.0.1", 3000}, {501, "*", 5173}, {502, "*", 5173}, {502, "[::1]", 24678}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listeners = %+v, want %+v (and never another process's port 80)", got, want)
 	}
 }
 
-func contentTypes(m map[int]string) func(string) (string, error) {
+func contentTypes(m map[string]string) func(string) (string, error) {
 	return func(url string) (string, error) {
-		for p, ct := range m {
-			if url == "http://localhost:"+strconv.Itoa(p)+"/" {
-				return ct, nil
-			}
+		if ct, ok := m[url]; ok {
+			return ct, nil
 		}
 		return "", errors.New("connection refused")
 	}
 }
 
 func TestPreviewPortPicksLowestHTML(t *testing.T) {
-	get := contentTypes(map[int]string{5173: "text/html", 8080: "text/html; charset=utf-8"})
-	if got := previewPort(context.Background(), []int{8080, 5173, 4000}, get); got != 5173 {
-		t.Errorf("port = %d, want 5173", got)
+	get := contentTypes(map[string]string{"http://127.0.0.1:5173/": "text/html",
+		"http://127.0.0.1:8080/": "text/html; charset=utf-8"})
+	ls := []listener{{1, "127.0.0.1", 4000}, {1, "127.0.0.1", 5173}, {1, "127.0.0.1", 8080}}
+	if port, url := previewTarget(context.Background(), ls, get); port != 5173 || url != "http://127.0.0.1:5173/" {
+		t.Errorf("preview = %d %q, want 5173 at its literal address", port, url)
 	}
 }
 
 // Review Focus 1: an API serving JSON is not the app.
 func TestPreviewIgnoresNonHTML(t *testing.T) {
-	get := contentTypes(map[int]string{3000: "application/json", 5173: "text/html"})
-	if got := previewPort(context.Background(), []int{3000, 5173}, get); got != 5173 {
-		t.Errorf("port = %d, want 5173", got)
+	get := contentTypes(map[string]string{"http://127.0.0.1:3000/": "application/json", "http://127.0.0.1:5173/": "text/html"})
+	if port, _ := previewTarget(context.Background(), []listener{{1, "127.0.0.1", 3000}, {1, "127.0.0.1", 5173}}, get); port != 5173 {
+		t.Errorf("port = %d, want 5173", port)
 	}
-	if got := previewPort(context.Background(), []int{3000}, get); got != 0 {
-		t.Errorf("JSON alone = %d, want none", got)
+	if port, _ := previewTarget(context.Background(), []listener{{1, "127.0.0.1", 3000}}, get); port != 0 {
+		t.Errorf("JSON alone = %d, want none", port)
 	}
 }
 
-// Review Focus 1: a dev server bound to [::1] alone (Vite's default on some
-// Macs) is still found through localhost.
-func TestPreviewPortFindsIPv6Only(t *testing.T) {
-	ln, err := net.Listen("tcp6", "[::1]:0")
+func htmlServer(t *testing.T, network, addr string, status int) int {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
 	if err != nil {
-		t.Skip("no IPv6 loopback here")
+		t.Skipf("cannot listen on %s: %v", addr, err)
 	}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(status)
 		_, _ = w.Write([]byte("<html></html>"))
 	}))
 	srv.Listener = ln
 	srv.Start()
-	defer srv.Close()
-	port := ln.Addr().(*net.TCPAddr).Port
-	if got := previewPort(context.Background(), []int{port}, getContentType); got != port {
-		t.Errorf("port = %d, want %d", got, port)
+	t.Cleanup(srv.Close)
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// Review Focus 1: a dev server bound to [::1] alone (Vite's default on some
+// Macs) is found at [::1], and one listening on * at either loopback.
+func TestPreviewPortFindsIPv6Only(t *testing.T) {
+	port := htmlServer(t, "tcp6", "[::1]:0", 200)
+	for _, host := range []string{"[::1]", "*"} {
+		if got, url := previewTarget(context.Background(), []listener{{1, host, port}}, getContentType); got != port ||
+			url != "http://[::1]:"+strconv.Itoa(port)+"/" {
+			t.Errorf("listening on %s: preview = %d %q", host, got, url)
+		}
+	}
+}
+
+// Review Focus 1, measured 2026-12-04: Docker held [::1]:5173 while the
+// build's dev server held 127.0.0.1:5173, and localhost reached Docker. The
+// build's own address is the one probed.
+func TestPreviewProbesTheBuildsOwnAddress(t *testing.T) {
+	port := htmlServer(t, "tcp4", "127.0.0.1:0", 200)
+	htmlServer(t, "tcp6", "[::1]:"+strconv.Itoa(port), 500) // someone else's
+	got, url := previewTarget(context.Background(), []listener{{1, "127.0.0.1", port}}, getContentType)
+	if got != port || url != "http://127.0.0.1:"+strconv.Itoa(port)+"/" {
+		t.Errorf("preview = %d %q, want the build's 127.0.0.1", got, url)
+	}
+	if got, _ := previewTarget(context.Background(), []listener{{1, "[::1]", port}}, getContentType); got != 0 {
+		t.Errorf("a server answering 500 counted as the app: %d", got)
 	}
 }
 

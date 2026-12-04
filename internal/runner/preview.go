@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -19,9 +20,9 @@ import (
 // It is found by the processes working inside the build's folder, not by a
 // command the agent declares and not by the session's process group (Claude
 // Code's Bash runs in its own group, and a backgrounded dev server reparents
-// to launchd). Whatever listens on TCP among them and answers `GET /` on
-// localhost with HTML is the app; the lowest such port wins. That holds for
-// any runtime and any framework.
+// to launchd). Whatever listens on TCP among them and answers `GET /`, at the
+// address it listens on, with HTML is the app; the lowest such port wins.
+// That holds for any runtime and any framework.
 
 // previewGetTimeout bounds each port's `GET /`.
 const previewGetTimeout = 2 * time.Second
@@ -36,31 +37,40 @@ func scanPreview(ctx context.Context, dir string) int {
 		return 0
 	}
 	self := os.Getpid()
-	var pids []int
+	pids := map[int]bool{}
 	for _, p := range procs {
 		if pid, err := strconv.Atoi(strings.SplitN(p, " ", 2)[0]); err == nil && pid != self {
-			pids = append(pids, pid)
+			pids[pid] = true
 		}
 	}
-	ports, err := listeningPorts(ctx, pids)
+	ls, err := listeningOn(ctx, pids)
 	if err != nil {
 		return 0
 	}
-	return previewPort(ctx, ports, getContentType)
+	port, _ := previewTarget(ctx, ls, getContentType)
+	return port
 }
 
-// listeningPorts is the TCP ports pids listen on, ascending.
-func listeningPorts(ctx context.Context, pids []int) ([]int, error) {
+// listener is one TCP socket a build's process listens on: the process, the
+// address as lsof prints it (`127.0.0.1`, `[::1]`, `*`), and the port.
+type listener struct {
+	pid  int
+	host string
+	port int
+}
+
+// listeningOn is what pids listen on, by port.
+func listeningOn(ctx context.Context, pids map[int]bool) ([]listener, error) {
 	if len(pids) == 0 {
 		return nil, nil
 	}
-	list := make([]string, len(pids))
-	for i, p := range pids {
-		list[i] = strconv.Itoa(p)
+	list := make([]string, 0, len(pids))
+	for p := range pids {
+		list = append(list, strconv.Itoa(p))
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", strings.Join(list, ","), "-Fn").Output()
+	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", strings.Join(list, ","), "-Fpn").Output()
 	if len(out) == 0 && err != nil {
 		// lsof exits 1 when nothing matched, which is an answer.
 		if _, ok := err.(*exec.ExitError); ok {
@@ -68,48 +78,69 @@ func listeningPorts(ctx context.Context, pids []int) ([]int, error) {
 		}
 		return nil, err
 	}
-	return parseListening(string(out)), nil
+	return parseListening(string(out), pids), nil
 }
 
-// parseListening reads lsof -Fn: `n*:5173`, `n127.0.0.1:3000`, `n[::1]:24678`.
-func parseListening(out string) []int {
-	var ports []int
+// parseListening reads lsof -Fpn (`p501`, then `n*:5173`, `n127.0.0.1:3000`,
+// `n[::1]:24678`), keeping only the sockets of pids, ordered by port.
+func parseListening(out string, pids map[int]bool) []listener {
+	var ls []listener
+	pid := 0
 	for _, line := range strings.Split(out, "\n") {
-		if !strings.HasPrefix(line, "n") {
-			continue
-		}
-		i := strings.LastIndexByte(line, ':')
-		if p, err := strconv.Atoi(line[i+1:]); i > 0 && err == nil && p > 0 && !slices.Contains(ports, p) {
-			ports = append(ports, p)
+		switch {
+		case strings.HasPrefix(line, "p"):
+			pid, _ = strconv.Atoi(line[1:])
+		case strings.HasPrefix(line, "n") && pids[pid]:
+			i := strings.LastIndexByte(line, ':')
+			p, err := strconv.Atoi(line[i+1:])
+			if i <= 1 || err != nil || p <= 0 {
+				continue
+			}
+			l := listener{pid: pid, host: line[1:i], port: p}
+			if !slices.Contains(ls, l) {
+				ls = append(ls, l)
+			}
 		}
 	}
-	slices.Sort(ports)
-	return ports
+	slices.SortStableFunc(ls, func(a, b listener) int { return a.port - b.port })
+	return ls
 }
 
-// previewPort is the lowest of ports whose `GET /` on localhost answers HTML,
-// 0 for none. localhost reaches a server on 127.0.0.1 and one on [::1] alike.
-func previewPort(ctx context.Context, ports []int, get func(url string) (contentType string, err error)) int {
-	sorted := slices.Sorted(slices.Values(ports))
-	for _, p := range sorted {
-		if ctx.Err() != nil {
-			return 0
+// previewTarget is the lowest port whose `GET /`, at the exact address the
+// build's process listens on, answers HTML, and that URL; 0 and "" for none.
+// Never `localhost`: on a Mac it can reach another program on the same port
+// number at the other loopback address (Docker on [::1], 2026-12-04).
+func previewTarget(ctx context.Context, ls []listener, get func(url string) (contentType string, err error)) (int, string) {
+	for _, l := range ls {
+		hosts := []string{l.host}
+		if l.host == "*" {
+			hosts = []string{"127.0.0.1", "[::1]"}
 		}
-		ct, err := get("http://localhost:" + strconv.Itoa(p) + "/")
-		if err == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "text/html") {
-			return p
+		for _, h := range hosts {
+			if ctx.Err() != nil {
+				return 0, ""
+			}
+			url := "http://" + h + ":" + strconv.Itoa(l.port) + "/"
+			ct, err := get(url)
+			if err == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "text/html") {
+				return l.port, url
+			}
 		}
 	}
-	return 0
+	return 0, ""
 }
 
 var previewClient = &http.Client{Timeout: previewGetTimeout}
 
+// getContentType is a page's content type; a server error is no page.
 func getContentType(url string) (string, error) {
 	resp, err := previewClient.Get(url)
 	if err != nil {
 		return "", err
 	}
 	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 	return resp.Header.Get("Content-Type"), nil
 }
