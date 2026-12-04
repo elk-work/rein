@@ -130,11 +130,13 @@ func TestStopProcessesInSparesRein(t *testing.T) {
 	dir := t.TempDir()
 	// The person's own, there before the build began: never stopped.
 	theirs, _ := standIn(t, dir, "the-persons-editor")
-	time.Sleep(1100 * time.Millisecond) // ps reads start times to the second
 	old := *worktree.StartSlack
-	*worktree.StartSlack = 0 // ps and this clock agree here, to the second
+	*worktree.StartSlack = 0
 	t.Cleanup(func() { *worktree.StartSlack = old })
-	since := time.Now()
+	// The build began a second after the person's process, on ps's own clock
+	// (Linux's drifts from the wall clock), and its server a second later.
+	since := worktree.ProcessStart(theirs).Add(time.Second)
+	time.Sleep(2100 * time.Millisecond)
 	server, serverGone := standIn(t, dir, "a-dev-server")
 	self := os.Getpid()
 	m := &worktree.Manager{Root: t.TempDir(), LiveProcesses: func(string) ([]string, error) {
