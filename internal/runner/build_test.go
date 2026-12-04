@@ -814,3 +814,93 @@ func TestResumeRetractsAnOpenAskWithNoStep(t *testing.T) {
 	h.startLoop(runner.Options{})
 	waitFor(t, "the retract", func() bool { return len(h.reports("retract")) == 1 })
 }
+
+// A build re-issued under a new run id shares its folder with the new run.
+// The old run's record, resumed and found cancelled, must not take the
+// folder the new run is using.
+func TestSupersededRunKeepsTheSharedBuildFolder(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	newer := map[string]any{"run_id": "run-2", "build_id": "bld-1", "session_id": "sess-1", "worktree_dir": wt,
+		"branch": buildBranch, "queue": "another-queue"}
+	blob, _ := json.Marshal(newer)
+	if err := os.WriteFile(filepath.Join(h.state(), "builds", "run-2.json"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.push(map[string]any{"status": "cancelled"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the old record gone", func() bool {
+		_, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json"))
+		return os.IsNotExist(err)
+	})
+	h.wts.mu.Lock()
+	defer h.wts.mu.Unlock()
+	if len(h.wts.removed) != 0 {
+		t.Error("the old run removed the folder the new run uses")
+	}
+}
+
+// Only a drop (cancelled) removes a build's folder; a run that ended some
+// other way leaves it, since nobody said the build is over.
+func TestABuildEndedOtherwiseKeepsItsFolder(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	writeRecord(t, h, filepath.Join(t.TempDir(), "wt"))
+	b.push(map[string]any{"status": "failed"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the record gone", func() bool {
+		_, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json"))
+		return os.IsNotExist(err)
+	})
+	h.wts.mu.Lock()
+	defer h.wts.mu.Unlock()
+	if len(h.wts.removed) != 0 {
+		t.Error("a build that was not dropped lost its folder")
+	}
+}
+
+// A build waiting for a slot does not hold up an upgrade restart: the wait
+// ends with the drain, and the build lets go.
+func TestUpgradeEndsABuildsWaitForASlot(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	r, stop := h.startRunner(runner.Options{PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
+	defer func() { _ = stop() }()
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	// An ordinary run takes the one slot the open ask gave back, and keeps it.
+	h.agent.Delay = 3 * time.Second
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() { reply = elktest.Reply{Text: order("run-2")} })
+		return reply
+	})
+	waitFor(t, "the ordinary run", func() bool { return len(h.agent.Sessions()) == 2 })
+	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "allow"}})
+	// The build takes the answer and waits for the slot.
+	waitFor(t, "the answer taken", func() bool {
+		for _, c := range h.elk.CallsTo("run_inbox") {
+			if v, _ := c.Args["ask_step"].(float64); v > 0 {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(1500 * time.Millisecond)
+	r.DrainForTest("test: a newer Rein is installed")
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.reports("retract")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(h.reports("retract")) == 0 {
+		t.Fatal("the build kept waiting for a slot through the drain")
+	}
+	if n := len(h.session(0).Responses()); n != 0 {
+		t.Errorf("the answer was delivered (%d) while the ordinary run held the slot", n)
+	}
+}

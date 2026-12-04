@@ -234,12 +234,22 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// post reports on the build; a refusal because the run is no longer
 	// running reads as the build being over.
 	over := false
+	// endStatus is the run's status once it is no longer running, "" when
+	// Elk did not say.
+	endStatus := ""
 	post := func(p elk.Progress) (step int) {
 		p.RunID = runID
 		res, err := qr.reportProgressResult(ctx, p, &pending)
 		if err != nil {
 			if errors.Is(err, elk.ErrCancelled) {
 				over = true
+				var nr *elk.NotRunningError
+				if errors.As(err, &nr) {
+					endStatus = nr.Status
+					if nr.Cancelled {
+						endStatus = "cancelled"
+					}
+				}
 				return 0
 			}
 			qr.logf("build %s: %v", runID, err)
@@ -347,9 +357,20 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// A turn holds a slot and keeps the Mac awake, except while it waits on
 	// the builder's answer to an ask: then it holds neither.
 	awake := false
+	// slotCtx ends a wait for a slot when the daemon stops or a newer Rein
+	// takes over, which a build waiting on a busy machine must not hold up.
+	slotCtx, stopSlotWait := context.WithCancel(ctx)
+	defer stopSlotWait()
+	go func() {
+		select {
+		case <-qr.r.upgradeStarted:
+			stopSlotWait()
+		case <-slotCtx.Done():
+		}
+	}()
 	takeSlot := func() bool {
 		if hold == nil {
-			h, ok := qr.r.gate.enter(ctx, slotRequest{queue: rec.Queue, prio: prioRevision, runID: runID}, func(string) {})
+			h, ok := qr.r.gate.enter(slotCtx, slotRequest{queue: rec.Queue, prio: prioRevision, runID: runID}, func(string) {})
 			if !ok {
 				return false
 			}
@@ -562,18 +583,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			rec.Cursor = in.Cursor
 			qr.saveBuild(rec)
 			if in.Status != "" && in.Status != "running" {
-				qr.logf("build %s: Elk says it is %s; ending the session and removing the worktree, keeping branch %s",
-					runID, in.Status, rec.Branch)
-				over = true
+				qr.logf("build %s: Elk says it is %s; ending the session", runID, in.Status)
+				over, endStatus = true, in.Status
 				break
 			}
 			// The open ask's release; one for an ask already closed here
 			// (a poll that passed its step before it closed) is stale.
 			if a := in.Answer; a != nil && askID != "" && rec.AskStep > 0 && a.Step > rec.AskStep {
 				// The turn carries on: its slot and power hold come back
-				// first.
+				// first. A wait cut short by an update leaves the ask open
+				// for the loop to retract.
 				if !takeSlot() {
-					return nil
+					continue
 				}
 				resp := adapter.PermissionResponse{ID: askID, Allow: a.Kind == "answer" && a.Body == "allow", Reason: "Not now"}
 				if sess != nil {
@@ -725,12 +746,48 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 		}
 	}
-	// Dropped: the session ends and the worktree goes; the branch stays.
+	// The run is over: its session ends and its record goes. The folder
+	// goes only when the builder dropped the build (the run was cancelled)
+	// and no other run on this Mac holds the same build, such as the run a
+	// re-issued build carries on in. When unsure, the folder stays. The
+	// branch always stays.
 	stopSession()
 	endTurn()
-	qr.removeBuildWorktree(rec)
 	qr.forgetBuild(runID)
+	switch {
+	case endStatus != "cancelled":
+		qr.logf("build %s: the run is %q, not dropped; keeping %s", runID, endStatus, rec.WorktreeDir)
+	case qr.buildHeldElsewhere(rec):
+		qr.logf("build %s: another run holds build %s; keeping %s", runID, rec.BuildID, rec.WorktreeDir)
+	default:
+		qr.logf("build %s: dropped; removing %s, keeping branch %s", runID, rec.WorktreeDir, rec.Branch)
+		qr.removeBuildWorktree(rec)
+	}
 	return nil
+}
+
+// buildHeldElsewhere reports whether a run other than rec's holds the same
+// build on this Mac, by its record. An unreadable record counts as one.
+func (qr *queueRunner) buildHeldElsewhere(rec *buildRecord) bool {
+	if qr.r.opts.StateDir == "" {
+		return false
+	}
+	paths, _ := filepath.Glob(filepath.Join(qr.r.opts.StateDir, "builds", "*.json"))
+	for _, path := range paths {
+		var other buildRecord
+		blob, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(blob, &other) != nil {
+			return true
+		}
+		if other.RunID != rec.RunID && (other.BuildID == rec.BuildID || sameFolder(other.WorktreeDir, rec.WorktreeDir)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameFolder(a, b string) bool {
+	return a != "" && filepath.Clean(a) == filepath.Clean(b)
 }
 
 // pollBuildInbox long-polls run_inbox for a build, handing every answer that
