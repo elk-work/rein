@@ -291,6 +291,7 @@ func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
 		"with its task id.\n\n" +
 		"Before you start, break the work into steps and call set_build_steps with done 0 and the total. " +
 		"Call it again as each step finishes, and if the plan changes, send the new total.\n\n" +
+		"When you need a decision only the person can make, call ask_person with the question and stop.\n\n" +
 		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
 		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
 		"say so. Never push or open a pull request yourself: the builder ships from Elk.\n\n" +
@@ -459,6 +460,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// The build's two Elk tools, through its own allow-listed connector that
 	// stamps this run on every call. A queue without one builds without them.
 	tasksSeen := make(chan []elk.BuildTask, 1)
+	// questions carries each ask_person call to the loop, which posts it:
+	// unbuffered, so the loop holds the question before the session hears
+	// "Asked", and posts it before the turn end that follows.
+	questions := make(chan string)
 	proxy, err := qr.startRunConnector(&spec, BuildConnectorTools, runID)
 	if err != nil {
 		qr.logf("build %s: its Elk tools could not start (%v); building without them", runID, err)
@@ -474,6 +479,19 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		proxy.onSteps = func(done, total int) { steps.Store(&[2]int{done, total}) }
 	}
+	// The inbox poll's context: cancelled when the build's loop returns.
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	defer stopPoll()
+	if proxy != nil {
+		proxy.onQuestion = func(q string) bool {
+			select {
+			case questions <- q:
+				return true
+			case <-pollCtx.Done():
+				return false
+			}
+		}
+	}
 
 	// Asks and Changes leave the Mac, so a build's redactor also scans for
 	// common key formats whatever the queue holds (answer 6).
@@ -481,8 +499,6 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 
 	// The inbox, polled beside the loop.
 	inbox := make(chan elk.Inbox)
-	pollCtx, stopPoll := context.WithCancel(ctx)
-	defer stopPoll()
 	var askStep atomic.Int64 // what the next poll passes as ask_step
 	var goalRev atomic.Int64 // and as goal_rev
 	goalRev.Store(int64(rec.GoalRev))
@@ -848,6 +864,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			// Shutting down: the build carries on at the next start.
 			return nil
 
+		case q := <-questions:
+			// Not an ask: nothing here waits on its step. The reply is the
+			// builder's next message, through the inbox like any other.
+			post(elk.Progress{Kind: elk.ProgressQuestion, Body: qr.redactString(q)})
+
 		case ts := <-tasksSeen:
 			// The session read this list in the finish reply.
 			rec.Tasks, listSent = ts, taskLines(ts)
@@ -979,6 +1000,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				if ev.Tool != nil && strings.HasSuffix(ev.Tool.Name, "set_build_steps") {
 					break // the step count rides the next line; the call itself is not news
+				}
+				if ev.Tool != nil && strings.HasSuffix(ev.Tool.Name, askPerson) {
+					break // the question is its own line
 				}
 				body := "Used " + ev.Text
 				if cmd := toolCommand(ev.Tool); cmd != "" {

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/elk-work/rein/internal/elk"
 )
@@ -53,10 +54,13 @@ type elkProxy struct {
 	// onSteps hears each valid set_build_steps call, which the proxy answers
 	// itself: Elk has no such tool.
 	onSteps func(done, total int)
-	secret  string
-	srv     *http.Server
-	ln      net.Listener
-	client  *http.Client
+	// onQuestion hears each valid ask_person call, which the proxy answers
+	// itself; false when the build can no longer take it.
+	onQuestion func(question string) bool
+	secret     string
+	srv        *http.Server
+	ln         net.Listener
+	client     *http.Client
 }
 
 // startElkProxy listens on a fresh loopback port. upstream is the Elk MCP
@@ -198,6 +202,14 @@ func (p *elkProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			p.answerSteps(w, m.ID, body)
+			return
+		}
+		if m.Tool == askPerson && p.allowed[askPerson] {
+			if len(msgs) > 1 {
+				writeRPCErrorText(w, m.ID, "Call "+askPerson+" on its own, not in a batch.")
+				return
+			}
+			p.answerQuestion(w, m.ID, body)
 			return
 		}
 	}
@@ -388,6 +400,9 @@ func (p *elkProxy) filterOne(m map[string]any) bool {
 	if p.allowed[setBuildSteps] {
 		kept = append(kept, setBuildStepsTool)
 	}
+	if p.allowed[askPerson] {
+		kept = append(kept, askPersonTool)
+	}
 	result["tools"] = kept
 	return true
 }
@@ -495,12 +510,61 @@ func (p *elkProxy) answerSteps(w http.ResponseWriter, id json.RawMessage, body [
 			p.onSteps(*done, *total)
 		}
 	}
+	writeRPCResult(w, id, text, !ok)
+}
+
+func writeRPCResult(w http.ResponseWriter, id json.RawMessage, text string, isError bool) {
 	if len(id) == 0 {
 		id = json.RawMessage("null")
 	}
 	blob, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-		"content": []any{map[string]any{"type": "text", "text": text}}, "isError": !ok,
+		"content": []any{map[string]any{"type": "text", "text": text}}, "isError": isError,
 	}})
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(blob)
+}
+
+// askPerson is a build's plain question to the person, served by the proxy
+// and never by Elk, so any agent with an MCP client asks the same way. Rein
+// posts it as the build's `question` (scout 0928), which puts the build in
+// Needs you; the reply comes back as the next message.
+const askPerson = "ask_person"
+
+// maxQuestionRunes caps a question: one the person reads on a phone.
+const maxQuestionRunes = 2000
+
+var askPersonTool = map[string]any{
+	"name": askPerson,
+	"description": "Ask the person a question only they can answer: a decision, a preference, something you cannot find out. " +
+		"Then stop: their answer arrives as your next message.",
+	"inputSchema": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"question": map[string]any{"type": "string", "minLength": 1, "maxLength": maxQuestionRunes},
+		},
+		"required": []string{"question"},
+	},
+}
+
+// answerQuestion answers one ask_person call.
+func (p *elkProxy) answerQuestion(w http.ResponseWriter, id json.RawMessage, body []byte) {
+	var msg struct {
+		Params map[string]json.RawMessage `json:"params"`
+	}
+	var args map[string]json.RawMessage
+	var q string
+	ok := json.Unmarshal(body, &msg) == nil &&
+		json.Unmarshal(msg.Params["arguments"], &args) == nil &&
+		json.Unmarshal(args["question"], &q) == nil
+	q = strings.TrimSpace(q)
+	switch {
+	case !ok || q == "":
+		writeRPCResult(w, id, "Not asked: send question as text.", true)
+	case utf8.RuneCountInString(q) > maxQuestionRunes:
+		writeRPCResult(w, id, fmt.Sprintf("Not asked: keep the question under %d characters.", maxQuestionRunes), true)
+	case p.onQuestion == nil || !p.onQuestion(q):
+		writeRPCResult(w, id, "Not asked: the build is ending.", true)
+	default:
+		writeRPCResult(w, id, "Asked. Stop here; the answer arrives as the next message.", false)
+	}
 }

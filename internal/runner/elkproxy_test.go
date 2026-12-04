@@ -240,13 +240,13 @@ func TestProxyAllowListRefusesOthers(t *testing.T) {
 	for _, tl := range out.Result.Tools {
 		names = append(names, tl.Name)
 	}
-	if strings.Join(names, ",") != setBuildSteps {
-		t.Errorf("listed %q, want only Rein's own set_build_steps of the fake's four", names)
+	if strings.Join(names, ",") != setBuildSteps+","+askPerson {
+		t.Errorf("listed %q, want only Rein's own set_build_steps and ask_person of the fake's four", names)
 	}
 	up.listRaw = `{"jsonrpc":"2.0","id":5,"result":{"tools":[{"name":"finish_build_task"},{"name":"create_action"},{"name":"send_to_assistant"}]}}`
 	_, body = post(t, p.URL(), `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`)
 	if !strings.Contains(body, "finish_build_task") || !strings.Contains(body, "send_to_assistant") || strings.Contains(body, "create_action") ||
-		!strings.Contains(body, `"name":"set_build_steps"`) {
+		!strings.Contains(body, `"name":"set_build_steps"`) || !strings.Contains(body, `"name":"ask_person"`) {
 		t.Errorf("list = %s, want exactly the two and set_build_steps", body)
 	}
 }
@@ -330,6 +330,59 @@ func TestProxyLeavesSetBuildStepsToElkOutsideABuild(t *testing.T) {
 	p := proxyFor(t, up)
 	post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_build_steps","arguments":{"done":0,"total":2}}}`)
 	if len(up.tools) != 1 || up.tools[0] != "set_build_steps" {
+		t.Errorf("Elk saw %q", up.tools)
+	}
+}
+
+// ask_person is answered by the proxy itself: a question reaches the build,
+// an empty or overlong one is refused, and Elk sees none of them.
+func TestProxyAnswersAskPerson(t *testing.T) {
+	up := &fakeElk{}
+	p := buildProxy(t, up)
+	var got []string
+	taking := true
+	p.onQuestion = func(q string) bool {
+		if taking {
+			got = append(got, q)
+		}
+		return taking
+	}
+	call := func(args string) string {
+		_, body := post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":`+args+`}}`)
+		return body
+	}
+	if body := call(`{"question":"  Blue or green? ","run_id":"run-other"}`); !strings.Contains(body, "Asked. Stop here; the answer arrives as the next message.") ||
+		strings.Contains(body, `"isError":true`) {
+		t.Errorf("ask_person = %s", body)
+	}
+	long, _ := json.Marshal(map[string]string{"question": strings.Repeat("é", maxQuestionRunes+1)})
+	for _, bad := range []string{`{"question":"  "}`, `{}`, `{"question":7}`, `{"question":null}`, string(long)} {
+		if body := call(bad); !strings.Contains(body, "Not asked") || !strings.Contains(body, `"isError":true`) {
+			t.Errorf("%.40s = %s, want a refusal", bad, body)
+		}
+	}
+	taking = false
+	if body := call(`{"question":"Still there?"}`); !strings.Contains(body, "Not asked: the build is ending.") {
+		t.Errorf("a build that cannot take it = %s", body)
+	}
+	_, body := post(t, p.URL(), `[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":{"question":"x"}}},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]`)
+	if !strings.Contains(body, "on its own") {
+		t.Errorf("a batched ask_person = %s", body)
+	}
+	if len(got) != 1 || got[0] != "Blue or green?" {
+		t.Errorf("questions heard = %q", got)
+	}
+	if len(up.tools) != 0 || len(up.methods) != 0 {
+		t.Errorf("Elk saw %q %q", up.methods, up.tools)
+	}
+}
+
+// An ordinary run's connector does not serve it: Elk answers.
+func TestProxyLeavesAskPersonToElkOutsideABuild(t *testing.T) {
+	up := &fakeElk{}
+	p := proxyFor(t, up)
+	post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":{"question":"x"}}}`)
+	if len(up.tools) != 1 || up.tools[0] != "ask_person" {
 		t.Errorf("Elk saw %q", up.tools)
 	}
 }

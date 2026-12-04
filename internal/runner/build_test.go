@@ -1430,3 +1430,49 @@ func TestBuildStepsRideTheNextReport(t *testing.T) {
 		t.Errorf("Elk saw set_build_steps %d times", n)
 	}
 }
+
+// ask_person reaches Elk as one redacted question on the build's own run,
+// never as a tool line or an ask; the reply is the next message.
+func TestAskPersonPostsAQuestion(t *testing.T) {
+	h := connectorHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	s := h.session(0)
+	srv, _ := h.agent.Specs()[0].MCPServers[adapter.RunConnectorName].(map[string]any)
+	url, _ := srv["url"].(string)
+	q, _ := json.Marshal("Which key, " + token + " or a new one?")
+	resp, err := http.Post(url, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":{"question":`+string(q)+`,"run_id":"run-other"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "Asked. Stop here") {
+		t.Fatalf("ask_person = %s", body)
+	}
+	waitFor(t, "the question", func() bool { return len(h.reports("question")) == 1 })
+	if got := h.reports("question"); len(got) != 1 || strings.Contains(got[0], token) || !strings.Contains(got[0], "[redacted") {
+		t.Errorf("questions = %q, want one, redacted", got)
+	}
+	_ = s.Emit(adapter.Event{Kind: adapter.EventToolUse, Text: "ask_person", Tool: &adapter.ToolUse{Name: "mcp__elk__ask_person"}})
+	b.push(comment("A new one."))
+	waitFor(t, "the reply as the next message", func() bool { return len(s.Sent()) == 1 })
+	for _, line := range h.reports("tool") {
+		if strings.Contains(line, "ask_person") {
+			t.Errorf("the ask_person call became a feed line: %q", line)
+		}
+	}
+	if n := len(h.reports("ask")); n != 0 {
+		t.Errorf("posted %d asks; a question is not an ask", n)
+	}
+	if n := len(h.elk.CallsTo("ask_person")); n != 0 {
+		t.Errorf("Elk saw ask_person %d times", n)
+	}
+	for _, c := range h.elk.CallsTo("run_inbox") {
+		if _, ok := c.Args["ask_step"]; ok {
+			t.Errorf("a poll passed ask_step %v for a question", c.Args["ask_step"])
+		}
+	}
+}

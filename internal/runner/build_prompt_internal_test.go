@@ -21,7 +21,7 @@ func TestBuildPromptLayers(t *testing.T) {
 	if rules < 0 || camp < 0 || repo < 0 || !(rules < camp && camp < repo) {
 		t.Fatalf("layers out of order or missing (rules %d, camp %d, repo %d):\n%s", rules, camp, repo, got)
 	}
-	for _, want := range []string{"send_to_assistant", "set_build_steps with done 0 and the total", "worktree", "deleting files that existed before the build"} {
+	for _, want := range []string{"send_to_assistant", "set_build_steps with done 0 and the total", "call ask_person with the question and stop", "worktree", "deleting files that existed before the build"} {
 		if !strings.Contains(got[:camp], want) {
 			t.Errorf("the build rules do not say %q", want)
 		}
