@@ -25,7 +25,7 @@ func SetBuildClock(c power.Clock) (restore func()) {
 func SetShip(ship func(branch, title, actionID string) (prURL, problem string)) (restore func()) {
 	old := shipFunc
 	shipFunc = func(_ context.Context, _ GitHubLanding, wt *worktree.Worktree, title, _, actionID string,
-		_ []elk.BuildChange, _ func(string) string) shipResult {
+		_ []string, _ []elk.BuildChange, _ func(string) string) shipResult {
 		url, problem := ship(wt.Branch, title, actionID)
 		return shipResult{PRURL: url, Problem: problem}
 	}

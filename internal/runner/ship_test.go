@@ -90,7 +90,7 @@ func (r *shipRig) ship() shipResult {
 	r.t.Helper()
 	redact := func(s string) string { return strings.ReplaceAll(s, "sekret-token", "[redacted]") }
 	return shipBuild(context.Background(), r.g, r.wt, "Add a dark mode toggle", "Add a dark mode toggle to settings.",
-		"act-1", []elk.BuildChange{{Path: "dark.css", Added: 1}}, redact)
+		"act-1", []string{"act-7"}, []elk.BuildChange{{Path: "dark.css", Added: 1}}, redact)
 }
 
 func (r *shipRig) ghCalls(prefix string) []string {
@@ -242,7 +242,7 @@ func TestShipNothingToShip(t *testing.T) {
 func TestShipBodyIsRedacted(t *testing.T) {
 	r := newShipRig(t)
 	redact := func(s string) string { return strings.ReplaceAll(s, "sekret-token", "[redacted]") }
-	shipBuild(context.Background(), r.g, r.wt, "Add a toggle", "Use sekret-token for the API.", "act-1", nil, redact)
+	shipBuild(context.Background(), r.g, r.wt, "Add a toggle", "Use sekret-token for the API.", "act-1", nil, nil, redact)
 	blob, _ := os.ReadFile(r.ghLog)
 	if strings.Contains(string(blob), "sekret-token") || !strings.Contains(string(blob), "[redacted]") {
 		t.Errorf("gh saw: %s", blob)
@@ -252,8 +252,18 @@ func TestShipBodyIsRedacted(t *testing.T) {
 // Without the task's id the pull request could never close the build.
 func TestShipWithoutAnActionIDRefuses(t *testing.T) {
 	r := newShipRig(t)
-	got := shipBuild(context.Background(), r.g, r.wt, "t", "s", "", nil, func(s string) string { return s })
+	got := shipBuild(context.Background(), r.g, r.wt, "t", "s", "", nil, nil, func(s string) string { return s })
 	if got.Problem == "" || len(r.ghCalls("pr create")) != 0 {
 		t.Errorf("ship = %+v", got)
+	}
+}
+
+// Each task the build finished is closed by the same pull request.
+func TestShipBodyClosesFinishedTasks(t *testing.T) {
+	r := newShipRig(t)
+	r.ship()
+	log, _ := os.ReadFile(r.ghLog)
+	if !strings.Contains(string(log), "Closes elk:act-1\nCloses elk:act-7\n") {
+		t.Errorf("body = %s", log)
 	}
 }

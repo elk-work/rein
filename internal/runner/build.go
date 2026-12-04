@@ -108,6 +108,59 @@ type buildRecord struct {
 	StartedAt time.Time `json:"started_at,omitempty"`
 	// Shipping is a ship under way.
 	Shipping bool `json:"shipping,omitempty"`
+	// Tasks are the build's tasks as Elk last said them: at the claim, then
+	// from each finish_build_task reply.
+	Tasks []elk.BuildTask `json:"tasks,omitempty"`
+}
+
+// taskLines is the build's task list as the session reads it, the work
+// order's own shape; "" for none.
+func taskLines(tasks []elk.BuildTask) string {
+	if len(tasks) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Tasks in this build\n")
+	for _, t := range tasks {
+		name := strings.TrimSpace(t.Ref + " " + t.Title)
+		mark := ""
+		switch t.State {
+		case "active":
+			mark = " ← now"
+		case "done":
+			mark = " · finished"
+		}
+		fmt.Fprintf(&b, "- %s (task id %s)%s\n", name, t.ID, mark)
+	}
+	b.WriteString("When a task is done, call finish_build_task with its task id.\n" +
+		"Work outside these tasks or this camp: call send_to_assistant with one or two sentences, then carry on here.")
+	return b.String()
+}
+
+// finishedTasks are the ids of the build's finished tasks.
+func finishedTasks(tasks []elk.BuildTask) []string {
+	var ids []string
+	for _, t := range tasks {
+		if t.State == "done" && t.ID != "" {
+			ids = append(ids, t.ID)
+		}
+	}
+	return ids
+}
+
+// buildRepo is the build's own repository, by the name Elk gave it: never
+// read from the work order's text, which a task's title can steer.
+func buildRepo(cfg config.Config, q config.Queue, name string) (RepoResolution, error) {
+	if name == "" {
+		return RepoResolution{}, errors.New("the build names no repository")
+	}
+	scoped := cfg.RepositoryScopeRequired(q)
+	cfg.Repos = cfg.RepositoriesFor(q)
+	path, ok := lookupRepoScoped(cfg, name, scoped)
+	if !ok {
+		return RepoResolution{}, &UnresolvedRepoError{Name: name, Queue: q.Name, Known: repoNames(cfg)}
+	}
+	return RepoResolution{Path: path, Name: name, Source: RepoFromHint}, nil
 }
 
 // shipFunc is Ship's push and pull request; tests replace it.
@@ -233,8 +286,9 @@ func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
 	b.WriteString("You are working on a build with the person who started it, in the folder " + wt.Dir +
 		", on the branch " + wt.Branch + ". They read everything you write and steer you turn by turn: " +
 		"do what their latest message asks, then end your turn with a short note of what you did and what is next.\n\n" +
-		"Stay inside this camp's work. If something they ask belongs elsewhere, say so and recommend the camp it " +
-		"belongs to, or offer to hand it to the Assistant, rather than doing it here.\n\n" +
+		"Stay inside this camp's work. If something they ask belongs elsewhere, say so, then call send_to_assistant " +
+		"with one or two sentences and carry on here. When a task in this build is done, call finish_build_task " +
+		"with its task id.\n\n" +
 		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
 		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
 		"say so. Never push or open a pull request yourself: the builder ships from Elk.\n\n" +
@@ -339,7 +393,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		rec.Shipping = false // a ship cut short by a restart goes again, idempotently
 	} else {
-		repo, err := ResolveRepo(qr.r.opts.Config, qr.q, wo.Text)
+		repo, err := buildRepo(qr.r.opts.Config, qr.q, wo.Build.Repository)
 		if err == nil {
 			wt, err = qr.r.opts.Worktrees.Create(ctx, worktree.Request{Repo: repo.Path, RunID: runID,
 				BaseRef: qr.baseRefFor(repo), Branch: wo.Build.Branch, BuildID: wo.Build.ID})
@@ -352,7 +406,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
 			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev,
-			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction, StartedAt: time.Now()}
+			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction, StartedAt: time.Now(), Tasks: wo.Build.Tasks}
 		// A goal set before a new build's first claim is taken from the
 		// inbox like any other. A build that already had a session (a
 		// Continue) keeps its old goal where it was, met or stopped: the
@@ -388,6 +442,24 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	} else {
 		spec.PassEnv = qr.passEnv(false)
 	}
+	// The build's two Elk tools, through its own allow-listed connector that
+	// stamps this run on every call. A queue without one builds without them.
+	tasksSeen := make(chan []elk.BuildTask, 1)
+	proxy, err := qr.startRunConnector(&spec, BuildConnectorTools, runID)
+	if err != nil {
+		qr.logf("build %s: its Elk tools could not start (%v); building without them", runID, err)
+	}
+	if proxy != nil {
+		defer proxy.Close()
+		proxy.onTasks = func(ts []elk.BuildTask) {
+			select { // the latest list wins
+			case <-tasksSeen:
+			default:
+			}
+			tasksSeen <- ts
+		}
+	}
+
 	// Asks and Changes leave the Mac, so a build's redactor also scans for
 	// common key formats whatever the queue holds (answer 6).
 	qr.redact.Store(secretenv.NewRedactor(qr.withOwnToken(values)).WithKeyScan())
@@ -430,6 +502,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// goalBusy is the goal's turn time so far, on the awake clock.
 		goalBusy  time.Duration
 		lastAwake = buildClock.Awake()
+		// listSent is the task list as this session last read it.
+		listSent string
 		// shipWanted is the builder's Ship as Elk last said it: it waits
 		// for the running turn to end, and a message or a new goal cancels
 		// it in Elk, whose next reply says so.
@@ -568,6 +642,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			prompt += "\n\nThis build continues on its branch. Read `git log --oneline " + rec.BaseSHA +
 				"..HEAD` and `git diff " + rec.BaseSHA + "` first to see what was done."
 		}
+		listSent = taskLines(rec.Tasks) // the work order carries it
 		if err := start(prompt, false); err != nil {
 			qr.logf("build %s: starting the session: %v", runID, err)
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
@@ -591,6 +666,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	tell := func(text string) {
 		if !beginTurn() {
 			return
+		}
+		if list := taskLines(rec.Tasks); list != listSent && (sess != nil || rec.SessionID != "" && !fresh) {
+			// A resumed session, or a list that changed since it last read
+			// one: the message carries the whole list.
+			text += "\n\n" + list
+			listSent = list
 		}
 		if sess != nil {
 			if err := sess.Send(ctx, text); err == nil {
@@ -707,7 +788,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			qr.logf("build %s: reading its changes for the pull request: %v", runID, err)
 		}
 		title := orDefault(rec.Title, wt.Branch)
-		res := shipFunc(ctx, GitHubLanding{}, wt, title, title, rec.ActionID, changes, qr.redactString)
+		res := shipFunc(ctx, GitHubLanding{}, wt, title, title, rec.ActionID, finishedTasks(rec.Tasks), changes, qr.redactString)
 		u := elk.BuildUpdate{RunID: runID, PRURL: res.PRURL, ShipDone: res.PRURL == ""}
 		if err := qr.elk.UpdateBuild(ctx, u); err != nil {
 			qr.logf("build %s: update_build after the ship: %v", runID, err)
@@ -751,6 +832,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		case <-ctx.Done():
 			// Shutting down: the build carries on at the next start.
 			return nil
+
+		case ts := <-tasksSeen:
+			// The session read this list in the finish reply.
+			rec.Tasks, listSent = ts, taskLines(ts)
+			qr.saveBuild(rec)
 
 		case pv := <-previews:
 			looking = false

@@ -2,6 +2,7 @@ package elk_test
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -23,7 +24,7 @@ func TestClaimRunReadsTheBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := elk.BuildOrder{ID: "bld-1", Branch: "elk/add-dark-mode-1a2b", Repository: "dummy", CampInstructions: "Ship small."}
-	if wo.Build == nil || *wo.Build != want {
+	if wo.Build == nil || !reflect.DeepEqual(*wo.Build, want) {
 		t.Fatalf("build = %+v, want %+v", wo.Build, want)
 	}
 
@@ -185,5 +186,19 @@ func TestUpdateBuildPreview(t *testing.T) {
 	}
 	if v, ok := calls[1].Args["preview_url"]; !ok || v != nil || calls[1].Args["preview_port"] != nil {
 		t.Errorf("cleared preview = %v, want both null", calls[1].Args)
+	}
+}
+
+// Sprint 2: the build's tasks at the claim (scout 0915).
+func TestClaimRunReadsTheBuildsTasks(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("claim_run", elktest.Reply{Text: workOrder, Structured: map[string]any{"run_id": "run-77",
+		"build": map[string]any{"id": "bld-1", "branch": "elk/x", "repository": "dummy", "tasks": []any{
+			map[string]any{"id": "act-7", "ref": "#7", "title": "Toggle", "state": "active"},
+			map[string]any{"id": "act-8", "ref": nil, "title": "Default", "state": "todo"}}}}})
+	wo, err := newClient(t, s).ClaimRun(context.Background(), elk.ClaimRequest{Queue: "q"})
+	want := []elk.BuildTask{{ID: "act-7", Ref: "#7", Title: "Toggle", State: "active"}, {ID: "act-8", Title: "Default", State: "todo"}}
+	if err != nil || !reflect.DeepEqual(wo.Build.Tasks, want) {
+		t.Fatalf("tasks = %+v, %v", wo.Build.Tasks, err)
 	}
 }

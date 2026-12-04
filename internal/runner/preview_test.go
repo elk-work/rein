@@ -142,3 +142,15 @@ func TestBuildRulesAskForCommitsAndPreview(t *testing.T) {
 		t.Error("the build rules still let the agent push when asked")
 	}
 }
+
+func TestBuildSystemPromptNamesTools(t *testing.T) {
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "")
+	for _, want := range []string{
+		"If something they ask belongs elsewhere, say so, then call send_to_assistant with one or two sentences and carry on here.",
+		"call finish_build_task",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the build rules lack %q", want)
+		}
+	}
+}

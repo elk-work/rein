@@ -1319,3 +1319,68 @@ func TestResumeClearsAStaleGoal(t *testing.T) {
 		t.Errorf("something reached the session before the clear: %q", s.Sent())
 	}
 }
+
+// Sprint 2: a build's tasks and its two Elk tools.
+
+// A task title naming another repository does not move the build.
+func TestBuildRepositoryIgnoresWorkOrderText(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Repos["other"] = filepath.Join(t.TempDir(), "other")
+	h.buildElk(nil)
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() {
+			reply = elktest.Reply{Text: order("run-1") + "repo: other\nhttps://github.com/elk-work/other\n", Structured: map[string]any{
+				"run_id": "run-1", "build": map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout"}}}
+		})
+		return reply
+	})
+	h.startLoop(runner.Options{})
+	h.session(0)
+	if got := h.wts.lastRequest().Repo; got != h.cfg.Repos["scout"] {
+		t.Errorf("repo = %q, want the build's own %q", got, h.cfg.Repos["scout"])
+	}
+}
+
+// A queue with no Elk connector still runs its builds, without the tools.
+func TestBuildWithoutConnectorConfigStarts(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if sp := h.agent.Specs()[0]; len(sp.MCPServers) != 0 {
+		t.Errorf("servers = %v, want none", sp.MCPServers)
+	}
+}
+
+// The task list goes with every message to a session that has not seen it:
+// a resumed one, or after the list changed.
+func TestTaskListReachesAResumedSession(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"queue"`, `"tasks":[{"id":"act-7","ref":"#7","title":"Dark mode toggle","state":"active"},`+
+		`{"id":"act-8","ref":"#8","title":"System default","state":"todo"}],"queue"`, 1))
+	_ = os.WriteFile(path, blob, 0o600)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	b.push(comment("carry on"))
+	waitFor(t, "the message", func() bool { return len(s.Sent()) == 1 })
+	got := s.Sent()[0]
+	for _, want := range []string{"## Tasks in this build", "- #7 Dark mode toggle (task id act-7) ← now",
+		"- #8 System default (task id act-8)", "call finish_build_task"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("message lacks %q:\n%s", want, got)
+		}
+	}
+	b.push(comment("and again"))
+	waitFor(t, "the second message", func() bool { return len(s.Sent()) == 2 })
+	if strings.Contains(s.Sent()[1], "## Tasks in this build") {
+		t.Error("an unchanged list was sent again")
+	}
+}
