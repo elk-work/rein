@@ -1869,6 +1869,12 @@ func (qr *queueRunner) report(ctx context.Context, runID string, kind elk.Progre
 // reportProgress is [queueRunner.report] for a whole [elk.Progress]: it
 // redacts what leaves the machine and carries the pending usage.
 func (qr *queueRunner) reportProgress(ctx context.Context, p elk.Progress, pending *elk.Usage) error {
+	_, err := qr.reportProgressResult(ctx, p, pending)
+	return err
+}
+
+// reportProgressResult is [queueRunner.reportProgress] with Elk's reply.
+func (qr *queueRunner) reportProgressResult(ctx context.Context, p elk.Progress, pending *elk.Usage) (*elk.ToolResult, error) {
 	if strings.TrimSpace(p.Body) == "" {
 		p.Body = "Working."
 	}
@@ -1888,7 +1894,7 @@ func (qr *queueRunner) reportProgress(ctx context.Context, p elk.Progress, pendi
 	p = redactStructured(qr, p)
 	res, err := qr.elk.ReportProgress(ctx, p)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	qr.started.Store(true)
 	qr.holdComments(res.Text)
@@ -1896,7 +1902,7 @@ func (qr *queueRunner) reportProgress(ctx context.Context, p elk.Progress, pendi
 	if p.Usage != nil {
 		qr.usageSent(pending)
 	}
-	return nil
+	return res, nil
 }
 
 // holdComments queues the task comments in an Elk reply, if any.

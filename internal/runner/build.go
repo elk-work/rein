@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
@@ -54,13 +55,12 @@ type buildRecord struct {
 	BaseSHA     string `json:"base_sha"`
 	Queue       string `json:"queue"`
 	Cursor      int    `json:"cursor"`
-	// AskStep is the step of the last ask release Rein took. The next ask's
-	// answer is the first release after it (askStep).
-	AskStep int `json:"ask_step"`
-	// OpenAsk and InTurn are what a session that died took with it: an ask
-	// nobody can answer now, and a turn that never said it ended.
-	OpenAsk bool `json:"open_ask,omitempty"`
-	InTurn  bool `json:"in_turn,omitempty"`
+	// AskStep is the step the open ask landed on, 0 when none is open: what
+	// run_inbox's ask_step takes, and, after a restart, an ask the dead
+	// session took with it, which nobody can answer now.
+	AskStep int `json:"ask_step,omitempty"`
+	// InTurn is a turn a session that died never said had ended.
+	InTurn bool `json:"in_turn,omitempty"`
 }
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
@@ -195,15 +195,17 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// post reports on the build; a refusal because the run is no longer
 	// running reads as the build being over.
 	over := false
-	post := func(p elk.Progress) {
+	post := func(p elk.Progress) (step int) {
 		p.RunID = runID
-		if err := qr.reportProgress(ctx, p, &pending); err != nil {
+		res, err := qr.reportProgressResult(ctx, p, &pending)
+		if err != nil {
 			if errors.Is(err, elk.ErrCancelled) {
 				over = true
-				return
+				return 0
 			}
 			qr.logf("build %s: %v", runID, err)
 		}
+		return elk.ReportedStep(res)
 	}
 	// troubled is whether the build shows trouble now; the next turn clears
 	// it.
@@ -284,15 +286,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	inbox := make(chan elk.Inbox)
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer stopPoll()
-	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, rec.AskStep, inbox)
+	var askStep atomic.Int64 // what the next poll passes as ask_step
+	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, &askStep, inbox)
 
 	var (
-		sess    adapter.Session
-		events  <-chan adapter.Event
-		turn    bool
-		hold    *slotHold
-		askID   string
-		dropped int // asks withdrawn whose release Elk has still to send
+		sess   adapter.Session
+		events <-chan adapter.Event
+		turn   bool
+		hold   *slotHold
+		askID  string
 		// begun is whether the session has ever started, here or before a
 		// restart: until it has, there is nothing to resume.
 		begun = resuming || wo.Build.SessionID != ""
@@ -361,6 +363,17 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 	defer stopSession()
+	closeAsk := func() {
+		askID, rec.AskStep = "", 0
+		askStep.Store(0)
+		qr.saveBuild(rec)
+	}
+	// retract closes the open ask in Elk: the agent withdrew it, or the
+	// session that asked is gone. Elk writes nothing when none is open.
+	retract := func(why string) {
+		post(elk.Progress{Kind: elk.ProgressRetract, Body: why})
+		closeAsk()
+	}
 	// tell gives the session a message, resuming it first when it is gone.
 	tell := func(text string) {
 		if !beginTurn() {
@@ -410,12 +423,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		if err := start("", true); err != nil {
 			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
 		}
-		if rec.OpenAsk {
-			if err := qr.elk.RetractAsk(ctx, runID, "The session restarted before an answer."); err != nil {
-				qr.logf("build %s: retracting the ask the last session left: %v", runID, err)
-			}
-			dropped++
-			rec.OpenAsk = false
+		if rec.AskStep > 0 {
+			post(elk.Progress{Kind: elk.ProgressRetract, Body: "The session restarted before an answer."})
+			rec.AskStep = 0
 		}
 		if rec.InTurn {
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
@@ -451,24 +461,16 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				over = true
 				break
 			}
-			if a := in.Answer; a != nil {
-				if a.Step > rec.AskStep {
-					rec.AskStep = a.Step
-				}
-				switch {
-				case askID != "":
-					resp := adapter.PermissionResponse{ID: askID, Allow: a.Kind == "answer" && a.Body == "allow", Reason: "Not now"}
-					if sess != nil {
-						if err := sess.Respond(ctx, resp); err != nil {
-							qr.logf("build %s: answering the ask: %v", runID, err)
-						}
+			// The open ask's release; one for an ask already closed here
+			// (a poll that passed its step before it closed) is stale.
+			if a := in.Answer; a != nil && askID != "" && rec.AskStep > 0 && a.Step > rec.AskStep {
+				resp := adapter.PermissionResponse{ID: askID, Allow: a.Kind == "answer" && a.Body == "allow", Reason: "Not now"}
+				if sess != nil {
+					if err := sess.Respond(ctx, resp); err != nil {
+						qr.logf("build %s: answering the ask: %v", runID, err)
 					}
-					askID = ""
-				case dropped > 0:
-					dropped--
 				}
-				rec.OpenAsk = askID != ""
-				qr.saveBuild(rec)
+				closeAsk()
 			}
 			if in.StopTurn && turn && sess != nil {
 				if s, ok := sess.(adapter.TurnStopper); ok {
@@ -524,18 +526,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				if p.Withdrawn {
 					if p.ID == askID {
-						askID = ""
-						dropped++
-						if err := qr.elk.RetractAsk(ctx, runID, "Stopped before an answer."); err != nil {
-							qr.logf("build %s: retracting the withdrawn ask: %v", runID, err)
-						}
+						retract("Stopped before an answer.")
 					}
 					break
 				}
 				askID = p.ID
-				rec.OpenAsk = true
+				step := post(elk.Progress{Kind: elk.ProgressAsk, Body: orDefault(p.Summary, p.Tool), Why: askWhy(p.Kind)})
+				if step == 0 {
+					qr.logf("build %s: Elk did not say which step the ask landed on; its answer cannot be read", runID)
+				}
+				rec.AskStep = step
+				askStep.Store(int64(step))
 				qr.saveBuild(rec)
-				post(elk.Progress{Kind: elk.ProgressAsk, Body: orDefault(p.Summary, p.Tool), Why: askWhy(p.Kind)})
 			case adapter.EventTurnEnd:
 				body := "Done for now"
 				te := ev.TurnEnd
@@ -561,11 +563,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
 				sess, events = nil, nil
 				if askID != "" {
-					askID = ""
-					dropped++
-					if err := qr.elk.RetractAsk(ctx, runID, "The session stopped before an answer."); err != nil {
-						qr.logf("build %s: retracting the dead session's ask: %v", runID, err)
-					}
+					retract("The session stopped before an answer.")
 				}
 				err := start("", true)
 				if turn {
@@ -588,19 +586,17 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 }
 
 // pollBuildInbox long-polls run_inbox for a build, handing every answer that
-// says something to news.
+// says something to news. askStep is the open ask's step, 0 for none.
 //
-// Every poll passes ask_step, the step of the last ask release taken (at
-// least 1, the claim's acknowledgement), so an answer returns the moment it
-// lands. Elk's report_progress does not say which step an ask landed on; the
-// first release after the last one is still the open ask's, because the
-// agent asks one thing at a time and Elk releases each ask once.
-func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor, step int, news chan<- elk.Inbox) {
-	step = max(step, 1)
+// ponytail: a poll already waiting when an ask opens does not carry its step,
+// so the answer can wait up to one poll (about 25 seconds). Cancelling the
+// poll would risk a comment Elk hands out as it is cancelled; the fix is Elk
+// ending a poll when the run's holder posts an ask.
+func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep *atomic.Int64, news chan<- elk.Inbox) {
 	fails := 0
 	for ctx.Err() == nil {
 		start := time.Now()
-		in, err := qr.elk.RunInbox(ctx, runID, cursor, step)
+		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()))
 		pause := time.Until(start.Add(buildInboxFloor))
 		if err != nil {
 			if ctx.Err() == nil && (fails == 0 || !elk.IsUnknownTool(err)) {
@@ -611,9 +607,6 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor,
 		} else {
 			fails = 0
 			cursor = in.Cursor
-			if in.Answer != nil {
-				step = max(step, in.Answer.Step)
-			}
 			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil {
 				select {
 				case news <- *in:

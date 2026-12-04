@@ -29,10 +29,12 @@ type buildElk struct {
 	mu    sync.Mutex
 	inbox []map[string]any
 	cur   int
+	step  int
 }
 
 // push queues one run_inbox answer. An answer carrying `answer` is held
-// back until a poll passes ask_step, as Elk does.
+// back until a poll passes ask_step, and lands on the step after it, as
+// Elk's release of the ask at that step does.
 func (b *buildElk) push(reply map[string]any) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -52,12 +54,22 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		})
 		return reply
 	})
+	// report_progress on a build says which step the event landed on.
+	h.elk.Handle("report_progress", func(map[string]any) elktest.Reply {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.step++
+		return elktest.Reply{Text: "Progress recorded on `run-1`. Lease refreshed.", Structured: map[string]any{"step": b.step}}
+	})
 	h.elk.Handle("run_inbox", func(args map[string]any) elktest.Reply {
-		_, asking := args["ask_step"]
+		askStep, _ := args["ask_step"].(float64)
 		b.mu.Lock()
 		var next map[string]any
-		if len(b.inbox) > 0 && (asking || b.inbox[0]["answer"] == nil) {
+		if len(b.inbox) > 0 && (askStep > 0 || b.inbox[0]["answer"] == nil) {
 			next, b.inbox = b.inbox[0], b.inbox[1:]
+			if a, ok := next["answer"].(map[string]any); ok {
+				a["step"] = int(askStep) + 1
+			}
 		}
 		if next != nil && next["comments"] != nil {
 			b.cur++
@@ -75,7 +87,6 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		return elktest.Reply{Text: "inbox", Structured: next}
 	})
 	h.elk.Text("update_build", "Build updated.")
-	h.elk.Text("ask_elk", "Retracted.")
 	return b
 }
 
@@ -208,14 +219,37 @@ func TestBuildAskRoundTrip(t *testing.T) {
 			t.Errorf("response %d = %+v", i, r)
 		}
 	}
-	var steps []any
+	// Each answer was read with the step its ask landed on.
+	askSteps := map[float64]bool{}
 	for _, c := range h.elk.CallsTo("run_inbox") {
-		if v, ok := c.Args["ask_step"]; ok {
-			steps = append(steps, v)
+		if v, ok := c.Args["ask_step"].(float64); ok && v > 0 {
+			askSteps[v] = true
 		}
 	}
-	if len(steps) == 0 {
-		t.Fatal("no poll passed ask_step")
+	if len(askSteps) != 4 {
+		t.Errorf("ask steps polled = %v, want one per ask", askSteps)
+	}
+}
+
+// An ask the agent withdraws (Stop while it waited) is retracted in Elk with
+// report_progress kind retract, and no longer read for an answer.
+func TestWithdrawnAskIsRetracted(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	_ = s.Emit(adapter.Event{Kind: adapter.EventPermissionRequest, Permission: &adapter.PermissionRequest{ID: "p1", Withdrawn: true}})
+	waitFor(t, "the retract", func() bool { return len(h.reports("retract")) == 1 })
+	n := len(h.elk.CallsTo("run_inbox"))
+	waitFor(t, "a poll after the retract", func() bool { return len(h.elk.CallsTo("run_inbox")) > n+1 })
+	calls := h.elk.CallsTo("run_inbox")
+	if v, ok := calls[len(calls)-1].Args["ask_step"]; ok {
+		t.Errorf("polling still passes ask_step %v after the retract", v)
+	}
+	if n := len(h.elk.CallsTo("ask_elk")); n != 0 {
+		t.Errorf("retracted through ask_elk %d times; it reads only questions and gates", n)
 	}
 }
 

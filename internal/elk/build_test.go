@@ -96,3 +96,18 @@ func TestUpdateBuild(t *testing.T) {
 		t.Error("changes sent when there were none")
 	}
 }
+
+func TestReportedStep(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("report_progress", elktest.Reply{Text: "Progress recorded.", Structured: map[string]any{"step": 12}})
+	res, err := newClient(t, s).ReportProgress(context.Background(), elk.Progress{RunID: "run-1", Kind: elk.ProgressRetract, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := elk.ReportedStep(res); got != 12 {
+		t.Errorf("step = %d", got)
+	}
+	if elk.ReportedStep(nil) != 0 {
+		t.Error("no reply has a step")
+	}
+}

@@ -789,12 +789,15 @@ const (
 	ProgressAsk ProgressKind = "ask"
 	// ProgressTurnEnd is a build's turn ending (Elk V2).
 	ProgressTurnEnd ProgressKind = "turn_end"
+	// ProgressRetract closes a build's open ask nobody can answer now. Elk
+	// refuses it, writing nothing, when no ask is open (Elk V2).
+	ProgressRetract ProgressKind = "retract"
 )
 
 // Valid reports whether k is one of Elk's kinds.
 func (k ProgressKind) Valid() bool {
 	switch k {
-	case ProgressStep, ProgressTool, ProgressQuestion, ProgressGate, ProgressSay, ProgressAsk, ProgressTurnEnd:
+	case ProgressStep, ProgressTool, ProgressQuestion, ProgressGate, ProgressSay, ProgressAsk, ProgressTurnEnd, ProgressRetract:
 		return true
 	}
 	return false
@@ -869,6 +872,18 @@ func (c *Client) ReportProgress(ctx context.Context, p Progress) (*ToolResult, e
 	return res, res.Err()
 }
 
+// ReportedStep is the step a build's report landed on, from the reply's
+// structured content (Elk V2), or 0 when Elk did not say.
+func ReportedStep(res *ToolResult) int {
+	var body struct {
+		Step int `json:"step"`
+	}
+	if res == nil || json.Unmarshal(res.Structured, &body) != nil {
+		return 0
+	}
+	return body.Step
+}
+
 // Inbox is one answer from `run_inbox`, Elk's long poll for a running run.
 type Inbox struct {
 	// Comments is the comment block Elk delivered, its cursor already moved
@@ -901,8 +916,9 @@ type InboxAnswer struct {
 // the run's lease. An Elk without the tool answers [IsUnknownTool]; a reply
 // with no structured content is an empty inbox with the cursor kept.
 //
-// askStep, when above zero, asks for the first release of a build's ask after
-// that step ([Inbox.Answer]); zero leaves answers out, as an older Rein did.
+// askStep, when above zero, is the step of a build's open ask (the step its
+// `ask` report landed on, [ReportedStep]): Elk answers with the first release
+// after it ([Inbox.Answer]) as soon as there is one. Zero is no ask open.
 func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep int) (*Inbox, error) {
 	args := map[string]any{"run_id": runID, "cursor": cursor}
 	if askStep > 0 {
