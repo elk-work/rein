@@ -108,6 +108,9 @@ type Session struct {
 	askMu    sync.Mutex
 	askID    string
 	askInput json.RawMessage
+	// policy is the session's ask policy, which keeps the Bash tool's
+	// working directory between calls. Guarded by askMu.
+	policy   *askPolicy
 	askOpen  atomic.Bool
 	askSince atomic.Int64
 	// atBase answers the ask policy's "was this tracked at the base commit?"

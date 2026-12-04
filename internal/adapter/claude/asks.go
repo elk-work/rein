@@ -48,7 +48,12 @@ func (s *Session) handleControl(raw []byte) bool {
 			s.writeControl(c.RequestID, nil, "Rein does not answer "+c.Request.Subtype)
 			return true
 		}
-		kind, ask := classify(c.Request.ToolName, c.Request.Input, s.spec.WorktreeDir, s.trackedAtBase())
+		s.askMu.Lock()
+		if s.policy == nil {
+			s.policy = newAskPolicy(s.spec.WorktreeDir, s.trackedAtBase())
+		}
+		kind, ask := s.policy.classify(c.Request.ToolName, c.Request.Input)
+		s.askMu.Unlock()
 		if !ask {
 			s.writeControl(c.RequestID, allowBody(c.Request.Input), "")
 			return true
@@ -93,6 +98,9 @@ func (s *Session) answerAsk(resp adapter.PermissionResponse) error {
 	}
 	input := s.askInput
 	s.askID, s.askInput = "", nil
+	if resp.Allow && s.policy != nil {
+		s.policy.allowed()
+	}
 	s.askMu.Unlock()
 	s.resumeClocks()
 	if resp.Allow {
@@ -145,8 +153,9 @@ func (s *Session) trackedAtBase() func(string) bool {
 	if err != nil {
 		return s.atBase
 	}
+	// Folded on macOS, whose file names ignore case (foldCase).
 	set := map[string]bool{}
-	for _, p := range strings.Split(string(out), "\x00") {
+	for _, p := range strings.Split(foldCase(string(out)), "\x00") {
 		for p != "" && !set[p] {
 			set[p] = true
 			i := strings.LastIndexByte(p, '/')
@@ -156,7 +165,7 @@ func (s *Session) trackedAtBase() func(string) bool {
 			p = p[:i]
 		}
 	}
-	s.atBase = func(p string) bool { return set[p] }
+	s.atBase = func(p string) bool { return set[foldCase(p)] }
 	return s.atBase
 }
 
