@@ -148,3 +148,26 @@ func TestBuildGoalWire(t *testing.T) {
 		t.Errorf("goal_state = %v", got)
 	}
 }
+
+// Sprint 1b: Ship (scout 0914).
+func TestBuildShipWire(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{"cursor": 1, "status": "running", "ship": true}})
+	c := newClient(t, s)
+	if in, err := c.RunInbox(context.Background(), "run-1", 0, 0, 0); err != nil || !in.Ship {
+		t.Fatalf("inbox = %+v, %v", in, err)
+	}
+	s.Text("update_build", "Build updated.")
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", PRURL: "https://github.com/o/r/pull/1"})
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", ShipDone: true})
+	calls := s.CallsTo("update_build")
+	if calls[0].Arg("pr_url") != "https://github.com/o/r/pull/1" || calls[0].Args["ship_done"] != nil {
+		t.Errorf("pr_url call = %v", calls[0].Args)
+	}
+	if calls[1].Args["ship_done"] != true || calls[1].Args["pr_url"] != nil {
+		t.Errorf("ship_done call = %v", calls[1].Args)
+	}
+	if got := elk.ActionIDIn("Claimed Elk run `r` (contract v2).\n\n**Action id:** `act-9`\n"); got != "act-9" {
+		t.Errorf("action id = %q", got)
+	}
+}

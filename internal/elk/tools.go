@@ -509,6 +509,15 @@ type BuildOrder struct {
 	GoalRev int
 }
 
+// ActionIDIn reads the List item id out of a work order's text, "" when it
+// names none.
+func ActionIDIn(text string) string {
+	if a := actionIDRE.FindStringSubmatch(text); a != nil {
+		return a[1]
+	}
+	return ""
+}
+
 // rehandRE is the sentence Elk puts before a work order it hands back to the
 // caller that already holds it (rehand, elk-mcp/queue.ts).
 var rehandRE = regexp.MustCompile("^You already hold run `[^`]+`")
@@ -918,6 +927,9 @@ type Inbox struct {
 	// StopTurn is a build's Stop: true once per Stop, consumed by this
 	// answer.
 	StopTurn bool
+	// Ship is a build's Ship, true while the builder's request stands (not
+	// consumed; Elk sends it only to a poll that passes goal_rev).
+	Ship bool
 	// Answer is the first release of a build's ask after the ask_step the
 	// poll passed, or nil.
 	Answer *InboxAnswer
@@ -973,6 +985,7 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 		Status   string  `json:"status"`
 		Model    *string `json:"model"`
 		StopTurn bool    `json:"stop_turn"`
+		Ship     bool    `json:"ship"`
 		Answer   *struct {
 			Step int    `json:"step"`
 			Kind string `json:"kind"`
@@ -994,7 +1007,7 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 	if body.Model != nil {
 		in.Model = strings.TrimSpace(*body.Model)
 	}
-	in.StopTurn = body.StopTurn
+	in.StopTurn, in.Ship = body.StopTurn, body.Ship
 	if a := body.Answer; a != nil {
 		in.Answer = &InboxAnswer{Step: a.Step, Kind: strings.TrimSpace(a.Kind), Body: strings.TrimSpace(a.Body)}
 	}
@@ -1025,6 +1038,10 @@ type BuildUpdate struct {
 	GoalState string
 	// PreviewPort, when not nil, is the Preview's port; 0 clears it.
 	PreviewPort *int
+	// PRURL is the pull request a Ship opened or found: it ships the build
+	// and ends the request. ShipDone ends a refused request without one.
+	PRURL    string
+	ShipDone bool
 }
 
 // UpdateBuild records a build's session id, changes or trouble on the build
@@ -1054,6 +1071,10 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 		args["trouble_until"] = u.TroubleUntil.UTC().Format(time.RFC3339)
 	}
 	putIf(args, "goal_state", u.GoalState)
+	putIf(args, "pr_url", u.PRURL)
+	if u.ShipDone {
+		args["ship_done"] = true
+	}
 	if u.PreviewPort != nil {
 		var port any
 		if *u.PreviewPort > 0 {

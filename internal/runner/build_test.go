@@ -35,6 +35,15 @@ type buildElk struct {
 	// goal is the build's goal, handed to a poll that passes an older
 	// goal_rev, as Elk does.
 	goal map[string]any
+	// ship is the builder's Ship, on every reply until a pull request (or a
+	// refusal) ends it or a message cancels it, as Elk does.
+	ship bool
+}
+
+func (b *buildElk) requestShip() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ship = true
 }
 
 // setGoal is the builder setting (or, with "", removing) the build's goal.
@@ -50,6 +59,9 @@ func (b *buildElk) setGoal(rev int, text string) {
 func (b *buildElk) push(reply map[string]any) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if reply["comments"] != nil {
+		b.ship = false // a message cancels a ship
+	}
 	b.inbox = append(b.inbox, reply)
 }
 
@@ -90,6 +102,7 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 			next = map[string]any{"goal": b.goal}
 		}
 		cur := b.cur
+		ship := b.ship
 		b.mu.Unlock()
 		if next == nil {
 			time.Sleep(10 * time.Millisecond)
@@ -99,9 +112,19 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 			next["status"] = "running"
 		}
 		next["cursor"] = cur
+		if _, ok := args["goal_rev"]; ok {
+			next["ship"] = ship
+		}
 		return elktest.Reply{Text: "inbox", Structured: next}
 	})
-	h.elk.Text("update_build", "Build updated.")
+	h.elk.Handle("update_build", func(args map[string]any) elktest.Reply {
+		if args["pr_url"] != nil || args["ship_done"] != nil {
+			b.mu.Lock()
+			b.ship = false
+			b.mu.Unlock()
+		}
+		return elktest.Reply{Text: "Build updated."}
+	})
 	return b
 }
 
@@ -1144,5 +1167,136 @@ func TestGoalLeftOpenIsStoppedAndCleared(t *testing.T) {
 	waitFor(t, "the clear", func() bool { return h.session(0).Clears() == 1 })
 	if got := h.reports("turn_end")[1]; got != "Done for now" {
 		t.Errorf("turn end = %q", got)
+	}
+}
+
+// Sprint 1b: Ship.
+
+const prURL = "https://github.com/elk-work/elk-v2-dummy/pull/7"
+
+// fakeShip records each ship and opens prURL.
+type fakeShip struct {
+	mu    sync.Mutex
+	calls []string
+	gate  chan struct{}
+}
+
+func (f *fakeShip) install(t *testing.T) {
+	t.Cleanup(runner.SetShip(func(branch, title, actionID string) (string, string) {
+		f.mu.Lock()
+		f.calls = append(f.calls, branch+" "+actionID)
+		gate := f.gate
+		f.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
+		return prURL, ""
+	}))
+}
+
+func (f *fakeShip) n() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func TestInboxShipWaitsForTurnEnd(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	h.startLoop(runner.Options{})
+	waitFor(t, "the say", func() bool { return len(h.reports("say")) == 1 })
+	b.requestShip()
+	time.Sleep(300 * time.Millisecond)
+	if ship.n() != 0 {
+		t.Fatal("shipped mid-turn")
+	}
+	_ = h.session(0).Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}})
+	waitFor(t, "the ship", func() bool { return ship.n() == 1 })
+	waitFor(t, "the pull request on the build", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("pr_url") == prURL {
+				return true
+			}
+		}
+		return false
+	})
+	waitFor(t, "the step", func() bool { return slices.Contains(h.reports("step"), "Opened a pull request: "+prURL) })
+	time.Sleep(200 * time.Millisecond)
+	if n := ship.n(); n != 1 {
+		t.Errorf("shipped %d times", n)
+	}
+	if ship.calls[0] != buildBranch+" act-1" {
+		t.Errorf("ship = %q", ship.calls[0])
+	}
+}
+
+func TestMessageBeforeTurnEndDropsShip(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, "one more thing") {
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+		}
+		return []adapter.Event{{Kind: adapter.EventText, Text: "working"}}
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the say", func() bool { return len(h.reports("say")) == 1 })
+	b.requestShip()
+	time.Sleep(100 * time.Millisecond)
+	b.push(comment("one more thing"))
+	waitFor(t, "the turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	if n := ship.n(); n != 0 {
+		t.Errorf("shipped %d times after a message cancelled it", n)
+	}
+}
+
+// Ship holds no slot: an ordinary run is driven and submitted while a ship
+// is under way.
+func TestShipDoesNotTakeASlot(t *testing.T) {
+	ship := &fakeShip{gate: make(chan struct{})}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.requestShip()
+	waitFor(t, "the ship under way", func() bool { return ship.n() == 1 })
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() { reply = elktest.Reply{Text: order("run-2")} })
+		return reply
+	})
+	waitFor(t, "an ordinary run submitted beside the ship", func() bool {
+		return len(h.elk.CallsTo("submit_deliverable")) == 1
+	})
+	close(ship.gate)
+}
+
+// A build resumed from a 1a record still knows its task for Closes elk:.
+func TestShipFromARecordKnowsItsTask(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"Add a dark mode toggle"`, `"Claimed Elk run `+"`run-1`"+`\n**Action id:** `+"`act-9`"+`\n"`, 1))
+	_ = os.WriteFile(path, blob, 0o600)
+	h.startLoop(runner.Options{})
+	h.session(0)
+	b.requestShip()
+	waitFor(t, "the ship", func() bool { return ship.n() == 1 })
+	if ship.calls[0] != buildBranch+" act-9" {
+		t.Errorf("ship = %q", ship.calls[0])
 	}
 }

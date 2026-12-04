@@ -96,7 +96,18 @@ type buildRecord struct {
 	GoalChecks int    `json:"goal_checks,omitempty"`
 	// PreviewPort is the Preview port last sent to Elk, 0 for none.
 	PreviewPort int `json:"preview_port,omitempty"`
+	// BaseRef is the ref the branch was cut from, by name: what a pull
+	// request is opened against. ActionID is the task the pull request
+	// closes, and Title its title.
+	BaseRef  string `json:"base_ref,omitempty"`
+	ActionID string `json:"action_id,omitempty"`
+	Title    string `json:"title,omitempty"`
+	// Shipping is a ship under way.
+	Shipping bool `json:"shipping,omitempty"`
 }
+
+// shipFunc is Ship's push and pull request; tests replace it.
+var shipFunc = shipBuild
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
 	if qr.r.opts.StateDir == "" {
@@ -317,7 +328,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			trouble("crashed", time.Time{})
 			return fmt.Errorf("worktree %s: %w", rec.WorktreeDir, err)
 		}
-		wt = &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: runID, BaseSHA: rec.BaseSHA}
+		wt = &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: runID,
+			BaseSHA: rec.BaseSHA, BaseRef: rec.BaseRef}
+		if rec.ActionID == "" {
+			rec.ActionID = elk.ActionIDIn(rec.FirstPrompt) // a record from before Ship
+		}
+		rec.Shipping = false // a ship cut short by a restart goes again, idempotently
 	} else {
 		repo, err := ResolveRepo(qr.r.opts.Config, qr.q, wo.Text)
 		if err == nil {
@@ -331,7 +347,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
-			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev}
+			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev,
+			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction}
 		// A goal set before a new build's first claim is taken from the
 		// inbox like any other. A build that already had a session (a
 		// Continue) keeps its old goal where it was, met or stopped: the
@@ -409,6 +426,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// goalBusy is the goal's turn time so far, on the awake clock.
 		goalBusy  time.Duration
 		lastAwake = buildClock.Awake()
+		// shipWanted is the builder's Ship as Elk last said it: it waits
+		// for the running turn to end, and a message or a new goal cancels
+		// it in Elk, whose next reply says so.
+		shipWanted bool
 	)
 	// A turn holds a slot and keeps the Mac awake, except while it waits on
 	// the builder's answer to an ask: then it holds neither.
@@ -663,6 +684,30 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			capSentence = ""
 		}
 	}
+	// ship pushes what the agent committed and opens the pull request, with
+	// no slot and no session: the tap and its confirm were the ask.
+	ship := func() {
+		shipWanted = false
+		rec.Shipping = true
+		qr.saveBuild(rec)
+		changes, err := buildChanges(ctx, wt, qr.redactString)
+		if err != nil {
+			qr.logf("build %s: reading its changes for the pull request: %v", runID, err)
+		}
+		title := orDefault(rec.Title, wt.Branch)
+		res := shipFunc(ctx, GitHubLanding{}, wt, title, title, rec.ActionID, changes, qr.redactString)
+		u := elk.BuildUpdate{RunID: runID, PRURL: res.PRURL, ShipDone: res.PRURL == ""}
+		if err := qr.elk.UpdateBuild(ctx, u); err != nil {
+			qr.logf("build %s: update_build after the ship: %v", runID, err)
+		}
+		step := res.Problem
+		if res.PRURL != "" {
+			step = "Opened a pull request: " + res.PRURL
+		}
+		post(elk.Progress{Kind: elk.ProgressStep, Body: step})
+		rec.Shipping = false
+		qr.saveBuild(rec)
+	}
 	tick := time.NewTicker(buildTick)
 	defer tick.Stop()
 	// The Preview is looked for off the loop (lsof reads every process),
@@ -777,8 +822,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					}
 				}
 			}
+			shipWanted = in.Ship && in.Comments == "" && in.Goal == nil
 			if in.Comments != "" {
 				tell(in.Comments)
+			}
+			if shipWanted && !turn && !rec.Shipping {
+				ship()
 			}
 
 		case ev, ok := <-events:
@@ -892,6 +941,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				if g := pendingGoal; g != "" {
 					pendingGoal = ""
 					startGoal(g)
+				} else if shipWanted && !rec.Shipping {
+					ship()
 				}
 			case adapter.EventDone, adapter.EventError:
 				sess, events = nil, nil
@@ -996,6 +1047,8 @@ func sameFolder(a, b string) bool {
 // ending a poll when the run's holder posts an ask.
 func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep, goalRev *atomic.Int64, news chan<- elk.Inbox) {
 	fails := 0
+	// shipSaid is the last Ship handed on: a reply that ends it is news too.
+	shipSaid := false
 	for ctx.Err() == nil {
 		start := time.Now()
 		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()), int(goalRev.Load()))
@@ -1010,7 +1063,8 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor 
 			fails = 0
 			cursor = in.Cursor
 			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil ||
-				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) {
+				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) || in.Ship || shipSaid {
+				shipSaid = in.Ship
 				select {
 				case news <- *in:
 				case <-ctx.Done():
