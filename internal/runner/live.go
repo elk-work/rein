@@ -137,7 +137,7 @@ func (qr *queueRunner) pollInbox(ctx context.Context, runID string, news chan<- 
 	cursor, fails := 0, 0
 	for {
 		start := time.Now()
-		in, err := qr.elk.RunInbox(ctx, runID, cursor)
+		in, err := qr.elk.RunInbox(ctx, runID, cursor, 0)
 		pause := time.Until(start.Add(inboxFloor))
 		switch {
 		case ctx.Err() != nil:

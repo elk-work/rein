@@ -19,6 +19,10 @@ import (
 	"github.com/elk-work/rein/internal/power"
 )
 
+// noConversation is how claude says a --resume named a session it does not
+// have (measured on 2.1.336).
+const noConversation = "No conversation found with session ID"
+
 // maxStreamLine bounds one NDJSON line. The `system/init` line alone runs to
 // tens of kilobytes on a machine with plugins and MCP servers, and a tool
 // result can be far larger, so the scanner needs a much bigger ceiling than
@@ -88,6 +92,34 @@ type Session struct {
 	bgSummary atomic.Value // string
 	bgGivenUp atomic.Bool
 
+	// Live sessions (spec.Live). inTurn is true from a message written to
+	// the agent until its turn's result; turnStarted is when that turn began
+	// and firstWrite when anything was first written, both awake readings.
+	// stopRequested marks the turn a StopTurn ended.
+	inTurn        atomic.Bool
+	turnStarted   atomic.Int64
+	firstWrite    atomic.Int64
+	stopRequested atomic.Bool
+	stopSeq       atomic.Int64
+
+	// A live session's open ask (asks.go): the request Claude Code is
+	// waiting on, and the call it would run. askOpen pauses the turn's
+	// clocks; askSince is when it opened, an awake reading.
+	askMu    sync.Mutex
+	askID    string
+	askInput json.RawMessage
+	// policy is the session's ask policy, which keeps the Bash tool's
+	// working directory between calls. Guarded by askMu.
+	policy *askPolicy
+	// askAfter is the directory the open ask's command would leave the
+	// shell in, taken if it is allowed. Guarded by askMu.
+	askAfter string
+	askOpen  atomic.Bool
+	askSince atomic.Int64
+	// atBase answers the ask policy's "was this tracked at the base commit?"
+	// It is built once, on the stream goroutine, which is its only reader.
+	atBase func(string) bool
+
 	emitMu     sync.Mutex
 	seq        uint64
 	emitClosed bool
@@ -114,8 +146,10 @@ type Session struct {
 	// abandoned is set when the session ended with the agent's background
 	// work unfinished — the run failed, whatever its last result said.
 	abandoned string
-	result    adapter.Result
-	err       error
+	// notFound is a live resume of a session claude no longer has.
+	notFound bool
+	result   adapter.Result
+	err      error
 }
 
 // ID implements [adapter.Session]. It is empty until the vendor's
@@ -177,13 +211,15 @@ func (s *Session) Send(ctx context.Context, input string) error {
 
 // Respond implements [adapter.Session].
 //
-// Always [adapter.ErrNotSupported]: the manifest declares approvals partial,
-// and the contract says an adapter that does not declare it yes must refuse
-// here. Claude Code 2.1.251 gives a headless caller no way to answer a
-// permission prompt — see the manifest note.
+// A live session answers its open ask (asks.go). Anything else is
+// [adapter.ErrNotSupported]: the manifest declares approvals partial, and a
+// run session's `claude -p` auto-denies — see the manifest note.
 func (s *Session) Respond(ctx context.Context, resp adapter.PermissionResponse) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.spec.Live {
+		return s.answerAsk(resp)
 	}
 	return fmt.Errorf("%w: claude declares approvals=partial; `claude -p` auto-denies "+
 		"a permission request and offers no channel to answer one", adapter.ErrNotSupported)
@@ -254,7 +290,8 @@ func (s *Session) killNow() error {
 // killRepeat is how long killNow waits before signalling the group again.
 const killRepeat = 250 * time.Millisecond
 
-// writeUserMessage puts one stream-json user message on stdin.
+// writeUserMessage puts one stream-json user message on stdin. On a live
+// session it also starts a turn, which is what arms the turn's clocks.
 func (s *Session) writeUserMessage(text string) error {
 	blob, err := json.Marshal(map[string]any{
 		"type": "user",
@@ -266,7 +303,19 @@ func (s *Session) writeUserMessage(text string) error {
 	if err != nil {
 		return fmt.Errorf("claude: encoding the user message: %w", err)
 	}
+	if s.spec.Live {
+		now := s.awakeNow()
+		s.firstWrite.CompareAndSwap(0, now)
+		if !s.inTurn.Swap(true) {
+			s.turnStarted.Store(now)
+		}
+		s.markActivity()
+	}
+	return s.writeLine(blob)
+}
 
+// writeLine puts one NDJSON line on stdin.
+func (s *Session) writeLine(blob []byte) error {
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
 	if s.stdinClosed {
@@ -383,9 +432,15 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 	// empty is a result line for a turn with no work in it (decoder.emptyTurn).
 	// It ends nothing; it stands only if the stream ends with no other result.
 	var empty *adapter.Result
+	// last is a live session's latest turn result, which stands as the
+	// session's when the process ends.
+	var last *adapter.Result
 	authChecked := false
 	for scanner.Scan() {
 		s.markActivity()
+		if s.spec.Live && s.handleControl(scanner.Bytes()) {
+			continue
+		}
 		evs, res, _ := s.dec.decode([]byte(s.redact(scanner.Text())))
 		s.trackRequest(scanner.Bytes())
 
@@ -429,6 +484,35 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 			}
 		}
 
+		if s.spec.Live && res == nil && !s.inTurn.Load() {
+			// A turn Rein did not start by writing: a message sent mid-turn,
+			// which claude answers as its own turn after the first result,
+			// or one it starts when background work reports back.
+			for _, ev := range evs {
+				if ev.Kind == adapter.EventText || ev.Kind == adapter.EventToolUse {
+					s.turnStarted.Store(s.awakeNow())
+					s.inTurn.Store(true)
+					break
+				}
+			}
+		}
+		if s.spec.Live {
+			// A live session's result is a turn boundary, never its end: the
+			// process waits for the next message, and stdin stays open. The
+			// resume flush's empty turn is not the agent's and ends nothing.
+			if res != nil && res.Status != adapter.StatusSucceeded && strings.Contains(res.Summary, noConversation) {
+				// A resume of a session claude no longer has: no turn ran.
+				s.mu.Lock()
+				s.notFound = true
+				s.mu.Unlock()
+				continue
+			}
+			if res != nil && !s.dec.emptyTurn {
+				last = res
+				s.endTurn(res)
+			}
+			continue
+		}
 		if res == nil || result != nil {
 			continue
 		}
@@ -494,12 +578,70 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 	if result == nil && pending == nil {
 		result = empty
 	}
+	if result == nil {
+		result = last
+	}
 
 	// The stream is finished; make sure the process is too, then reap it.
 	s.closeStdin()
 	waitErr := s.cmd.Wait()
 
 	return s.terminalEvent(result, scanErr, waitErr)
+}
+
+// endTurn reports a live session's turn as over.
+func (s *Session) endTurn(res *adapter.Result) {
+	te := &adapter.TurnEnd{Text: res.Summary}
+	te.Stopped = s.stopRequested.Swap(false) || s.dec.aborted
+	if res.Status != adapter.StatusSucceeded {
+		if rl := s.dec.rateLimit; rl != nil && rl.Exhausted && rl.ExhaustedUntil.After(time.Now()) {
+			te.LimitUntil = rl.ExhaustedUntil
+		}
+	}
+	s.inTurn.Store(false)
+	s.emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: te, Text: res.Summary})
+}
+
+// StopTurn implements [adapter.TurnStopper] for a live session: Claude
+// Code's own `interrupt` control request, which ends the turn in about a
+// quarter of a second and keeps the process (measured on 2.1.336, the V2
+// spike). Never SIGINT: that ends the whole process.
+//
+// The interrupt does not reap the agent's background tasks, so StopTurn also
+// kills every other process in the session's process group, never claude
+// itself. The group is claude and whatever it started — tool shells,
+// background tasks, hook commands. A live session is started with no MCP
+// servers of its own (--strict-mcp-config with an empty set), so nothing in
+// the group is a server the next turn needs.
+func (s *Session) StopTurn(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.spec.Live {
+		return fmt.Errorf("%w: only a live session stops a turn", adapter.ErrNotSupported)
+	}
+	select {
+	case <-s.done:
+		return adapter.ErrSessionClosed
+	default:
+	}
+	if !s.inTurn.Load() {
+		return nil
+	}
+	s.stopRequested.Store(true)
+	blob, _ := json.Marshal(map[string]any{
+		"type":       "control_request",
+		"request_id": fmt.Sprintf("rein-stop-%d", s.stopSeq.Add(1)),
+		"request":    map[string]any{"subtype": "interrupt"},
+	})
+	if err := s.writeLine(blob); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	cmd := s.cmd
+	s.mu.Unlock()
+	reapGroupExceptLeader(cmd)
+	return nil
 }
 
 // abandon records that the session ended with the agent's background work
@@ -522,6 +664,7 @@ func (s *Session) terminalEvent(result *adapter.Result, scanErr, waitErr error) 
 	reason := s.timeoutReason
 	authRefused := s.authRefused
 	abandoned := s.abandoned
+	notFound := s.notFound
 	transcript := s.transcriptPath
 	sessionID := s.sessionID
 	s.mu.Unlock()
@@ -551,6 +694,10 @@ func (s *Session) terminalEvent(result *adapter.Result, scanErr, waitErr error) 
 		final.Status = adapter.StatusFailed
 		final.Summary = authRefused.Error()
 		err = authRefused
+
+	case notFound:
+		final.Status = adapter.StatusFailed
+		err = fmt.Errorf("%w: claude has no conversation %s", adapter.ErrSessionNotFound, s.spec.ResumeID)
 
 	case timedOut:
 		// A timeout outranks everything: the process was killed by us, so its
@@ -660,6 +807,12 @@ func (s *Session) watch(stop <-chan struct{}) {
 			// shell watching a CI run is silent for as long as the run takes.
 			// The wait has its own bound instead.
 			waitingOnWork := s.bgSince.Load() != 0 && s.bgLive.Load() > 0
+			if s.spec.Live {
+				if s.watchLive(now, startup, idle, total) {
+					return
+				}
+				continue
+			}
 			switch {
 			case !s.initSeen.Load() && since(now, attemptStarted) > startup:
 				s.timeout(fmt.Sprintf("no session start within %s", startup))
@@ -683,6 +836,29 @@ func (s *Session) watch(stop <-chan struct{}) {
 			}
 		}
 	}
+}
+
+// watchLive is watch for a live session: startup is measured from the first
+// message written (a resume without a prompt says nothing until spoken to),
+// and idle and total run only inside a turn, total per turn. A session idle
+// between turns is a builder thinking, not an agent gone silent.
+func (s *Session) watchLive(now int64, startup, idle, total time.Duration) bool {
+	first := s.firstWrite.Load()
+	inTurn := s.inTurn.Load()
+	switch {
+	case first != 0 && !s.initSeen.Load() && since(now, first) > startup:
+		s.timeout(fmt.Sprintf("no session start within %s", startup))
+		return true
+	case s.askOpen.Load():
+		// Waiting on the builder is not the agent being slow.
+	case inTurn && total > 0 && since(now, s.turnStarted.Load()) > total:
+		s.timeout(fmt.Sprintf("a turn exceeded its budget of %s", total))
+		return true
+	case inTurn && idle > 0 && s.initSeen.Load() && since(now, s.lastActivity.Load()) > idle:
+		s.timeout(s.redact(fmt.Sprintf("no event for %s in a turn", idle)))
+		return true
+	}
+	return false
 }
 
 // bgWaitState is watch's own memory of one background-work wait. Every field
@@ -954,7 +1130,7 @@ func (s *Session) trackRequest(raw []byte) {
 
 func (s *Session) idleTimeout(idle time.Duration) {
 	s.mu.Lock()
-	if s.modelActive && len(s.unanswered) == 0 && s.sessionID != "" && !s.resumed && !s.interrupted && !s.timedOut {
+	if !s.spec.Live && s.modelActive && len(s.unanswered) == 0 && s.sessionID != "" && !s.resumed && !s.interrupted && !s.timedOut {
 		s.resumed, s.resumePending = true, true
 		s.mu.Unlock()
 		_ = s.killNow()

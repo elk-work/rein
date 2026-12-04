@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -47,7 +48,7 @@ func fixupInstall(unitPath string) error {
 	// on disk.
 	for _, args := range [][]string{
 		{"--user", "daemon-reload"},
-		{"--user", "reenable", Name + ".service"},
+		{"--user", "reenable", filepath.Base(unitPath)},
 	} {
 		if out, err := exec.Command("systemctl", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("service: systemctl %s: %w: %s",

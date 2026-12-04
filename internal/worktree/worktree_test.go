@@ -466,3 +466,106 @@ func TestCreateReadsTheInitStopMarkerPastTheTrim(t *testing.T) {
 		t.Errorf("stop = %+v", stop)
 	}
 }
+
+// An Elk V2 build names its own branch, and dropping it removes the worktree
+// and keeps the branch (answer 2: "end the session, remove the worktree,
+// keep the branch").
+func TestBuildBranchAndRemoveKeepsIt(t *testing.T) {
+	repo := newRepo(t)
+	m := &worktree.Manager{Root: t.TempDir(), Ark: "definitely-not-installed"}
+	ctx := context.Background()
+	wt, err := m.Create(ctx, worktree.Request{Repo: repo, RunID: "run-b", BuildID: "bld-1", Branch: "elk/add-dark-mode-1a2b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wt.Branch != "elk/add-dark-mode-1a2b" {
+		t.Fatalf("branch = %q", wt.Branch)
+	}
+	write(t, filepath.Join(wt.Dir, "new.txt"), "x\n")
+	if err := m.Remove(ctx, wt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(wt.Dir); !os.IsNotExist(err) {
+		t.Errorf("the worktree directory is still there: %v", err)
+	}
+	if got := strings.TrimSpace(git(t, repo, "branch", "--list", "elk/add-dark-mode-1a2b")); got == "" {
+		t.Error("Remove deleted the build's branch")
+	}
+}
+
+// A build's worktree is keyed by the build, never wiped and never reset: a
+// re-claim of the build (a new run id) finds its folder, uncommitted work
+// and branch as they were.
+func TestBuildWorktreeIsReusedNotWiped(t *testing.T) {
+	repo := newRepo(t)
+	m := &worktree.Manager{Root: t.TempDir(), Ark: "definitely-not-installed"}
+	ctx := context.Background()
+	req := worktree.Request{Repo: repo, RunID: "run-1", BuildID: "bld-9", Branch: "elk/x-1a2b"}
+	wt, err := m.Create(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(wt.Dir) != "bld-9" {
+		t.Errorf("dir = %s, want one named for the build", wt.Dir)
+	}
+	base := wt.BaseSHA
+	write(t, filepath.Join(wt.Dir, "done.txt"), "committed\n")
+	commit(t, wt.Dir, "work")
+	write(t, filepath.Join(wt.Dir, "wip.txt"), "uncommitted\n")
+
+	req.RunID = "run-2"
+	again, err := m.Create(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Dir != wt.Dir || again.BaseSHA != base {
+		t.Errorf("re-claim = %s base %s, want %s base %s", again.Dir, again.BaseSHA, wt.Dir, base)
+	}
+	for _, f := range []string{"done.txt", "wip.txt"} {
+		if _, err := os.Stat(filepath.Join(wt.Dir, f)); err != nil {
+			t.Errorf("the re-claim lost %s: %v", f, err)
+		}
+	}
+}
+
+// A build branch that exists with no worktree (its folder was removed) is
+// checked out as it is, never reset to the base.
+func TestBuildWorktreeTakesAnExistingBranch(t *testing.T) {
+	repo := newRepo(t)
+	base := git(t, repo, "rev-parse", "HEAD")
+	git(t, repo, "checkout", "-q", "-b", "elk/kept-1a2b")
+	write(t, filepath.Join(repo, "kept.txt"), "x\n")
+	commit(t, repo, "kept")
+	tip := git(t, repo, "rev-parse", "HEAD")
+	git(t, repo, "checkout", "-q", "main")
+
+	m := &worktree.Manager{Root: t.TempDir(), Ark: "definitely-not-installed"}
+	wt, err := m.Create(context.Background(), worktree.Request{Repo: repo, RunID: "run-1", BuildID: "bld-2", Branch: "elk/kept-1a2b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, wt.Dir, "rev-parse", "HEAD"); got != tip {
+		t.Errorf("HEAD = %s, want the branch's own tip %s", got, tip)
+	}
+	if wt.BaseSHA != base {
+		t.Errorf("base = %s, want where the branch left main, %s", wt.BaseSHA, base)
+	}
+}
+
+func TestBuildWorktreeRefusesWhatIsNotItsOwn(t *testing.T) {
+	repo := newRepo(t)
+	m := &worktree.Manager{Root: t.TempDir(), Ark: "definitely-not-installed"}
+	ctx := context.Background()
+	if _, err := m.Create(ctx, worktree.Request{Repo: repo, RunID: "run-1", BuildID: "bld-3", Branch: "main"}); err == nil {
+		t.Error("a build was given a branch outside elk/")
+	}
+	// A folder already there that is not this build's worktree is left alone.
+	stray := filepath.Join(m.Root, "bld-4")
+	write(t, filepath.Join(stray, "precious.txt"), "x\n")
+	if _, err := m.Create(ctx, worktree.Request{Repo: repo, RunID: "run-1", BuildID: "bld-4", Branch: "elk/y-1a2b"}); err == nil {
+		t.Error("a build took over a folder that is not its worktree")
+	}
+	if _, err := os.Stat(filepath.Join(stray, "precious.txt")); err != nil {
+		t.Errorf("the stray folder was touched: %v", err)
+	}
+}

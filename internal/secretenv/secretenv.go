@@ -27,6 +27,7 @@ package secretenv
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -207,6 +208,8 @@ const MinValueLen = 8
 // A nil *Redactor is a working no-op, so call sites need no guard.
 type Redactor struct {
 	pairs []pair
+	// scan adds the key-format scan ([Redactor.WithKeyScan]).
+	scan bool
 }
 
 type pair struct {
@@ -253,7 +256,43 @@ func NewRedactor(values map[string]string) *Redactor {
 func Marker(name string) string { return "[redacted:" + name + "]" }
 
 // Empty reports whether the redactor has nothing to replace.
-func (r *Redactor) Empty() bool { return r == nil || len(r.pairs) == 0 }
+func (r *Redactor) Empty() bool { return r == nil || len(r.pairs) == 0 && !r.scan }
+
+// WithKeyScan is r plus a scan for common key formats (an Elk V2 build's
+// Changes and asks, answer 6 of the V2 plan): cloud and model-provider keys,
+// GitHub and Slack tokens, private-key blocks, and the value of a
+// NAME_KEY=, _SECRET=, _TOKEN= or PASSWORD= assignment. It runs whatever
+// secrets the queue holds; a nil r scans and replaces nothing else.
+func (r *Redactor) WithKeyScan() *Redactor {
+	out := &Redactor{scan: true}
+	if r != nil {
+		out.pairs = r.pairs
+	}
+	return out
+}
+
+// keyFormats are the key shapes the scan masks whole.
+var keyFormats = regexp.MustCompile(`\b(?:AKIA[0-9A-Z]{16}` +
+	`|sk-ant-[A-Za-z0-9_-]{20,}` +
+	`|sk-[A-Za-z0-9_-]{32,}` +
+	`|gh[pousr]_[A-Za-z0-9]{20,}` +
+	`|github_pat_[A-Za-z0-9_]{20,}` +
+	`|xox[bpas]-[A-Za-z0-9-]{10,})` +
+	`|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?-----END [A-Z ]*PRIVATE KEY-----|.*)`)
+
+// keyAssignment is NAME=value where the name says it holds a secret, written
+// as a .env file or a shell writes it (no spaces round the =, so a code
+// constant such as `THEME_KEY = 'theme'` is left alone). The value is masked
+// and the name kept, so a reader still sees what was set.
+var keyAssignment = regexp.MustCompile(`\b([A-Z0-9_]*(?:_KEY|_SECRET|_TOKEN|PASSWORD))(=)("[^"\n]*"|'[^'\n]*'|[^\s"'#]+)`)
+
+// keyMarker replaces what the scan finds.
+const keyMarker = "[redacted:key]"
+
+func scanKeys(s string) string {
+	s = keyFormats.ReplaceAllString(s, keyMarker)
+	return keyAssignment.ReplaceAllString(s, "${1}${2}"+keyMarker)
+}
 
 // String redacts s.
 func (r *Redactor) String(s string) string {
@@ -265,6 +304,9 @@ func (r *Redactor) String(s string) string {
 			s = strings.ReplaceAll(s, p.value, p.marker)
 		}
 	}
+	if r.scan {
+		s = scanKeys(s)
+	}
 	return s
 }
 
@@ -272,6 +314,9 @@ func (r *Redactor) String(s string) string {
 func (r *Redactor) Bytes(b []byte) []byte {
 	if r.Empty() || len(b) == 0 {
 		return b
+	}
+	if r.scan {
+		return []byte(r.String(string(b)))
 	}
 	for _, p := range r.pairs {
 		v := []byte(p.value)

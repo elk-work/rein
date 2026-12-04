@@ -1,0 +1,627 @@
+package claude
+
+import (
+	"encoding/json"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// The ask policy for a live session (an Elk V2 build), in the spec's words:
+// "Elk works freely inside the build's folder and asks only before something
+// leaves it: installs, network calls, pushes, and deletes of files that
+// existed before the build."
+//
+// It fails closed. A short list of local commands that read, build or test
+// inside the worktree runs free; edits and writes inside it run free; every
+// other call asks, with the kind that fits best and `network` when none
+// does. Known gap: go and swift builds may fetch modules they have not
+// cached, which is network the policy lets through as a build. A shell command the policy cannot read (a nested shell, a
+// substitution, a group, a wrapper, a redirect to a file, more than one line)
+// asks.
+
+// Ask kinds, PermissionRequest.Kind.
+const (
+	askInstall = "install"
+	askNetwork = "network"
+	askPush    = "push"
+	askDelete  = "delete"
+	askOutside = "outside"
+)
+
+// freeTools never ask: they read, plan or keep track, and touch nothing.
+var freeTools = map[string]bool{
+	"Read": true, "Glob": true, "Grep": true, "LS": true, "NotebookRead": true,
+	"TodoWrite": true, "Task": true, "Agent": true, "BashOutput": true, "KillShell": true,
+	"KillBash": true, "ExitPlanMode": true, "Skill": true,
+}
+
+// fileTools write the file their input names.
+var fileTools = map[string]string{
+	"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
+}
+
+// askPolicy is one session's policy. It keeps the Bash tool's working
+// directory, which carries from one call to the next.
+type askPolicy struct {
+	worktree string // resolved through symlinks
+	cwd      string
+	// atBase reports whether a worktree-relative, slash-separated path was
+	// tracked at the build's base commit, or is a directory something
+	// tracked there lies under.
+	atBase func(string) bool
+}
+
+func newAskPolicy(worktree string, atBase func(string) bool) *askPolicy {
+	wt := resolvePath(filepath.Clean(worktree))
+	return &askPolicy{worktree: wt, cwd: wt, atBase: atBase}
+}
+
+// classify is one call against a fresh policy, for a session's first call
+// and for tests.
+func classify(tool string, input json.RawMessage, worktree string, atBase func(string) bool) (kind string, ask bool) {
+	kind, ask, _ = newAskPolicy(worktree, atBase).classify(tool, input)
+	return kind, ask
+}
+
+// classify says whether a tool call asks the builder first, and what kind of
+// ask it is. A free Bash call moves the policy's directory at once; an asked
+// one returns the directory it would leave the shell in, for [askPolicy.allowed]
+// once the builder lets it run.
+func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, ask bool, after string) {
+	switch {
+	case freeTools[tool]:
+		return "", false, ""
+	case fileTools[tool] != "":
+		var in map[string]any
+		_ = json.Unmarshal(input, &in)
+		f, _ := in[fileTools[tool]].(string)
+		if k := p.write(p.cwd, f); k != "" {
+			return k, true, ""
+		}
+		return "", false, ""
+	case tool == "Bash":
+		var in struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal(input, &in)
+		kind, after := p.command(in.Command)
+		if kind == "" {
+			p.cwd = after
+			return "", false, ""
+		}
+		return kind, true, after
+	}
+	return askNetwork, true, ""
+}
+
+// allowed applies an asked call's directory (from classify), now that the
+// builder let it run.
+func (p *askPolicy) allowed(after string) {
+	if after != "" {
+		p.cwd = after
+	}
+}
+
+// write is the policy for a file a call writes: free inside the worktree,
+// except Claude Code's own settings, which decide what runs unasked.
+func (p *askPolicy) write(cwd, f string) string {
+	f, ok := unquote(f)
+	if !ok || strings.ContainsAny(f, "*?[{~$") {
+		return askOutside
+	}
+	rel, in := p.inside(cwd, f)
+	if !in || isClaudeSettings(rel) {
+		return askOutside
+	}
+	return ""
+}
+
+func isClaudeSettings(rel string) bool {
+	rel = foldCase(rel)
+	return strings.HasPrefix(rel, ".claude/settings") && strings.HasSuffix(rel, ".json")
+}
+
+// foldCase is a path as the file system compares it: case-insensitively on
+// macOS.
+func foldCase(p string) string {
+	if runtime.GOOS == "darwin" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+// resolvePath follows symlinks in the part of p that exists, so a link that
+// leads out of the worktree is seen for where it goes.
+func resolvePath(p string) string {
+	rest := ""
+	for cur := p; ; {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// inside resolves f against cwd and says whether it is inside the worktree,
+// with its worktree-relative, slash-separated path.
+func (p *askPolicy) inside(cwd, f string) (string, bool) {
+	if f == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(f) {
+		f = filepath.Join(cwd, f)
+	}
+	f = resolvePath(filepath.Clean(f))
+	rel, err := filepath.Rel(foldCase(p.worktree), foldCase(f))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	if rel == "." {
+		return ".", true
+	}
+	// The relative path in the case it was written, for atBase.
+	return filepath.ToSlash(f[len(f)-len(rel):]), true
+}
+
+// Ask precedence when one command holds several: the kind a person most
+// needs to hear about wins.
+var askRank = map[string]int{askPush: 5, askDelete: 4, askOutside: 3, askInstall: 2, askNetwork: 1}
+
+// command applies the policy to a shell command, segment by segment (split on
+// &&, ||, ;, | and &). Any segment that asks makes the whole command ask. It
+// also returns the directory the shell is left in: a cd counts for what
+// follows only across && and ;, never from a pipe, the background or ||,
+// where it runs in a subshell or may not have run.
+func (p *askPolicy) command(cmd string) (kind, cwd string) {
+	cwd = p.cwd
+	cmd = strings.TrimSpace(stripQuotedHeredocs(cmd))
+	if cmd == "" {
+		return "", cwd
+	}
+	if strings.ContainsAny(cmd, "`\n(){}") || strings.Contains(cmd, "$(") {
+		return askNetwork, cwd
+	}
+	// Redirects that go nowhere are harmless; anything else writes or reads
+	// a file the policy cannot place.
+	for _, ok := range []string{"2>&1", ">/dev/null", "> /dev/null", "2>/dev/null", "2> /dev/null"} {
+		cmd = strings.ReplaceAll(cmd, ok, " ")
+	}
+	if strings.ContainsAny(cmd, "<>") {
+		return askOutside, cwd
+	}
+	best := ""
+	for _, part := range splitCommand(cmd) {
+		segCwd := cwd
+		k := p.segment(part.text, &segCwd)
+		if part.sep == "" || part.sep == "&&" || part.sep == ";" {
+			cwd = segCwd
+		}
+		if askRank[k] > askRank[best] {
+			best = k
+		}
+	}
+	return best, cwd
+}
+
+// commandPart is one segment of a command and the separator after it, ""
+// for the last.
+type commandPart struct{ text, sep string }
+
+func splitCommand(cmd string) []commandPart {
+	var out []commandPart
+	start := 0
+	for i := 0; i < len(cmd); i++ {
+		sep := ""
+		switch {
+		case strings.HasPrefix(cmd[i:], "&&"), strings.HasPrefix(cmd[i:], "||"):
+			sep = cmd[i : i+2]
+		case cmd[i] == ';' || cmd[i] == '|' || cmd[i] == '&':
+			sep = cmd[i : i+1]
+		}
+		if sep != "" {
+			out = append(out, commandPart{cmd[start:i], sep})
+			i += len(sep) - 1
+			start = i + 1
+		}
+	}
+	return append(out, commandPart{cmd[start:], ""})
+}
+
+// unquote strips one pair of matching quotes around a whole word. ok is
+// false for a word still holding a quote or an escape, which the policy
+// cannot read.
+func unquote(w string) (string, bool) {
+	if len(w) >= 2 && (w[0] == '"' || w[0] == '\'') && w[len(w)-1] == w[0] {
+		w = w[1 : len(w)-1]
+	}
+	return w, !strings.ContainsAny(w, `"'\`)
+}
+
+// systemDirs are where a program named by full path is still the program its
+// base name says. Anywhere else (./ls, bin/ls) it is the repository's own.
+var systemDirs = map[string]bool{"/bin": true, "/usr/bin": true, "/usr/local/bin": true, "/opt/homebrew/bin": true}
+
+// commandName is the program a word names: unquoted and unescaped (`"git"`
+// and `\git` are git), and its base name only in a system folder
+// (`/usr/bin/git` is git; `./git` is not).
+func commandName(w string) string {
+	w, _ = unquote(strings.TrimPrefix(w, `\`))
+	w = strings.TrimPrefix(w, `\`)
+	if strings.Contains(w, "/") {
+		if systemDirs[path.Dir(w)] {
+			return path.Base(w)
+		}
+		return "\x00" + w // matches no list: asks
+	}
+	return w
+}
+
+// readOnly read and print, inside or out: reading is free.
+var readOnly = map[string]bool{
+	"ls": true, "cat": true, "head": true, "tail": true, "grep": true, "wc": true,
+	"echo": true, "pwd": true, "which": true, "diff": true, "file": true,
+	"stat": true, "printf": true, "true": true, "false": true, "date": true,
+	"basename": true, "dirname": true, "realpath": true, "jq": true,
+}
+
+var installCommands = map[string]map[string]bool{
+	"npm":   {"install": true, "i": true, "add": true, "ci": true},
+	"pnpm":  {"add": true, "install": true, "i": true},
+	"yarn":  {"add": true, "install": true, "": true},
+	"bun":   {"add": true, "install": true, "i": true},
+	"pip":   {"install": true},
+	"pip3":  {"install": true},
+	"brew":  {"install": true},
+	"cargo": {"add": true, "install": true},
+	"go":    {"get": true, "install": true},
+	"gem":   {"install": true},
+}
+
+var networkCommands = map[string]bool{
+	"curl": true, "wget": true, "ssh": true, "scp": true, "rsync": true, "nc": true, "ftp": true, "telnet": true,
+}
+
+// unreadable are commands whose real work is another command, and the
+// shell's keywords: a compound command is read as a whole or not at all.
+var unreadable = map[string]bool{
+	"bash": true, "sh": true, "zsh": true, "fish": true, "eval": true, "source": true, ".": true,
+	"sudo": true, "env": true, "xargs": true, "nohup": true, "exec": true, "command": true, "time": true,
+	"doas": true, "su": true, "timeout": true, "nice": true, "caffeinate": true,
+	"if": true, "then": true, "else": true, "elif": true, "fi": true, "for": true, "while": true,
+	"until": true, "do": true, "done": true, "case": true, "esac": true, "function": true, "select": true,
+}
+
+// freeTargets are make targets that build or test.
+var freeTargets = map[string]bool{"test": true, "build": true, "all": true, "check": true, "lint": true}
+
+// freeScripts are package scripts that build, test or check.
+var freeScripts = map[string]bool{"test": true, "build": true, "lint": true, "typecheck": true,
+	"check": true, "format": true, "dev": true}
+
+// flagValue is the value of an output flag in args: `-o X`, `--output X` or
+// `--output=X` for any of names. ok is false when no such flag is there.
+func flagValue(args []string, names ...string) (string, bool) {
+	for i, a := range args {
+		for _, n := range names {
+			if a == n && i+1 < len(args) {
+				return args[i+1], true
+			}
+			if strings.HasPrefix(n, "--") && strings.HasPrefix(a, n+"=") {
+				return strings.TrimPrefix(a, n+"="), true
+			}
+		}
+	}
+	return "", false
+}
+
+func (p *askPolicy) segment(seg string, cwd *string) string {
+	words := strings.Fields(seg)
+	if len(words) > 0 && words[0] == "!" {
+		words = words[1:]
+	}
+	if len(words) == 0 {
+		return ""
+	}
+	// A leading VAR=value sets the command's environment, which can change
+	// what any command does (PATH, NODE_OPTIONS, GIT_DIR).
+	if strings.Contains(words[0], "=") {
+		return askNetwork
+	}
+	name, args := commandName(words[0]), words[1:]
+	sub := ""
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch {
+	case unreadable[name]:
+		return askNetwork
+	case readOnly[name]:
+		return ""
+	case name == "rg":
+		for _, a := range args {
+			if a == "--pre" || strings.HasPrefix(a, "--pre=") {
+				return askNetwork // runs a program on every file
+			}
+		}
+		return ""
+	case name == "sort" || name == "tree":
+		if out, ok := flagValue(args, "-o", "--output"); ok {
+			return p.write(*cwd, out)
+		}
+		return ""
+	case name == "uniq":
+		var operands []string
+		for _, a := range args {
+			if !strings.HasPrefix(a, "-") {
+				operands = append(operands, a)
+			}
+		}
+		if len(operands) > 1 {
+			return p.write(*cwd, operands[1])
+		}
+		return ""
+	case name == "npx" || name == "pnpx" || name == "bunx":
+		return askInstall
+	case installCommands[name] != nil && installCommands[name][sub]:
+		return askInstall
+	case networkCommands[name]:
+		return askNetwork
+	case name == "cd":
+		return p.cd(args, cwd)
+	case name == "git":
+		if out, ok := flagValue(args, "--output"); ok {
+			if k := p.write(*cwd, out); k != "" {
+				return k
+			}
+		}
+		return classifyGit(args)
+	case name == "gh":
+		if sub == "pr" && len(args) > 1 && args[1] == "create" {
+			return askPush
+		}
+		return askNetwork
+	case name == "docker" && sub == "push":
+		return askPush
+	case (name == "npm" || name == "pnpm" || name == "yarn" || name == "bun") && sub == "publish":
+		return askPush
+	case name == "npm" || name == "pnpm" || name == "yarn" || name == "bun":
+		// The package's tests, and the scripts that build or check it.
+		if sub == "test" || sub == "t" || sub == "run" && len(args) > 1 && freeScripts[args[1]] {
+			return ""
+		}
+	case name == "go":
+		if sub == "build" {
+			if out, ok := flagValue(args, "-o"); ok {
+				return p.write(*cwd, out)
+			}
+		}
+		if sub == "build" || sub == "test" || sub == "vet" || sub == "fmt" {
+			return ""
+		}
+	case name == "swift":
+		if sub == "build" || sub == "test" {
+			return ""
+		}
+	case name == "pytest":
+		return ""
+	case name == "python" || name == "python3":
+		if sub == "-m" && len(args) > 1 {
+			switch args[1] {
+			case "pytest":
+				return ""
+			case "pip":
+				if len(args) > 2 && args[2] == "install" {
+					return askInstall
+				}
+			}
+		}
+	case name == "make":
+		// Only named build and test targets: a bare make runs whatever the
+		// first target is.
+		targets := 0
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			if !freeTargets[a] {
+				return askNetwork
+			}
+			targets++
+		}
+		if targets == 0 {
+			return askNetwork
+		}
+		return ""
+	case name == "find":
+		for _, a := range args {
+			switch a {
+			case "-delete":
+				return askDelete
+			case "-exec", "-execdir", "-ok", "-okdir":
+				return askNetwork
+			}
+		}
+		if out, ok := flagValue(args, "-fprint", "-fprint0", "-fls", "-fprintf"); ok {
+			return p.write(*cwd, out)
+		}
+		return ""
+	case name == "mkdir" || name == "touch" || name == "cp" || name == "mv":
+		if out, ok := flagValue(args, "--target-directory"); ok {
+			if k := p.write(*cwd, out); k != "" {
+				return k
+			}
+		}
+		return p.allInside(args, *cwd)
+	case name == "rm" || name == "rmdir" || name == "unlink" || name == "truncate":
+		return p.remove(args, *cwd)
+	}
+	return askNetwork
+}
+
+// cd moves the shell, asking when it leaves the worktree.
+func (p *askPolicy) cd(args []string, cwd *string) string {
+	dir := "~"
+	if len(args) > 0 {
+		dir = args[0]
+	}
+	dir, ok := unquote(dir)
+	if !ok || strings.HasPrefix(dir, "~") || strings.HasPrefix(dir, "$") || dir == "-" {
+		return askOutside
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(*cwd, dir)
+	}
+	*cwd = filepath.Clean(dir)
+	if _, inside := p.inside(*cwd, "."); !inside {
+		return askOutside
+	}
+	return ""
+}
+
+// allInside runs free when every path a command names is inside the
+// worktree.
+func (p *askPolicy) allInside(args []string, cwd string) string {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		a, ok := unquote(a)
+		if !ok || strings.ContainsAny(a, "*?[{~$") {
+			return askOutside
+		}
+		if rel, in := p.inside(cwd, a); !in || isClaudeSettings(rel) {
+			return askOutside
+		}
+	}
+	return ""
+}
+
+// remove asks for a delete of anything that existed before the build, and
+// for anything it cannot place.
+func (p *askPolicy) remove(args []string, cwd string) string {
+	paths := 0
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		paths++
+		a, ok := unquote(a)
+		if !ok || strings.ContainsAny(a, "*?[{~$") {
+			return askDelete
+		}
+		rel, in := p.inside(cwd, a)
+		if !in {
+			return askOutside
+		}
+		if rel == "." || p.atBase(rel) {
+			return askDelete
+		}
+	}
+	if paths == 0 {
+		return askDelete
+	}
+	return ""
+}
+
+func classifyGit(args []string) string {
+	// Skip git's own options to reach the subcommand; -C and -c point it
+	// somewhere the policy cannot read.
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		if args[0] == "-C" || args[0] == "-c" || strings.HasPrefix(args[0], "--git-dir") ||
+			strings.HasPrefix(args[0], "--work-tree") {
+			return askNetwork
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return ""
+	}
+	has := func(flags ...string) bool {
+		for _, a := range args[1:] {
+			for _, f := range flags {
+				if a == f || strings.HasPrefix(a, f+"=") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch args[0] {
+	case "status", "diff", "log", "show", "add", "commit", "rev-parse", "ls-files",
+		"blame", "grep", "shortlog", "describe":
+		return ""
+	// Moving or dropping a ref loses work as surely as deleting a file.
+	case "branch":
+		if has("-D", "-d", "--delete", "-f", "--force", "-m", "-M", "--move", "-c", "-C", "--copy") {
+			return askDelete
+		}
+		return ""
+	case "tag":
+		if has("-d", "--delete", "-f", "--force") {
+			return askDelete
+		}
+		return ""
+	case "stash":
+		if len(args) > 1 && (args[1] == "clear" || args[1] == "drop") {
+			return askDelete
+		}
+		return ""
+	case "switch":
+		if has("-C", "--force-create", "-f", "--force", "--discard-changes") {
+			return askDelete
+		}
+		return ""
+	case "checkout":
+		if has("--", ".", "-f", "--force", "-B") {
+			return askDelete
+		}
+		return ""
+	case "reset":
+		if has("--hard") {
+			return askDelete
+		}
+		return ""
+	case "push":
+		return askPush
+	case "clean", "rm", "restore":
+		return askDelete
+	}
+	return askNetwork
+}
+
+// stripQuotedHeredocs replaces each `$(cat <<'TAG'` … `TAG` `)` with a plain
+// word. A heredoc with a quoted delimiter expands nothing, so cat of it is
+// only text: Claude Code's own commit recipe writes every commit message that
+// way, and it must not ask. Any other substitution is left for the
+// fail-closed check.
+func stripQuotedHeredocs(cmd string) string {
+	const open = "$(cat <<'"
+	for {
+		i := strings.Index(cmd, open)
+		if i < 0 {
+			return cmd
+		}
+		rest := cmd[i+len(open):]
+		j := strings.Index(rest, "'\n")
+		if j <= 0 || strings.ContainsAny(rest[:j], " '\"$") {
+			return cmd
+		}
+		// The heredoc ends at the FIRST line holding only the tag. Unless a
+		// ) closes the substitution right there, what follows is more
+		// command, so nothing is stripped and the newline check asks.
+		end := "\n" + rest[:j] + "\n"
+		k := strings.Index(rest[j+1:], end)
+		after := j + 1 + k + len(end)
+		if k < 0 || after >= len(rest) || rest[after] != ')' {
+			return cmd
+		}
+		cmd = cmd[:i] + "HEREDOC" + rest[after+1:]
+	}
+}

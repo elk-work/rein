@@ -90,6 +90,12 @@ type Adapter struct {
 	// replays a run whose agent behaves differently each time it is resumed.
 	Rounds []Round
 
+	// Turn scripts one turn of a live session ([adapter.RunSpec.Live]): the
+	// events for the message that started it. Nil is a short turn ending in
+	// an [adapter.EventTurnEnd]. A turn with no turn end stays open until
+	// the test emits one ([Session.Emit]) or stops it.
+	Turn func(input string) []adapter.Event
+
 	mu       sync.Mutex
 	specs    []adapter.RunSpec
 	sessions []*Session
@@ -269,6 +275,13 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		s.rateLimit = &rl
 	}
 	s.ctx, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	if spec.Live {
+		// Made before the session is published below: a test that fetches it
+		// from a.sessions may call End or Emit at once.
+		s.inputs = make(chan string, 64)
+		s.inject = make(chan adapter.Event)
+		s.end = make(chan error, 1)
+	}
 
 	a.mu.Lock()
 	n := len(a.sessions)
@@ -284,9 +297,16 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 			result = r.Result
 		}
 	}
+	if spec.Live {
+		go s.live(a.Turn)
+		return s, nil
+	}
 	go s.replay(script, result, a.WaitErr, a.Delay)
 	return s, nil
 }
+
+// LiveSessions implements [adapter.LiveCapable].
+func (a *Adapter) LiveSessions() bool { return true }
 
 // Specs returns every [adapter.RunSpec] this adapter was started with, in
 // order — what a test asserts the run loop actually asked for.
@@ -315,7 +335,13 @@ type Session struct {
 	cancel    context.CancelFunc
 	rateLimit *adapter.RateLimit
 
+	// A live session's channels: messages, events a test emits, and End.
+	inputs chan string
+	inject chan adapter.Event
+	end    chan error
+
 	mu          sync.Mutex
+	stops       int
 	sent        []string
 	responses   []adapter.PermissionResponse
 	interrupts  int
@@ -346,9 +372,118 @@ func (s *Session) Send(ctx context.Context, input string) error {
 	default:
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.sent = append(s.sent, input)
+	s.mu.Unlock()
+	if s.inputs != nil {
+		s.inputs <- input
+	}
 	return nil
+}
+
+// StopTurn implements [adapter.TurnStopper] for a live session: it counts
+// the stop and ends the turn as stopped.
+func (s *Session) StopTurn(ctx context.Context) error {
+	if s.inject == nil {
+		return fmt.Errorf("%w: not a live session", adapter.ErrNotSupported)
+	}
+	s.mu.Lock()
+	s.stops++
+	s.mu.Unlock()
+	return s.Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Stopped: true, Text: "Stopped"}})
+}
+
+// StopTurns counts the [Session.StopTurn] calls.
+func (s *Session) StopTurns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stops
+}
+
+// Emit delivers ev from a live session, as if the agent did it.
+func (s *Session) Emit(ev adapter.Event) error {
+	select {
+	case s.inject <- ev:
+		return nil
+	case <-s.done:
+		return adapter.ErrSessionClosed
+	}
+}
+
+// End ends a live session as the process exiting would: an error event for
+// a non-nil err, a done one otherwise.
+func (s *Session) End(err error) {
+	select {
+	case s.end <- err:
+	default:
+	}
+}
+
+// live runs a live session: a turn for the prompt, then one per message,
+// until it is interrupted or ended.
+func (s *Session) live(turn func(string) []adapter.Event) {
+	defer close(s.done)
+	defer close(s.events)
+	var seq uint64
+	emit := func(ev adapter.Event) {
+		seq++
+		ev.Seq = seq
+		if ev.At.IsZero() {
+			ev.At = time.Now()
+		}
+		select {
+		case s.events <- ev:
+		case <-s.ctx.Done():
+		}
+	}
+	take := func(input string) {
+		evs := []adapter.Event{{Kind: adapter.EventText, Text: "on it: " + input},
+			{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}}
+		if turn != nil {
+			evs = turn(input)
+		}
+		for _, ev := range evs {
+			emit(ev)
+		}
+	}
+	if s.spec.Prompt != "" {
+		take(s.spec.Prompt)
+	}
+	finish := func(status adapter.ResultStatus, err error) {
+		final := adapter.Result{Status: status, SessionID: s.sessionID, Duration: time.Since(s.started)}
+		s.mu.Lock()
+		s.result, s.err = final, err
+		s.mu.Unlock()
+		ev := adapter.Event{Kind: adapter.EventDone, Result: &final}
+		if err != nil {
+			ev = adapter.Event{Kind: adapter.EventError, Err: err, Text: err.Error(), Result: &final}
+		}
+		// Delivered even after an interrupt, like a real session's last
+		// event; bounded, so a consumer that stopped reading wedges nothing.
+		seq++
+		ev.Seq, ev.At = seq, time.Now()
+		select {
+		case s.events <- ev:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	for {
+		select {
+		case in := <-s.inputs:
+			take(in)
+		case ev := <-s.inject:
+			emit(ev)
+		case err := <-s.end:
+			if err != nil {
+				finish(adapter.StatusFailed, err)
+			} else {
+				finish(adapter.StatusSucceeded, nil)
+			}
+			return
+		case <-s.ctx.Done():
+			finish(adapter.StatusInterrupted, nil)
+			return
+		}
+	}
 }
 
 // Respond implements [adapter.Session]. It returns [adapter.ErrNotSupported]

@@ -383,3 +383,47 @@ func TestFakeSatisfiesEverything(t *testing.T) {
 		t.Fatalf("the fake does not declare %v; a test should opt out deliberately, not by omission", missing)
 	}
 }
+
+// A live spec keeps the session open: a turn per message, each ending in an
+// EventTurnEnd, until it is interrupted or ended.
+func TestLiveSessionTakesTurns(t *testing.T) {
+	a := fake.New()
+	sp := spec(t)
+	sp.Live = true
+	sess, err := a.Start(context.Background(), sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sess.(*fake.Session)
+	turnEnd := func() adapter.Event {
+		for ev := range s.Events() {
+			if ev.Kind == adapter.EventTurnEnd {
+				return ev
+			}
+			if ev.Kind.Terminal() {
+				t.Fatalf("ended: %v", ev)
+			}
+		}
+		t.Fatal("closed")
+		return adapter.Event{}
+	}
+	turnEnd()
+	_ = s.Send(context.Background(), "more")
+	turnEnd()
+	_ = s.Send(context.Background(), "hang") // the default turn always ends; Stop ends it again
+	turnEnd()
+	if err := s.StopTurn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ev := turnEnd(); !ev.TurnEnd.Stopped || s.StopTurns() != 1 {
+		t.Fatalf("stop = %+v, stops %d", ev.TurnEnd, s.StopTurns())
+	}
+	s.End(errors.New("crashed"))
+	var last adapter.Event
+	for ev := range s.Events() {
+		last = ev
+	}
+	if last.Kind != adapter.EventError {
+		t.Fatalf("after End: %s", last.Kind)
+	}
+}

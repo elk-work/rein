@@ -110,3 +110,51 @@ func TestFilterPassesNamedVariablesButNeverAMeteredKey(t *testing.T) {
 		t.Error("an ordinary credential read as metered")
 	}
 }
+
+// Answer 6 (Elk V2): a build's Changes and asks also pass a scan for common
+// key formats, whatever secrets the queue holds.
+func TestKeyScanMasksCommonKeyFormats(t *testing.T) {
+	r := (*secretenv.Redactor)(nil).WithKeyScan()
+	if r.Empty() {
+		t.Fatal("a scanning redactor reports itself empty, so callers skip it")
+	}
+	for _, leak := range []string{
+		"AKIAIOSFODNN7EXAMPLE",
+		"sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345",
+		"sk-abcdefghijklmnopqrstuvwxyz0123456789AB",
+		"ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+		"github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
+		"xoxb-123456789012-abcdefghijkl",
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+	} {
+		got := r.String("+const k = \"" + leak + "\"\n")
+		if strings.Contains(got, leak) || !strings.Contains(got, "[redacted:") {
+			t.Errorf("%q not masked: %q", leak, got)
+		}
+	}
+	for _, line := range []string{"+STRIPE_KEY=sk_live_51Habc", "DB_PASSWORD=hunter22", "export GH_TOKEN=abc123def",
+		"APP_SECRET=\"s3cr3t value\"", "PASSWORD=x"} {
+		got := r.String(line)
+		name := line[strings.LastIndexAny(line[:strings.Index(line, "=")], " +")+1 : strings.Index(line, "=")]
+		if !strings.Contains(got, name+"=") || !strings.Contains(got, "[redacted:") {
+			t.Errorf("%q → %q, want the name kept and the value masked", line, got)
+		}
+	}
+	for _, clean := range []string{"API_KEY=", "API_KEY=\n", "pass the token to the client", "sk-short", "MONKEY=banana", "const THEME_KEY = 'theme'",
+		"the-ask-policy-reads-every-segment-of-a-long-command-name"} {
+		if got := r.String(clean); got != clean {
+			t.Errorf("%q was changed to %q", clean, got)
+		}
+	}
+	// Literal values still apply alongside the scan.
+	lit := secretenv.NewRedactor(map[string]string{"MY_VALUE": "plainvalue123"}).WithKeyScan()
+	if got := lit.String("x plainvalue123 AKIAIOSFODNN7EXAMPLE"); strings.Contains(got, "plainvalue123") || strings.Contains(got, "AKIA") {
+		t.Errorf("got %q", got)
+	}
+	if got := string(lit.Bytes([]byte("AKIAIOSFODNN7EXAMPLE"))); strings.Contains(got, "AKIA") {
+		t.Errorf("Bytes did not scan: %q", got)
+	}
+	if secretenv.NewRedactor(nil).String("AKIAIOSFODNN7EXAMPLE") != "AKIAIOSFODNN7EXAMPLE" {
+		t.Error("a redactor without the scan scans")
+	}
+}

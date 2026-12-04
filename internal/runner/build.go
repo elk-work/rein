@@ -1,0 +1,844 @@
+package runner
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/config"
+	"github.com/elk-work/rein/internal/elk"
+	"github.com/elk-work/rein/internal/secretenv"
+	"github.com/elk-work/rein/internal/worktree"
+)
+
+// Elk V2 builds.
+//
+// A build is one long-lived run whose claim carries `build`. Rein keeps one
+// live agent session open for it across turns (adapter.RunSpec.Live) in a
+// worktree on the build's own branch, relays each turn's words, asks and turn
+// ends to Elk, and takes the builder's messages, answers and stops from
+// run_inbox. It never submits a deliverable: the build ends when the builder
+// drops it (the run is cancelled), which removes the worktree and keeps the
+// branch.
+//
+// A build survives the daemon. Its record (<state>/builds/<run>.json) is
+// written before the first turn and whenever it changes; at the next start
+// the queue resumes every build Elk still has running, in the same worktree,
+// with the same session. Shutdown therefore hands nothing back and removes
+// nothing.
+//
+// Between turns a build holds no slot and no power assertion: it is a person
+// thinking. Each turn takes both, from its first message to its end.
+//
+// Everything a build posts is read by the builder in the V2 app, so none of
+// it names Rein.
+
+// buildInboxFloor is the shortest gap between two run_inbox polls, so an Elk
+// that answers at once (or a fake) is not hammered.
+var buildInboxFloor = time.Second
+
+// buildRecord is what survives a restart.
+type buildRecord struct {
+	RunID   string `json:"run_id"`
+	BuildID string `json:"build_id"`
+	// SessionID is the agent's own session id, as the session reported it;
+	// empty until a session has been established.
+	SessionID   string `json:"session_id"`
+	WorktreeDir string `json:"worktree_dir"`
+	Branch      string `json:"branch"`
+	Repo        string `json:"repo"`
+	BaseSHA     string `json:"base_sha"`
+	Queue       string `json:"queue"`
+	Cursor      int    `json:"cursor"`
+	// AskStep is the step the open ask landed on, 0 when none is open: what
+	// run_inbox's ask_step takes, and, after a restart, an ask the dead
+	// session took with it, which nobody can answer now.
+	AskStep int `json:"ask_step,omitempty"`
+	// OpenAsk is an ask posted and not yet answered or retracted, whether
+	// or not its step is known.
+	OpenAsk bool `json:"open_ask,omitempty"`
+	// InTurn is a turn a session that died never said had ended.
+	InTurn bool `json:"in_turn,omitempty"`
+	// CampInstructions are the camp's, from the claim, kept for a resume.
+	CampInstructions string `json:"camp_instructions,omitempty"`
+	// FirstPrompt is the build's work order, the first message of any
+	// session started from scratch.
+	FirstPrompt string `json:"first_prompt,omitempty"`
+}
+
+func (qr *queueRunner) buildRecordPath(runID string) string {
+	if qr.r.opts.StateDir == "" {
+		return ""
+	}
+	return filepath.Join(qr.r.opts.StateDir, "builds", worktree.SafeID(runID)+".json")
+}
+
+func (qr *queueRunner) saveBuild(rec *buildRecord) {
+	path := qr.buildRecordPath(rec.RunID)
+	if path == "" {
+		return
+	}
+	blob, _ := json.MarshalIndent(rec, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err == nil {
+		err = os.WriteFile(path+".tmp", blob, 0o600)
+		if err == nil {
+			err = os.Rename(path+".tmp", path)
+		}
+		if err == nil {
+			return
+		}
+		qr.logf("build %s: saving its record: %v", rec.RunID, err)
+	}
+}
+
+func (qr *queueRunner) forgetBuild(runID string) {
+	if path := qr.buildRecordPath(runID); path != "" {
+		_ = os.Remove(path)
+	}
+}
+
+// startBuild drives a build beside the queue's loop, which goes on claiming.
+// rec is nil for a build just claimed, and its record when resuming.
+func (qr *queueRunner) startBuild(ctx context.Context, wo *elk.WorkOrder, rec *buildRecord, ack *elk.ToolResult) {
+	root := qr.root()
+	child := qr.forkRun()
+	if ack != nil {
+		child.holdComments(ack.Text) // comments that came back on the claim's acknowledgement
+	}
+	untrack := root.trackReview(wo.RunID, child)
+	root.reviews.Add(1)
+	go func() {
+		defer root.reviews.Done()
+		defer untrack()
+		if err := child.driveBuild(ctx, wo, rec); err != nil {
+			child.logf("build %s: %v", wo.RunID, err)
+		}
+	}()
+}
+
+// resumeBuilds picks up this queue's builds an earlier Rein here was driving.
+// It runs before the queue's first claim, and asks Elk nothing itself: each
+// build's own inbox says whether it is still running, and one that is not is
+// ended there like any dropped build.
+func (qr *queueRunner) resumeBuilds(ctx context.Context) {
+	if qr.r.opts.StateDir == "" || qr.r.opts.Hosted {
+		return
+	}
+	paths, _ := filepath.Glob(filepath.Join(qr.r.opts.StateDir, "builds", "*.json"))
+	label := qr.r.opts.Config.QueueLabel(qr.q)
+	for _, path := range paths {
+		var rec buildRecord
+		blob, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(blob, &rec) != nil || rec.RunID == "" {
+			qr.logf("could not read build record %s", filepath.Base(path))
+			continue
+		}
+		if rec.Queue != label {
+			continue
+		}
+		qr.logf("build %s: resuming session %s in %s", rec.RunID, rec.SessionID, rec.WorktreeDir)
+		r := rec
+		qr.startBuild(ctx, &elk.WorkOrder{RunID: rec.RunID, Build: &elk.BuildOrder{
+			ID: rec.BuildID, Branch: rec.Branch, SessionID: rec.SessionID}}, &r, nil)
+	}
+}
+
+func (qr *queueRunner) removeBuildWorktree(rec *buildRecord) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	wt := &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: rec.RunID}
+	if err := qr.r.opts.Worktrees.Remove(ctx, wt); err != nil {
+		qr.logf("build %s: removing worktree %s: %v", rec.RunID, rec.WorktreeDir, err)
+	}
+}
+
+// newSessionID is a random UUID, the shape Claude Code's --session-id takes.
+func newSessionID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// The layers of a build's appended system prompt, in order: Elk's build
+// rules, the camp's instructions, and the repository's own as the authority
+// on code. Claude Code ranks --append-system-prompt above CLAUDE.md
+// (measured on 2.1.336), which is why the last line hands code questions
+// back to the repository.
+const (
+	buildRepoAuthority = "The repository's own CLAUDE.md or AGENTS.md is the authority on how to build, " +
+		"test and style code here; follow it."
+	// Claude Code reads CLAUDE.md and never AGENTS.md (2.1.336).
+	buildReadAgentsMD = "Read AGENTS.md at the repository root before starting; it holds this repository's instructions."
+)
+
+// buildSystemPrompt is a build's standing instruction. Not prompt.md: a build
+// has no deliverable, no Elk tools and no landing step.
+func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
+	var b strings.Builder
+	b.WriteString("You are working on a build with the person who started it, in the folder " + wt.Dir +
+		", on the branch " + wt.Branch + ". They read everything you write and steer you turn by turn: " +
+		"do what their latest message asks, then end your turn with a short note of what you did and what is next.\n\n" +
+		"Stay inside this camp's work. If something they ask belongs elsewhere, say so and recommend the camp it " +
+		"belongs to, or offer to hand it to the Assistant, rather than doing it here.\n\n" +
+		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
+		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
+		"say so. Never push or open a pull request unless they ask.")
+	if camp = strings.TrimSpace(camp); camp != "" {
+		b.WriteString("\n\n## This camp\n\n" + camp)
+	}
+	b.WriteString("\n\n" + buildRepoAuthority)
+	if exists(filepath.Join(wt.Dir, "AGENTS.md")) && !exists(filepath.Join(wt.Dir, "CLAUDE.md")) {
+		b.WriteString("\n\n" + buildReadAgentsMD)
+	}
+	return b.String()
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// askWhy is the ask's second line, by kind.
+func askWhy(kind string) string {
+	switch kind {
+	case "install":
+		return "Installs a package from the internet."
+	case "network":
+		return "Reaches a server outside this Mac."
+	case "push":
+		return "Sends your work to the remote repository."
+	case "delete":
+		return "Deletes files that were there before this build."
+	case "outside":
+		return "Works outside the build's folder."
+	}
+	return ""
+}
+
+// driveBuild is one build, from its claim (rec nil) or its record, until the
+// builder drops it or the daemon stops.
+func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *buildRecord) error {
+	runID := wo.RunID
+	resuming := rec != nil
+	var pending elk.Usage
+	// post reports on the build; a refusal because the run is no longer
+	// running reads as the build being over.
+	over := false
+	// endStatus is the run's status once it is no longer running, "" when
+	// Elk did not say.
+	endStatus := ""
+	post := func(p elk.Progress) (step int) {
+		p.RunID = runID
+		res, err := qr.reportProgressResult(ctx, p, &pending)
+		if err != nil {
+			if errors.Is(err, elk.ErrCancelled) {
+				over = true
+				var nr *elk.NotRunningError
+				if errors.As(err, &nr) {
+					endStatus = nr.Status
+					if nr.Cancelled {
+						endStatus = "cancelled"
+					}
+				}
+				return 0
+			}
+			qr.logf("build %s: %v", runID, err)
+		}
+		return elk.ReportedStep(res)
+	}
+	// troubled is whether the build shows trouble now; the next turn clears
+	// it.
+	troubled := false
+	trouble := func(what string, until time.Time) {
+		troubled = what != ""
+		if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, Trouble: &what, TroubleUntil: until}); err != nil {
+			qr.logf("build %s: update_build trouble: %v", runID, err)
+		}
+	}
+
+	a, err := adapter.Get(qr.q.AgentKind)
+	if live, ok := a.(adapter.LiveCapable); err == nil && (!ok || !live.LiveSessions()) {
+		err = fmt.Errorf("agent kind %s cannot keep a session open across turns", qr.q.AgentKind)
+	}
+	if err != nil {
+		post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "This Mac can't run builds with this kind of agent."})
+		trouble("crashed", time.Time{})
+		return err
+	}
+
+	// The worktree: the record's, or a new one on the build's branch.
+	var wt *worktree.Worktree
+	if rec != nil {
+		if _, err := os.Stat(rec.WorktreeDir); err != nil {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The build's folder is gone from this Mac."})
+			trouble("crashed", time.Time{})
+			return fmt.Errorf("worktree %s: %w", rec.WorktreeDir, err)
+		}
+		wt = &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: runID, BaseSHA: rec.BaseSHA}
+	} else {
+		repo, err := ResolveRepo(qr.r.opts.Config, qr.q, wo.Text)
+		if err == nil {
+			wt, err = qr.r.opts.Worktrees.Create(ctx, worktree.Request{Repo: repo.Path, RunID: runID,
+				BaseRef: qr.baseRefFor(repo), Branch: wo.Build.Branch, BuildID: wo.Build.ID})
+		}
+		if err != nil {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Elk couldn't set up the build's folder on this Mac."})
+			trouble("crashed", time.Time{})
+			return err
+		}
+		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
+			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
+			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text}
+	}
+	qr.saveBuild(rec)
+
+	choice := qr.runModelChoice()
+	if m := wo.Model; m != "" && config.ValidModel(m) {
+		choice.Model = m
+	}
+	spec := adapter.RunSpec{
+		RunID: runID, Auth: qr.q.Auth, AgentKind: qr.q.AgentKind,
+		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions),
+		PermissionMode: adapter.PermissionFull,
+		Model:          choice.Model, Effort: choice.Effort,
+		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
+		Queue:    qr.q.Name, Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
+		Live: true, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir,
+	}
+	values := map[string]string{}
+	if qr.q.Scoped() {
+		env, err := qr.resolveSecrets()
+		if err != nil {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "A secret this build needs is not on this Mac."})
+			trouble("crashed", time.Time{})
+			return err
+		}
+		spec.Env, values = env, env
+	} else {
+		spec.PassEnv = qr.passEnv(false)
+	}
+	// Asks and Changes leave the Mac, so a build's redactor also scans for
+	// common key formats whatever the queue holds (answer 6).
+	qr.redact.Store(secretenv.NewRedactor(qr.withOwnToken(values)).WithKeyScan())
+
+	// The inbox, polled beside the loop.
+	inbox := make(chan elk.Inbox)
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	defer stopPoll()
+	var askStep atomic.Int64 // what the next poll passes as ask_step
+	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, &askStep, inbox)
+
+	var (
+		sess   adapter.Session
+		events <-chan adapter.Event
+		turn   bool
+		hold   *slotHold
+		askID  string
+		// fresh is true once a resume found the session gone: the next
+		// message starts a new one.
+		fresh bool
+		// resent is a message given to a resumed session that has not yet
+		// shown it is alive, for a new session should it turn out gone.
+		resent string
+		// autoResumed is whether a session that ended on its own has been
+		// resumed since the builder last wrote: once, never in a loop.
+		autoResumed bool
+	)
+	// A turn holds a slot and keeps the Mac awake, except while it waits on
+	// the builder's answer to an ask: then it holds neither.
+	awake := false
+	// slotCtx ends a wait for a slot when the daemon stops or a newer Rein
+	// takes over, which a build waiting on a busy machine must not hold up.
+	slotCtx, stopSlotWait := context.WithCancel(ctx)
+	defer stopSlotWait()
+	go func() {
+		select {
+		case <-qr.r.upgradeStarted:
+			stopSlotWait()
+		case <-slotCtx.Done():
+		}
+	}()
+	takeSlot := func() bool {
+		if hold == nil {
+			h, ok := qr.r.gate.enter(slotCtx, slotRequest{queue: rec.Queue, prio: prioRevision, runID: runID}, func(string) {})
+			if !ok {
+				return false
+			}
+			hold = h
+			h.setRun(runID)
+		}
+		if !awake {
+			awake = true
+			qr.r.awake.Hold()
+		}
+		return true
+	}
+	giveSlot := func() {
+		if hold != nil {
+			hold.release()
+			hold = nil
+		}
+		if awake {
+			awake = false
+			qr.r.awake.Release()
+		}
+	}
+	beginTurn := func() bool {
+		if turn {
+			return true
+		}
+		if !takeSlot() {
+			return false
+		}
+		turn = true
+		autoResumed = false
+		if troubled {
+			trouble("", time.Time{})
+		}
+		rec.InTurn = true
+		qr.saveBuild(rec)
+		return true
+	}
+	// release gives the turn's slot and power hold back. Alone, it is how a
+	// shutdown leaves a turn: still in the record, for the next start to
+	// close.
+	release := func() {
+		turn = false
+		giveSlot()
+	}
+	defer release()
+	endTurn := func() {
+		if turn {
+			release()
+			rec.InTurn = false
+			qr.saveBuild(rec)
+		}
+	}
+	// start runs a session: a resume of the build's, or a new one, which
+	// Claude is told to call by a fresh UUID. Either way the id is the one
+	// the session reports (noteSession).
+	start := func(prompt string, resume bool) error {
+		sp := spec
+		sp.Prompt = prompt
+		if resume {
+			sp.ResumeID = rec.SessionID
+		} else {
+			sp.SessionID = newSessionID()
+		}
+		s, err := a.Start(ctx, sp)
+		if err != nil {
+			return err
+		}
+		sess, events = s, s.Events()
+		return nil
+	}
+	// noteSession records the session's own id once it has one, and tells
+	// Elk whenever it changes: once per build, and again after a new session
+	// replaced a lost one. Whatever its shape.
+	noteSession := func() {
+		if sess == nil {
+			return
+		}
+		if id := sess.ID(); id != "" && id != rec.SessionID {
+			rec.SessionID = id
+			qr.saveBuild(rec)
+			if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, SessionID: id}); err != nil {
+				qr.logf("build %s: update_build session: %v", runID, err)
+			}
+		}
+	}
+	stopSession := func() {
+		if sess != nil {
+			qr.interrupt(sess)
+			_, _ = sess.Wait()
+			sess, events = nil, nil
+		}
+	}
+	defer stopSession()
+	closeAsk := func() {
+		askID, rec.AskStep, rec.OpenAsk = "", 0, false
+		askStep.Store(0)
+		qr.saveBuild(rec)
+	}
+	// retract closes the open ask in Elk: the agent withdrew it, or the
+	// session that asked is gone. Elk writes nothing when none is open.
+	retract := func(why string) {
+		post(elk.Progress{Kind: elk.ProgressRetract, Body: why})
+		closeAsk()
+	}
+	// startFresh starts a new session on the build's sentence, then gives it
+	// text, the message that asked for it, if any. replacing says it takes
+	// the place of a session the agent lost.
+	startFresh := func(text string, replacing bool) {
+		prompt := orDefault(rec.FirstPrompt, text)
+		if err := start(prompt, false); err != nil {
+			qr.logf("build %s: starting the session: %v", runID, err)
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
+			trouble("crashed", time.Time{})
+			endTurn()
+			return
+		}
+		fresh = false
+		noteSession()
+		if replacing {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Started a new session; the earlier conversation is in the build."})
+		}
+		if text != "" && text != prompt {
+			if err := sess.Send(ctx, text); err != nil {
+				qr.logf("build %s: sending to the new session: %v", runID, err)
+			}
+		}
+	}
+	// tell gives the session a message, resuming it first when it is gone,
+	// or starting one when there is none to resume.
+	tell := func(text string) {
+		if !beginTurn() {
+			return
+		}
+		if sess != nil {
+			if err := sess.Send(ctx, text); err == nil {
+				return
+			}
+			stopSession()
+		}
+		if rec.SessionID == "" || fresh {
+			startFresh(text, rec.SessionID != "")
+			return
+		}
+		resent = text
+		if err := start("", true); err != nil {
+			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session stopped unexpectedly."})
+			trouble("crashed", time.Time{})
+			endTurn()
+			return
+		}
+		if err := sess.Send(ctx, text); err != nil {
+			qr.logf("build %s: sending to the resumed session: %v", runID, err)
+		}
+	}
+
+	if !resuming && rec.SessionID == "" {
+		// The first turn: the builder's sentence, in a new session.
+		if beginTurn() {
+			startFresh("", false)
+		}
+	} else {
+		// A resume: the session comes back idle, and whatever it was doing
+		// when the last Rein stopped is over. With no session established
+		// there is nothing to resume; the next message starts one.
+		if rec.SessionID != "" {
+			if err := start("", true); err != nil {
+				qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+			}
+		}
+		if rec.OpenAsk || rec.AskStep > 0 {
+			post(elk.Progress{Kind: elk.ProgressRetract, Body: "The session restarted before an answer."})
+			rec.AskStep, rec.OpenAsk = 0, false
+		}
+		if rec.InTurn {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
+			rec.InTurn = false
+		}
+		qr.saveBuild(rec)
+	}
+
+	for !over {
+		// A message Elk handed back on a report's reply rather than on
+		// run_inbox: report_progress delivers comments too.
+		if c := qr.takeComments(); c != "" {
+			tell(c)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			// Shutting down: the build carries on at the next start.
+			return nil
+		case <-qr.r.upgradeStarted:
+			// A newer Rein takes over, and does not wait on a builder who
+			// may never answer: the ask is retracted and the turn stopped,
+			// and the record keeps the turn for the next start to close.
+			qr.logf("build %s: leaving it for the restart", runID)
+			if askID != "" || rec.OpenAsk {
+				retract("Stopped for an update; ask again after it.")
+			}
+			if turn && sess != nil {
+				if s, ok := sess.(adapter.TurnStopper); ok {
+					_ = s.StopTurn(ctx)
+				}
+			}
+			return nil
+
+		case in := <-inbox:
+			rec.Cursor = in.Cursor
+			qr.saveBuild(rec)
+			if in.Status != "" && in.Status != "running" {
+				qr.logf("build %s: Elk says it is %s; ending the session", runID, in.Status)
+				over, endStatus = true, in.Status
+				break
+			}
+			// The open ask's release; one for an ask already closed here
+			// (a poll that passed its step before it closed) is stale.
+			if a := in.Answer; a != nil && askID != "" && rec.AskStep > 0 && a.Step > rec.AskStep {
+				// The turn carries on: its slot and power hold come back
+				// first. A wait cut short by an update leaves the ask open
+				// for the loop to retract.
+				if !takeSlot() {
+					continue
+				}
+				resp := adapter.PermissionResponse{ID: askID, Allow: a.Kind == "answer" && a.Body == "allow", Reason: "Not now"}
+				if sess != nil {
+					if err := sess.Respond(ctx, resp); err != nil {
+						qr.logf("build %s: answering the ask: %v", runID, err)
+					}
+				}
+				closeAsk()
+			}
+			if in.StopTurn && turn && sess != nil {
+				if s, ok := sess.(adapter.TurnStopper); ok {
+					if err := s.StopTurn(ctx); err != nil {
+						qr.logf("build %s: stopping the turn: %v", runID, err)
+					}
+				}
+			}
+			if in.Comments != "" {
+				tell(in.Comments)
+			}
+
+		case ev, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			if !ev.Kind.Terminal() {
+				noteSession()
+				resent = "" // the resumed session is alive and has it
+			}
+			switch ev.Kind {
+			case adapter.EventText, adapter.EventToolUse, adapter.EventPermissionRequest:
+				// A turn the agent started itself, after the last one ended
+				// (a steer it queued, background work reporting back).
+				if !turn {
+					beginTurn()
+				}
+			}
+			switch ev.Kind {
+			case adapter.EventText:
+				for _, part := range sayParts(qr.redactString(ev.Text)) {
+					post(elk.Progress{Kind: elk.ProgressSay, Body: part})
+				}
+			case adapter.EventToolUse:
+				if p, ok := todoPlan(ev.Tool); ok {
+					post(elk.Progress{Kind: elk.ProgressStep, Body: "Updated the plan", Plan: p})
+					break
+				}
+				body := "Used " + ev.Text
+				if cmd := toolCommand(ev.Tool); cmd != "" {
+					body = "Ran `" + firstLine(cmd) + "`"
+				} else if p := repoPath(wt.Dir, editedPath(ev.Tool)); p != "" {
+					body = "Edited `" + p + "`"
+				}
+				post(elk.Progress{Kind: elk.ProgressTool, Body: body})
+			case adapter.EventUsage:
+				if u := ev.Usage; u != nil {
+					pending.Add(elk.Usage{CostUSD: u.CostUSD, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+						CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
+						ReasoningTokens: u.ReasoningTokens, Model: u.Model, Provider: qr.provider(u.Model), Billing: qr.billing()})
+				}
+			case adapter.EventPermissionRequest:
+				p := ev.Permission
+				if p == nil {
+					break
+				}
+				if p.Withdrawn {
+					if p.ID == askID {
+						retract("Stopped before an answer.")
+					}
+					break
+				}
+				askID = p.ID
+				rec.OpenAsk = true
+				qr.saveBuild(rec)
+				giveSlot() // the builder may take a while
+				step := post(elk.Progress{Kind: elk.ProgressAsk, Body: orDefault(p.Summary, p.Tool), Why: askWhy(p.Kind)})
+				if step == 0 {
+					qr.logf("build %s: Elk did not say which step the ask landed on; its answer cannot be read", runID)
+				}
+				rec.AskStep = step
+				askStep.Store(int64(step))
+				qr.saveBuild(rec)
+			case adapter.EventTurnEnd:
+				body := "Done for now"
+				te := ev.TurnEnd
+				if te == nil {
+					te = &adapter.TurnEnd{}
+				}
+				if te.Stopped {
+					body = "Stopped"
+				}
+				if !te.LimitUntil.IsZero() {
+					// No resume until the builder says Try again.
+					body = "Your Claude Code limit resets at " + te.LimitUntil.Local().Format("3:04 PM") + "."
+				}
+				qr.relayChanges(ctx, runID, wt)
+				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
+				if !te.LimitUntil.IsZero() {
+					trouble("limit", te.LimitUntil)
+				}
+				endTurn()
+			case adapter.EventDone, adapter.EventError:
+				sess, events = nil, nil
+				if askID != "" {
+					retract("The session stopped before an answer.")
+				}
+				if errors.Is(ev.Err, adapter.ErrSessionNotFound) {
+					// The agent no longer has the session. A message that was
+					// waiting starts a new one now; otherwise the next does.
+					qr.logf("build %s: session %s is gone; the next message starts a new one", runID, rec.SessionID)
+					fresh = true
+					if text := resent; text != "" {
+						resent = ""
+						startFresh(text, true)
+					}
+					break
+				}
+				resent = ""
+				if rec.SessionID == "" {
+					// It never got going: nothing to resume, and the next
+					// message starts afresh.
+					qr.logf("build %s: the session ended before it started (%s: %s)", runID, ev.Kind, ev.Text)
+					if turn {
+						post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
+						endTurn()
+					}
+					trouble("crashed", time.Time{})
+					break
+				}
+				// The session ended on its own, outside a stop or a drop.
+				// One resume at once; if that fails, or that session ends
+				// too before the builder writes again, the build shows it.
+				var err error
+				if autoResumed {
+					err = fmt.Errorf("it ended again after one resume (%s)", ev.Text)
+				} else {
+					qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
+					autoResumed = true
+					err = start("", true)
+				}
+				if turn {
+					post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
+					endTurn()
+				}
+				if err != nil {
+					qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+					trouble("crashed", time.Time{})
+				}
+			}
+		}
+	}
+	// The run is over: its session ends and its record goes. The folder
+	// goes only when the builder dropped the build (the run was cancelled)
+	// and no other run on this Mac holds the same build, such as the run a
+	// re-issued build carries on in. When unsure, the folder stays. The
+	// branch always stays.
+	stopSession()
+	endTurn()
+	qr.forgetBuild(runID)
+	switch {
+	case endStatus != "cancelled":
+		qr.logf("build %s: the run is %q, not dropped; keeping %s", runID, endStatus, rec.WorktreeDir)
+	case qr.buildHeldElsewhere(rec):
+		qr.logf("build %s: another run holds build %s; keeping %s", runID, rec.BuildID, rec.WorktreeDir)
+	default:
+		qr.logf("build %s: dropped; removing %s, keeping branch %s", runID, rec.WorktreeDir, rec.Branch)
+		qr.removeBuildWorktree(rec)
+	}
+	return nil
+}
+
+// buildHeldElsewhere reports whether a run other than rec's holds the same
+// build on this Mac, by its record. An unreadable record counts as one.
+func (qr *queueRunner) buildHeldElsewhere(rec *buildRecord) bool {
+	if qr.r.opts.StateDir == "" {
+		return false
+	}
+	paths, _ := filepath.Glob(filepath.Join(qr.r.opts.StateDir, "builds", "*.json"))
+	for _, path := range paths {
+		var other buildRecord
+		blob, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(blob, &other) != nil {
+			return true
+		}
+		if other.RunID != rec.RunID && (other.BuildID == rec.BuildID || sameFolder(other.WorktreeDir, rec.WorktreeDir)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameFolder(a, b string) bool {
+	return a != "" && filepath.Clean(a) == filepath.Clean(b)
+}
+
+// pollBuildInbox long-polls run_inbox for a build, handing every answer that
+// says something to news. askStep is the open ask's step, 0 for none.
+//
+// ponytail: a poll already waiting when an ask opens does not carry its step,
+// so the answer can wait up to one poll (about 25 seconds). Cancelling the
+// poll would risk a comment Elk hands out as it is cancelled; the fix is Elk
+// ending a poll when the run's holder posts an ask.
+func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep *atomic.Int64, news chan<- elk.Inbox) {
+	fails := 0
+	for ctx.Err() == nil {
+		start := time.Now()
+		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()))
+		pause := time.Until(start.Add(buildInboxFloor))
+		if err != nil {
+			if ctx.Err() == nil && (fails == 0 || !elk.IsUnknownTool(err)) {
+				qr.logf("build %s: run_inbox: %v; trying again shortly", runID, err)
+			}
+			pause = inboxBackoff[min(fails, len(inboxBackoff)-1)]
+			fails++
+		} else {
+			fails = 0
+			cursor = in.Cursor
+			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil {
+				select {
+				case news <- *in:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		select {
+		case <-time.After(pause):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// relayChanges sends the build's Changes, redacted, after a turn.
+func (qr *queueRunner) relayChanges(ctx context.Context, runID string, wt *worktree.Worktree) {
+	changes, err := buildChanges(ctx, wt, qr.redactString)
+	if err != nil {
+		qr.logf("build %s: reading its changes: %v", runID, err)
+		return
+	}
+	if changes == nil {
+		changes = []elk.BuildChange{}
+	}
+	if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, Changes: changes}); err != nil {
+		qr.logf("build %s: update_build changes: %v", runID, err)
+	}
+}

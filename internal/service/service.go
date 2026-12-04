@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -51,7 +52,33 @@ import (
 //
 // Reverse-DNS because launchd labels are, and one name everywhere because a
 // per-platform name is one more thing to be wrong about in a runbook.
+//
+// It is the default: `REIN_SERVICE` ([EnvName]) names another, so a second
+// Rein (Elk V2's, `work.elk.rein.v2` with its own REIN_HOME) installs beside
+// this one without touching it. [Manager.Name] is the name in use.
 const Name = "work.elk.rein"
+
+// EnvName is the environment variable that overrides [Name].
+const EnvName = "REIN_SERVICE"
+
+// serviceNameRE is what a service name may hold: it becomes a file name and a
+// launchd label, so no path separators and no dot-only names.
+var serviceNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// ResolvedName is the service's name: [EnvName] when set, else [Name].
+func ResolvedName() (string, error) { return nameFromEnv() }
+
+// nameFromEnv is [EnvName] when set, else [Name].
+func nameFromEnv() (string, error) {
+	n := strings.TrimSpace(os.Getenv(EnvName))
+	if n == "" {
+		return Name, nil
+	}
+	if !serviceNameRE.MatchString(n) || strings.Contains(n, "..") {
+		return "", fmt.Errorf("service: %s=%q is not a service name", EnvName, n)
+	}
+	return n, nil
+}
 
 // DisplayName and Description are what a service list shows a person.
 const (
@@ -76,7 +103,7 @@ const LoopLogName = "rein.log"
 // is a world-readable file on macOS and a registry value on Windows, so
 // anything copied into it stops being a secret. None of these three is one —
 // they are a directory, a backend name and a list of capability names.
-var Passthrough = []string{"REIN_HOME", "REIN_KEYRING", "REIN_HOST_CAPABILITIES"}
+var Passthrough = []string{"REIN_HOME", "REIN_KEYRING", "REIN_HOST_CAPABILITIES", EnvName}
 
 // ErrNotInstalled reports that no service is installed. It wraps the
 // underlying library's sentinel so callers need not import it.
@@ -127,6 +154,7 @@ type Manager struct {
 	kcfg   *kservice.Config
 	home   string
 	logDir string
+	name   string
 }
 
 // New builds a [Manager] for cfg.
@@ -136,10 +164,13 @@ func New(cfg Config) (*Manager, error) {
 		return nil, errors.New("service: no Rein home")
 	}
 	logDir := filepath.Join(home, LogDirName)
+	name, err := nameFromEnv()
+	if err != nil {
+		return nil, err
+	}
 
 	exe := strings.TrimSpace(cfg.Executable)
 	if exe == "" {
-		var err error
 		if exe, err = currentExecutable(); err != nil {
 			return nil, err
 		}
@@ -155,7 +186,7 @@ func New(cfg Config) (*Manager, error) {
 	}
 
 	kcfg := &kservice.Config{
-		Name:        Name,
+		Name:        name,
 		DisplayName: DisplayName,
 		Description: Description,
 		Executable:  exe,
@@ -203,7 +234,7 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("service: %w", err)
 	}
-	return &Manager{svc: svc, kcfg: kcfg, home: home, logDir: logDir}, nil
+	return &Manager{svc: svc, kcfg: kcfg, home: home, logDir: logDir, name: name}, nil
 }
 
 // currentExecutable is the running binary, with symlinks resolved. A service
@@ -241,6 +272,9 @@ func environment(extra map[string]string) map[string]string {
 	}
 	return env
 }
+
+// Name is the service's name: [Name], or what REIN_SERVICE said.
+func (m *Manager) Name() string { return m.name }
 
 // Home is the Rein home the service was built against.
 func (m *Manager) Home() string { return m.home }
@@ -362,8 +396,8 @@ func (m *Manager) Status() (Status, error) {
 func (m *Manager) LogPaths() []string {
 	return []string{
 		filepath.Join(m.logDir, LoopLogName),
-		filepath.Join(m.logDir, Name+".out.log"),
-		filepath.Join(m.logDir, Name+".err.log"),
+		filepath.Join(m.logDir, m.name+".out.log"),
+		filepath.Join(m.logDir, m.name+".err.log"),
 	}
 }
 
@@ -379,9 +413,9 @@ func (m *Manager) definitionPath() string {
 	}
 	switch runtime.GOOS {
 	case "darwin":
-		return filepath.Join(home, "Library", "LaunchAgents", Name+".plist")
+		return filepath.Join(home, "Library", "LaunchAgents", m.name+".plist")
 	case "linux":
-		return filepath.Join(home, ".config", "systemd", "user", Name+".service")
+		return filepath.Join(home, ".config", "systemd", "user", m.name+".service")
 	default:
 		return ""
 	}

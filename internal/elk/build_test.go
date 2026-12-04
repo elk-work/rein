@@ -1,0 +1,114 @@
+package elk_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/elk-work/rein/internal/elk"
+	"github.com/elk-work/rein/internal/elk/elktest"
+)
+
+// The build half of the wire contract (Elk V2 Sprint 1a, plan Task 3).
+
+func TestClaimRunReadsTheBuild(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("claim_run", elktest.Reply{Text: workOrder, Structured: map[string]any{
+		"run_id": "run-77",
+		"build": map[string]any{"id": "bld-1", "branch": "elk/add-dark-mode-1a2b", "repository": "dummy", "session_id": nil,
+			"camp_instructions": "Ship small."},
+	}})
+	wo, err := newClient(t, s).ClaimRun(context.Background(), elk.ClaimRequest{Queue: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := elk.BuildOrder{ID: "bld-1", Branch: "elk/add-dark-mode-1a2b", Repository: "dummy", CampInstructions: "Ship small."}
+	if wo.Build == nil || *wo.Build != want {
+		t.Fatalf("build = %+v, want %+v", wo.Build, want)
+	}
+
+	s.Text("claim_run", workOrder)
+	wo, _ = newClient(t, s).ClaimRun(context.Background(), elk.ClaimRequest{Queue: "q"})
+	if wo.Build != nil {
+		t.Errorf("an ordinary run read as a build: %+v", wo.Build)
+	}
+}
+
+func TestRunInboxStopAndAnswer(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{
+		"comments": "", "cursor": 3, "status": "running", "model": nil, "stop_turn": true,
+		"answer": map[string]any{"step": 9, "kind": "answer", "body": "allow"},
+	}})
+	c := newClient(t, s)
+	in, err := c.RunInbox(context.Background(), "run-1", 2, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.StopTurn || in.Answer == nil || *in.Answer != (elk.InboxAnswer{Step: 9, Kind: "answer", Body: "allow"}) {
+		t.Fatalf("inbox = %+v answer %+v", in, in.Answer)
+	}
+	if got := s.CallsTo("run_inbox")[0].Args["ask_step"]; got != float64(7) {
+		t.Errorf("ask_step = %v, want 7", got)
+	}
+	_, _ = c.RunInbox(context.Background(), "run-1", 2, 0)
+	if _, sent := s.CallsTo("run_inbox")[1].Args["ask_step"]; sent {
+		t.Error("ask_step sent with no ask open")
+	}
+}
+
+func TestReportProgressTakesTheBuildKinds(t *testing.T) {
+	for _, k := range []elk.ProgressKind{elk.ProgressAsk, elk.ProgressTurnEnd} {
+		if !k.Valid() {
+			t.Errorf("%s is not a valid kind", k)
+		}
+	}
+}
+
+func TestUpdateBuild(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Text("update_build", "Build updated.")
+	c := newClient(t, s)
+	until := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	limit := "limit"
+	err := c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", SessionID: "sess",
+		Changes: []elk.BuildChange{{Path: "a.go", Added: 2, Removed: 1, Patch: "@@"}, {Path: "big", Added: 9}},
+		Trouble: &limit, TroubleUntil: until})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := s.CallsTo("update_build")[0].Args
+	if args["run_id"] != "run-1" || args["session_id"] != "sess" || args["trouble"] != "limit" ||
+		args["trouble_until"] != "2026-12-03T15:00:00Z" {
+		t.Errorf("args = %v", args)
+	}
+	changes, _ := args["changes"].([]any)
+	if len(changes) != 2 || changes[1].(map[string]any)["patch"] != nil {
+		t.Errorf("changes = %#v, want two with the second's patch null", args["changes"])
+	}
+
+	clear := ""
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", Trouble: &clear})
+	args = s.CallsTo("update_build")[1].Args
+	if v, ok := args["trouble"]; !ok || v != nil {
+		t.Errorf("clearing trouble sent %v (present %v), want an explicit null", v, ok)
+	}
+	if _, ok := args["changes"]; ok {
+		t.Error("changes sent when there were none")
+	}
+}
+
+func TestReportedStep(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("report_progress", elktest.Reply{Text: "Progress recorded.", Structured: map[string]any{"step": 12}})
+	res, err := newClient(t, s).ReportProgress(context.Background(), elk.Progress{RunID: "run-1", Kind: elk.ProgressRetract, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := elk.ReportedStep(res); got != 12 {
+		t.Errorf("step = %d", got)
+	}
+	if elk.ReportedStep(nil) != 0 {
+		t.Error("no reply has a step")
+	}
+}

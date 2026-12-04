@@ -212,7 +212,11 @@ func (a *Adapter) Manifest() adapter.Manifest {
 			"auto-DENY: it emits system/permission_denied and keeps going, so the " +
 			"denial is visible (relayed as a progress event, and collected in the " +
 			"result) but not answerable. Session.Respond returns ErrNotSupported. " +
-			"Lift this to yes only when the binary grows a permission-prompt tool. " +
+			"A live session (RunSpec.Live, an Elk V2 build) is the exception: it runs " +
+			"`--permission-mode manual --permission-prompt-tool stdio` (measured on 2.1.336), " +
+			"answers what is free itself (askpolicy.go) and raises an EventPermissionRequest " +
+			"for the rest, which Session.Respond answers. approvals stays partial because " +
+			"ordinary runs still cannot answer. " +
 			"\n\nworktree is partial for the same kind of reason as grok's: " +
 			"isolation holds in one mode and not the other. The adapter arranges " +
 			"what it can — cwd is the worktree and no --add-dir is passed — and " +
@@ -538,12 +542,24 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 // buildArgs assembles the command line. It is separated from [Adapter.Start] so
 // a unit test can assert the exact argv without spawning anything.
 func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]string, error) {
+	// A live session under `full` asks before what leaves the build's folder
+	// (D1: ASK-A). Claude Code asks every call over stdin and Rein answers
+	// each (askpolicy.go): manual mode, and the Agent SDK's hidden
+	// `--permission-prompt-tool stdio`, measured on 2.1.336 — without it
+	// `--permission-prompts host` auto-denies every call.
+	live := spec.Live && spec.PermissionMode == adapter.PermissionFull
+	if live {
+		mode = "manual"
+	}
 	args := []string{
 		"-p",
 		"--output-format", "stream-json",
 		"--input-format", "stream-json",
 		"--verbose",
 		"--permission-mode", mode,
+	}
+	if live {
+		args = append(args, "--permission-prompt-tool", "stdio")
 	}
 
 	if spec.Model != "" {
@@ -565,8 +581,13 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 		args = append(args, "--disallowedTools")
 		args = append(args, spec.DeniedTools...)
 	}
+	// A live session's first start names its id, so the caller has it before
+	// any event; a resume re-passes every other flag unchanged (claude drops
+	// back to the default permission mode otherwise: the V2 spike, D3).
 	if spec.ResumeID != "" {
 		args = append(args, "--resume", spec.ResumeID)
+	} else if spec.Live && spec.SessionID != "" {
+		args = append(args, "--session-id", spec.SessionID)
 	}
 
 	// The MCP config is written and passed on EVERY run, including one whose
@@ -698,6 +719,9 @@ func orDefault(d, def time.Duration) time.Duration {
 	}
 	return d
 }
+
+// LiveSessions implements [adapter.LiveCapable].
+func (a *Adapter) LiveSessions() bool { return true }
 
 // ProgramVersion implements [adapter.ProgramVersioner].
 func (a *Adapter) ProgramVersion(ctx context.Context) string {

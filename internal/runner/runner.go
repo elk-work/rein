@@ -349,6 +349,8 @@ type Options struct {
 type WorktreeManager interface {
 	Create(ctx context.Context, req worktree.Request) (*worktree.Worktree, error)
 	Reap(ctx context.Context, wt *worktree.Worktree) error
+	// Remove takes the worktree away and keeps its branch: a dropped build.
+	Remove(ctx context.Context, wt *worktree.Worktree) error
 }
 
 // Runner serves one or more queues.
@@ -1055,6 +1057,8 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 	}
 
 	qr.resumeReviews(ctx)
+	// And this queue's builds, which a restart leaves running (build.go).
+	qr.resumeBuilds(ctx)
 	// Before the first claim: runs an earlier Rein here was driving when it
 	// died go back to Elk now, not when their lease lapses (handback.go).
 	qr.handBackDead(ctx)
@@ -1484,10 +1488,11 @@ func (qr *queueRunner) claimAndDrive(ctx context.Context) (claimed bool, clear s
 	// A claim only holds the run for a minute. Acknowledge receipt before
 	// preflight or worktree setup can consume that hold, but only after the
 	// unreadable-repository guard: declined runs must receive no scoped call.
-	ack, ackErr := qr.elk.ReportProgress(ctx, elk.Progress{
-		RunID: wo.RunID, Kind: elk.ProgressTool,
-		Body: "Starting run: Rein received the work order; checking the machine and preparing the worktree.",
-	})
+	ackBody := "Starting run: Rein received the work order; checking the machine and preparing the worktree."
+	if wo.Build != nil {
+		ackBody = "Setting up the build." // the builder reads it; it never names Rein
+	}
+	ack, ackErr := qr.elk.ReportProgress(ctx, elk.Progress{RunID: wo.RunID, Kind: elk.ProgressTool, Body: ackBody})
 	if ackErr != nil {
 		qr.logf("run %s: claim acknowledgement: %v", wo.RunID, ackErr)
 		ack = nil

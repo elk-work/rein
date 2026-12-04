@@ -1,0 +1,906 @@
+package runner_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/fake"
+	"github.com/elk-work/rein/internal/elk/elktest"
+	"github.com/elk-work/rein/internal/power"
+	"github.com/elk-work/rein/internal/runner"
+)
+
+// Elk V2 builds: a claim carrying `build` is one live session the builder
+// steers through run_inbox, turn by turn, never submitted.
+
+const buildBranch = "elk/add-dark-mode-1a2b"
+
+// buildElk scripts the build half of Elk: a claim that hands one build over
+// once, and a run_inbox whose answers the test queues.
+type buildElk struct {
+	mu    sync.Mutex
+	inbox []map[string]any
+	cur   int
+	step  int
+}
+
+// push queues one run_inbox answer. An answer carrying `answer` is held
+// back until a poll passes ask_step, and lands on the step after it, as
+// Elk's release of the ask at that step does.
+func (b *buildElk) push(reply map[string]any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.inbox = append(b.inbox, reply)
+}
+
+func (h *harness) buildElk(sessionID any) *buildElk {
+	b := &buildElk{}
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() {
+			reply = elktest.Reply{Text: order("run-1"), Structured: map[string]any{
+				"run_id": "run-1",
+				"build":  map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID},
+			}}
+		})
+		return reply
+	})
+	// report_progress on a build says which step the event landed on.
+	h.elk.Handle("report_progress", func(map[string]any) elktest.Reply {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.step++
+		return elktest.Reply{Text: "Progress recorded on `run-1`. Lease refreshed.", Structured: map[string]any{"step": b.step}}
+	})
+	h.elk.Handle("run_inbox", func(args map[string]any) elktest.Reply {
+		askStep, _ := args["ask_step"].(float64)
+		b.mu.Lock()
+		var next map[string]any
+		if len(b.inbox) > 0 && (askStep > 0 || b.inbox[0]["answer"] == nil) {
+			next, b.inbox = b.inbox[0], b.inbox[1:]
+			if a, ok := next["answer"].(map[string]any); ok {
+				a["step"] = int(askStep) + 1
+			}
+		}
+		if next != nil && next["comments"] != nil {
+			b.cur++
+		}
+		cur := b.cur
+		b.mu.Unlock()
+		if next == nil {
+			time.Sleep(10 * time.Millisecond)
+			next = map[string]any{}
+		}
+		if next["status"] == nil {
+			next["status"] = "running"
+		}
+		next["cursor"] = cur
+		return elktest.Reply{Text: "inbox", Structured: next}
+	})
+	h.elk.Text("update_build", "Build updated.")
+	return b
+}
+
+// startLoop runs the daemon until the returned stop is called.
+func (h *harness) startLoop(opts runner.Options) (stop func() error) {
+	h.t.Helper()
+	_, stop = h.startRunner(opts)
+	return stop
+}
+
+// startRunner is startLoop that also hands back the runner.
+func (h *harness) startRunner(opts runner.Options) (r *runner.Runner, stop func() error) {
+	h.t.Helper()
+	if opts.StateDir == "" {
+		opts.StateDir = h.state()
+	}
+	r, err := runner.New(h.prepare(opts))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- r.Run(ctx) }()
+	var once sync.Once
+	var runErr error
+	stop = func() error {
+		once.Do(func() { cancel(); runErr = <-errc })
+		return runErr
+	}
+	h.t.Cleanup(func() { _ = stop() })
+	return r, stop
+}
+
+func (h *harness) state() string {
+	dir := filepath.Join(filepath.Dir(h.cfg.WorkDir), "state")
+	_ = os.MkdirAll(dir, 0o700)
+	return dir
+}
+
+// reports is every report_progress of kind on run-1.
+func (h *harness) reports(kind string) []string {
+	var out []string
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if c.Arg("run_id") == "run-1" && c.Arg("kind") == kind {
+			out = append(out, c.Arg("body"))
+		}
+	}
+	return out
+}
+
+func (h *harness) session(i int) *fake.Session {
+	h.t.Helper()
+	waitFor(h.t, "session start", func() bool { return len(h.agent.Sessions()) > i })
+	return h.agent.Sessions()[i]
+}
+
+func comment(text string) map[string]any {
+	return map[string]any{"comments": "New comment on this task:\n" + text}
+}
+
+func TestBuildTwoSteersOneSession(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	stop := h.startLoop(runner.Options{})
+
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.push(comment("Use the system setting as the default"))
+	waitFor(t, "the second turn's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	b.push(comment("Keep the toggle label short"))
+	waitFor(t, "the third turn's end", func() bool { return len(h.reports("turn_end")) == 3 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := len(h.agent.Sessions()); n != 1 {
+		t.Fatalf("sessions = %d, want one across three turns", n)
+	}
+	spec := h.agent.Specs()[0]
+	if !spec.Live || spec.SessionID == "" || spec.ResumeID != "" || spec.PermissionMode != adapter.PermissionFull {
+		t.Errorf("spec = live %v session %q resume %q mode %s", spec.Live, spec.SessionID, spec.ResumeID, spec.PermissionMode)
+	}
+	if req := h.wts.lastRequest(); req.Branch != buildBranch || req.BuildID != "bld-1" {
+		t.Errorf("worktree request = branch %q build %q, want the build's", req.Branch, req.BuildID)
+	}
+	if sent := h.session(0).Sent(); len(sent) != 2 || !strings.Contains(sent[1], "Keep the toggle label short") {
+		t.Errorf("sent = %q", sent)
+	}
+	ups := h.elk.CallsTo("update_build")
+	if len(ups) == 0 || ups[0].Arg("session_id") != h.session(0).ID() {
+		t.Errorf("the session id was not reported once: %v", ups)
+	}
+	if n := len(h.elk.CallsTo("submit_deliverable")); n != 0 {
+		t.Errorf("a build submitted %d deliverables", n)
+	}
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if strings.Contains(c.Arg("body"), "Rein") {
+			t.Errorf("a build report says Rein: %q", c.Arg("body"))
+		}
+	}
+	if got := h.reports("turn_end"); got[0] != "Done for now" {
+		t.Errorf("turn end body = %q", got[0])
+	}
+}
+
+// askTurn is a turn that asks before installing and waits.
+func askTurn(id string) adapter.Event {
+	return adapter.Event{Kind: adapter.EventPermissionRequest, Permission: &adapter.PermissionRequest{
+		ID: id, Tool: "Bash", Kind: "install", Summary: "npm install " + id}}
+}
+
+func TestBuildAskRoundTrip(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+
+	for i, answer := range []map[string]any{
+		{"step": 5, "kind": "answer", "body": "allow"},
+		{"step": 7, "kind": "answer", "body": "deny"},
+		{"step": 9, "kind": "retract", "body": ""},
+		{"step": 11, "kind": "answer", "body": "something else"},
+	} {
+		id := "p" + string(rune('1'+i))
+		if i > 0 {
+			_ = s.Emit(askTurn(id))
+		}
+		waitFor(t, "ask "+id, func() bool { return len(h.reports("ask")) == i+1 })
+		if got := h.reports("ask")[i]; got != "npm install "+id {
+			t.Errorf("ask body = %q", got)
+		}
+		b.push(map[string]any{"answer": answer})
+		waitFor(t, "the answer to "+id, func() bool { return len(s.Responses()) == i+1 })
+		r := s.Responses()[i]
+		wantAllow := i == 0
+		if r.ID != id || r.Allow != wantAllow || (!wantAllow && r.Reason != "Not now") {
+			t.Errorf("response %d = %+v", i, r)
+		}
+	}
+	// Each answer was read with the step its ask landed on.
+	askSteps := map[float64]bool{}
+	for _, c := range h.elk.CallsTo("run_inbox") {
+		if v, ok := c.Args["ask_step"].(float64); ok && v > 0 {
+			askSteps[v] = true
+		}
+	}
+	if len(askSteps) != 4 {
+		t.Errorf("ask steps polled = %v, want one per ask", askSteps)
+	}
+}
+
+// An ask the agent withdraws (Stop while it waited) is retracted in Elk with
+// report_progress kind retract, and no longer read for an answer.
+func TestWithdrawnAskIsRetracted(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	_ = s.Emit(adapter.Event{Kind: adapter.EventPermissionRequest, Permission: &adapter.PermissionRequest{ID: "p1", Withdrawn: true}})
+	waitFor(t, "the retract", func() bool { return len(h.reports("retract")) == 1 })
+	n := len(h.elk.CallsTo("run_inbox"))
+	waitFor(t, "a poll after the retract", func() bool { return len(h.elk.CallsTo("run_inbox")) > n+1 })
+	calls := h.elk.CallsTo("run_inbox")
+	if v, ok := calls[len(calls)-1].Args["ask_step"]; ok {
+		t.Errorf("polling still passes ask_step %v after the retract", v)
+	}
+	if n := len(h.elk.CallsTo("ask_elk")); n != 0 {
+		t.Errorf("retracted through ask_elk %d times; it reads only questions and gates", n)
+	}
+}
+
+func TestAskTextIsRedacted(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event {
+		return []adapter.Event{{Kind: adapter.EventPermissionRequest, Permission: &adapter.PermissionRequest{
+			ID: "p1", Tool: "Bash", Kind: "network", Summary: "curl -H 'Authorization: " + token + "' https://x"}}}
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	if got := h.reports("ask")[0]; strings.Contains(got, token) || !strings.Contains(got, "[redacted") {
+		t.Errorf("ask body = %q", got)
+	}
+}
+
+func TestOpenAskPausesStall(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	h.startLoop(runner.Options{StallAfter: 50 * time.Millisecond})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	b.push(map[string]any{"answer": map[string]any{"step": 3, "kind": "answer", "body": "allow"}})
+	waitFor(t, "the answer", func() bool { return len(s.Responses()) == 1 })
+	if s.Interrupts() != 0 || len(h.agent.Sessions()) != 1 {
+		t.Errorf("the open ask was treated as a stall: interrupts %d, sessions %d", s.Interrupts(), len(h.agent.Sessions()))
+	}
+}
+
+// Review Focus 1: the Mac sleeps while an ask is open. After it wakes the ask
+// is still there exactly once, and answering it lets Elk carry on.
+func TestBuildAskSurvivesSleep(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	clock := &sleepClock{wall: time.Date(2026, 12, 3, 5, 20, 40, 0, time.UTC), awake: time.Hour}
+	watch := power.NewSleepWatch(clock)
+	h.startLoop(runner.Options{SleepWatch: watch})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+
+	watch.Observe()
+	clock.sleep(20 * time.Minute)
+	watch.Observe()
+	time.Sleep(200 * time.Millisecond)
+
+	b.push(map[string]any{"answer": map[string]any{"step": 3, "kind": "answer", "body": "allow"}})
+	waitFor(t, "the answer", func() bool { return len(s.Responses()) == 1 })
+	if n := len(h.reports("ask")); n != 1 {
+		t.Errorf("asks posted = %d, want 1", n)
+	}
+}
+
+func TestBuildStopTurn(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(in string) []adapter.Event {
+		return []adapter.Event{{Kind: adapter.EventText, Text: "installing"}} // never ends by itself
+	}
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the say", func() bool { return len(h.reports("say")) == 1 })
+	b.push(map[string]any{"stop_turn": true})
+	waitFor(t, "the stopped turn end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if got := h.reports("turn_end")[0]; got != "Stopped" {
+		t.Errorf("turn end = %q", got)
+	}
+	if s.StopTurns() != 1 || s.Interrupts() != 0 {
+		t.Errorf("stops %d, interrupts %d", s.StopTurns(), s.Interrupts())
+	}
+}
+
+func TestBuildHoldsNoSlotBetweenTurns(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	assertion, starts, _ := countingAssertion()
+	h.startLoop(runner.Options{Assertion: assertion, PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	waitFor(t, "the power hold to go", func() bool { return !assertion.Held() })
+	if *starts == 0 {
+		t.Error("the turn held no power assertion")
+	}
+	// The machine's one slot is free between turns: an ordinary run claimed
+	// now is driven and submitted while the build waits for its builder.
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() { reply = elktest.Reply{Text: order("run-2")} })
+		return reply
+	})
+	waitFor(t, "an ordinary run submitted beside the idle build", func() bool {
+		return len(h.elk.CallsTo("submit_deliverable")) == 1
+	})
+	b.push(comment("again"))
+	waitFor(t, "the second turn's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	waitFor(t, "the power hold to go again", func() bool { return !assertion.Held() })
+}
+
+func TestBuildDropRemovesWorktreeKeepsBranch(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	record := filepath.Join(h.state(), "builds", "run-1.json")
+	if _, err := os.Stat(record); err != nil {
+		t.Fatalf("no build record: %v", err)
+	}
+	b.push(map[string]any{"status": "cancelled"})
+	waitFor(t, "the worktree removed", func() bool {
+		h.wts.mu.Lock()
+		defer h.wts.mu.Unlock()
+		return len(h.wts.removed) == 1
+	})
+	if _, reaped := h.wts.counts(); reaped != 0 {
+		t.Error("the build's worktree was reaped, which deletes its branch")
+	}
+	if s.Interrupts() == 0 {
+		t.Error("the session was not ended")
+	}
+	waitFor(t, "the record deleted", func() bool { _, err := os.Stat(record); return os.IsNotExist(err) })
+}
+
+func writeRecord(t *testing.T, h *harness, wt string) {
+	t.Helper()
+	_ = os.MkdirAll(wt, 0o700)
+	rec := map[string]any{"run_id": "run-1", "build_id": "bld-1", "session_id": "sess-1", "worktree_dir": wt,
+		"branch": buildBranch, "repo": filepath.Join(filepath.Dir(h.cfg.WorkDir), "scout"), "base_sha": "abc",
+		"queue": queue, "cursor": 4, "camp_instructions": "Ship small.", "first_prompt": "Add a dark mode toggle"}
+	blob, _ := json.Marshal(rec)
+	dir := filepath.Join(h.state(), "builds")
+	_ = os.MkdirAll(dir, 0o700)
+	if err := os.WriteFile(filepath.Join(dir, "run-1.json"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResumeBuildsAfterRestart(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	if sp := s.Spec(); sp.ResumeID != "sess-1" || sp.WorktreeDir != wt || !sp.Live {
+		t.Fatalf("resume spec = resume %q dir %q live %v", sp.ResumeID, sp.WorktreeDir, sp.Live)
+	}
+	if sp := s.Spec(); !strings.Contains(sp.SystemPrompt, "## This camp\n\nShip small.") {
+		t.Errorf("a resumed build lost its camp's instructions:\n%s", sp.SystemPrompt)
+	}
+	b.push(comment("carry on"))
+	waitFor(t, "the message", func() bool { return len(s.Sent()) == 1 })
+	if created, _ := h.wts.counts(); created != 0 {
+		t.Error("a resumed build made a new worktree")
+	}
+	for _, c := range h.elk.CallsTo("run_inbox") {
+		if c.Arg("run_id") != "run-1" {
+			t.Errorf("inbox for %s", c.Arg("run_id"))
+		}
+	}
+	if n := len(h.elk.CallsTo("submit_deliverable")); n != 0 {
+		t.Errorf("a resumed build submitted %d deliverables", n)
+	}
+}
+
+// Shutting down keeps the build: the worktree, its branch and the record
+// stay for the next start, and nothing is handed back.
+func TestBuildShutdownKeepsWorktreeAndRecord(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	stop := h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json")); err != nil {
+		t.Errorf("the record is gone: %v", err)
+	}
+	h.wts.mu.Lock()
+	defer h.wts.mu.Unlock()
+	if len(h.wts.reaped)+len(h.wts.removed) != 0 {
+		t.Error("shutdown removed the build's worktree")
+	}
+	if n := len(h.elk.CallsTo("submit_deliverable")); n != 0 {
+		t.Errorf("shutdown submitted %d", n)
+	}
+}
+
+func TestDeadSessionResumesOnNextMessage(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	first := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	first.End(errors.New("claude crashed"))
+	b.push(comment("still there?"))
+	second := h.session(1)
+	if sp := second.Spec(); sp.ResumeID != first.ID() {
+		t.Errorf("resume id = %q, want the first session's %q", sp.ResumeID, first.ID())
+	}
+	waitFor(t, "the message in the resumed session", func() bool { return len(second.Sent()) == 1 })
+}
+
+func TestNonBuildRunUnchanged(t *testing.T) {
+	h := newHarness(t)
+	h.elk.Text("claim_run", order("run-1"))
+	if err := h.run(runner.Options{}); err != nil {
+		t.Fatalf("%v\nlog:\n%s", err, h.log)
+	}
+	if h.agent.Specs()[0].Live {
+		t.Error("an ordinary run was started live")
+	}
+	if got := h.submitted().Arg("status"); got != "ready" {
+		t.Errorf("submitted %q, want ready", got)
+	}
+}
+
+// Review Focus 4: the subscription limit runs out mid-turn. The build says
+// when it resets and offers Try again; Rein neither resumes nor calls it
+// crashed, and the next turn clears it.
+func TestLimitTurnSetsTroubleNotCrash(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	until := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	first := true
+	h.agent.Turn = func(string) []adapter.Event {
+		if first {
+			first = false
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{LimitUntil: until}}}
+		}
+		return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the limit", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "limit" {
+				return c.Arg("trouble_until") == until.UTC().Format(time.RFC3339)
+			}
+		}
+		return false
+	})
+	want := "Your Claude Code limit resets at " + until.Local().Format("3:04 PM") + "."
+	if got := h.reports("turn_end"); len(got) != 1 || got[0] != want {
+		t.Errorf("turn end = %q, want %q", got, want)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := len(h.agent.Sessions()); n != 1 {
+		t.Errorf("sessions = %d; a limit is not a crash to resume from", n)
+	}
+	for _, c := range h.elk.CallsTo("update_build") {
+		if c.Arg("trouble") == "crashed" {
+			t.Error("a limit was reported as a crash")
+		}
+	}
+	b.push(comment("Carry on."))
+	waitFor(t, "trouble cleared by the next turn", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if v, ok := c.Args["trouble"]; ok && v == nil {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestCrashAfterFailedResumeSetsCrashed(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	h.agent.StartErr = errors.New("claude will not start")
+	s.End(errors.New("claude crashed"))
+	waitFor(t, "crashed", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "crashed" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// A message sent mid-turn goes in at once (a steer). Claude answers it as a
+// turn of its own after the first ends; the driver follows it as a turn.
+func TestBuildSteerMidTurn(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	assertion, _, _ := countingAssertion()
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, "steer") {
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}},
+				{Kind: adapter.EventText, Text: "on the steer"}, {Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+		}
+		return []adapter.Event{{Kind: adapter.EventText, Text: "working"}}
+	}
+	h.startLoop(runner.Options{Assertion: assertion})
+	s := h.session(0)
+	waitFor(t, "the first say", func() bool { return len(h.reports("say")) == 1 })
+	b.push(comment("steer: keep it short"))
+	waitFor(t, "two turn ends", func() bool { return len(h.reports("turn_end")) == 2 })
+	if got := h.reports("say"); len(got) != 2 || got[1] != "on the steer" {
+		t.Errorf("says = %q", got)
+	}
+	if len(s.Sent()) != 1 {
+		t.Errorf("sent = %q", s.Sent())
+	}
+	waitFor(t, "the power hold to go", func() bool { return !assertion.Held() })
+}
+
+// A comment Elk hands back on a report reply, not on run_inbox, still
+// reaches the session.
+func TestBuildTakesCommentsFromReportReplies(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	var once sync.Once
+	h.elk.Handle("report_progress", func(args map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: "Progress recorded on `run-1`. Lease refreshed."}
+		if args["kind"] == "say" {
+			once.Do(func() { reply.Text += "\n" + commentBlock })
+		}
+		return reply
+	})
+	h.agent.Turn = func(in string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the comment in the session", func() bool { return len(s.Sent()) == 1 })
+}
+
+// A build dropped while this Mac was off ends at the next start: its
+// worktree goes, its branch and nothing else stays.
+func TestResumeOfADroppedBuildEndsIt(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	writeRecord(t, h, filepath.Join(t.TempDir(), "wt"))
+	b.push(map[string]any{"status": "cancelled"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the worktree removed", func() bool {
+		h.wts.mu.Lock()
+		defer h.wts.mu.Unlock()
+		return len(h.wts.removed) == 1
+	})
+	waitFor(t, "the record deleted", func() bool {
+		_, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json"))
+		return os.IsNotExist(err)
+	})
+}
+
+// The session id is the agent's own, whatever its shape: Claude is handed a
+// UUID with --session-id, and Rein reports what the session says it is.
+func TestBuildReportsTheSessionsOwnID(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Result.SessionID = "thread_not-a-uuid"
+	h.startLoop(runner.Options{})
+	waitFor(t, "the session id", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("session_id") == "thread_not-a-uuid" {
+				return true
+			}
+		}
+		return false
+	})
+	if minted := h.agent.Specs()[0].SessionID; len(minted) != 36 {
+		t.Errorf("claude was not handed a UUID: %q", minted)
+	}
+}
+
+// A first start that failed leaves no session: the next message (Try again's
+// "Carry on.") starts one with the builder's sentence first, never instead
+// of it, and keeps doing so until a session is established.
+func TestFailedFirstStartRetriesFreshWithTheSentence(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.StartErr = errors.New("claude is not signed in")
+	h.startLoop(runner.Options{})
+	waitFor(t, "the failed start", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.push(comment("Carry on."))
+	waitFor(t, "the second failure", func() bool { return len(h.reports("turn_end")) == 2 })
+	h.agent.StartErr = nil
+	b.push(comment("Carry on."))
+	s := h.session(0)
+	if sp := s.Spec(); sp.ResumeID != "" || !strings.Contains(sp.Prompt, "Claimed Elk run") {
+		t.Fatalf("retry = resume %q prompt %q, want a fresh start on the sentence", sp.ResumeID, sp.Prompt)
+	}
+	waitFor(t, "Carry on. after the sentence", func() bool {
+		sent := s.Sent()
+		return len(sent) == 1 && strings.Contains(sent[0], "Carry on.")
+	})
+}
+
+// A resume of a session the agent no longer has starts a new one in the same
+// worktree, sentence first, and says so on the build.
+func TestMissingSessionStartsANewOne(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	h.startLoop(runner.Options{})
+	h.session(0).End(fmt.Errorf("%w: gone", adapter.ErrSessionNotFound))
+	b.push(comment("Use the system setting"))
+	fresh := h.session(1)
+	if sp := fresh.Spec(); sp.ResumeID != "" || sp.Prompt != "Add a dark mode toggle" || sp.WorktreeDir != wt {
+		t.Fatalf("fallback = resume %q prompt %q dir %q", sp.ResumeID, sp.Prompt, sp.WorktreeDir)
+	}
+	waitFor(t, "the message after the sentence", func() bool { return len(fresh.Sent()) == 1 })
+	waitFor(t, "the note", func() bool {
+		for _, body := range h.reports("turn_end") {
+			if body == "Started a new session; the earlier conversation is in the build." {
+				return true
+			}
+		}
+		return false
+	})
+	if n := len(h.agent.Sessions()); n != 2 {
+		t.Errorf("sessions = %d, want the dead resume and one fresh start", n)
+	}
+}
+
+// A session that dies as it starts is resumed once, not for ever: the
+// second death reports crashed and waits for the builder.
+func TestResumeCrashLoopStopsAfterOneResume(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	s.End(errors.New("claude crashed"))
+	deadline := time.Now().Add(time.Second)
+	ended := 1
+	for time.Now().Before(deadline) {
+		ss := h.agent.Sessions()
+		for ; ended < len(ss); ended++ {
+			ss[ended].End(errors.New("claude crashed again"))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(h.agent.Sessions()); n != 2 {
+		t.Fatalf("sessions started in 1s of crashing: %d, want the first and one resume", n)
+	}
+	crashed := func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "crashed" {
+				return true
+			}
+		}
+		return false
+	}
+	waitFor(t, "crashed", crashed)
+	// The builder's next message tries again.
+	b.push(comment("Carry on."))
+	waitFor(t, "a resume for the message", func() bool { return len(h.agent.Sessions()) == 3 })
+}
+
+// liveless is an agent whose adapter cannot keep a session open.
+type liveless struct{ adapter.Adapter }
+
+func TestBuildRefusesAnAgentWithoutLiveSessions(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	adapter.Unregister(kind)
+	if err := adapter.Register(liveless{h.agent}); err != nil {
+		t.Fatal(err)
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the refusal", func() bool { return len(h.reports("turn_end")) == 1 })
+	if got := h.reports("turn_end")[0]; strings.Contains(got, "Rein") || got == "" {
+		t.Errorf("refusal = %q", got)
+	}
+	if n := len(h.agent.Sessions()); n != 0 {
+		t.Errorf("sessions = %d, want none", n)
+	}
+	waitFor(t, "crashed", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("trouble") == "crashed" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// An upgrade restart does not wait for a builder who may never answer: an
+// open turn is stopped, its ask retracted, its slot and power hold given
+// back, and the build is left in its record for the new Rein to resume.
+func TestUpgradeDuringATurnLeavesTheBuildForTheNextStart(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	assertion, _, _ := countingAssertion()
+	r, stop := h.startRunner(runner.Options{Assertion: assertion})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	r.DrainForTest("test: a newer Rein is installed")
+	// The loop ends by itself; stop only collects what Run returned.
+	waitFor(t, "the build to let go", func() bool { return !assertion.Held() && len(h.reports("retract")) == 1 })
+	if err := stop(); !errors.Is(err, runner.ErrRestartForUpgrade) {
+		t.Fatalf("Run returned %v, want the restart", err)
+	}
+	if s.StopTurns() != 1 {
+		t.Errorf("stops = %d, want the turn stopped", s.StopTurns())
+	}
+	if assertion.Held() {
+		t.Error("the power hold outlived the build's loop")
+	}
+	blob, err := os.ReadFile(filepath.Join(h.state(), "builds", "run-1.json"))
+	if err != nil || !strings.Contains(string(blob), `"in_turn": true`) {
+		t.Errorf("record = %s (%v), want the build kept with its turn open", blob, err)
+	}
+}
+
+// While the builder thinks about an ask, the turn holds no slot: an
+// ordinary run claimed meanwhile is driven and submitted.
+func TestOpenAskGivesTheSlotBack(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	h.startLoop(runner.Options{PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() { reply = elktest.Reply{Text: order("run-2")} })
+		return reply
+	})
+	waitFor(t, "an ordinary run submitted beside the open ask", func() bool {
+		return len(h.elk.CallsTo("submit_deliverable")) == 1
+	})
+	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "allow"}})
+	waitFor(t, "the answer", func() bool { return len(s.Responses()) == 1 })
+}
+
+// A record that says an ask was open is retracted on resume, whatever step
+// it holds.
+func TestResumeRetractsAnOpenAskWithNoStep(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"queue"`, `"open_ask":true,"queue"`, 1))
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the retract", func() bool { return len(h.reports("retract")) == 1 })
+}
+
+// A build re-issued under a new run id shares its folder with the new run.
+// The old run's record, resumed and found cancelled, must not take the
+// folder the new run is using.
+func TestSupersededRunKeepsTheSharedBuildFolder(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	newer := map[string]any{"run_id": "run-2", "build_id": "bld-1", "session_id": "sess-1", "worktree_dir": wt,
+		"branch": buildBranch, "queue": "another-queue"}
+	blob, _ := json.Marshal(newer)
+	if err := os.WriteFile(filepath.Join(h.state(), "builds", "run-2.json"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.push(map[string]any{"status": "cancelled"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the old record gone", func() bool {
+		_, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json"))
+		return os.IsNotExist(err)
+	})
+	h.wts.mu.Lock()
+	defer h.wts.mu.Unlock()
+	if len(h.wts.removed) != 0 {
+		t.Error("the old run removed the folder the new run uses")
+	}
+}
+
+// Only a drop (cancelled) removes a build's folder; a run that ended some
+// other way leaves it, since nobody said the build is over.
+func TestABuildEndedOtherwiseKeepsItsFolder(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	writeRecord(t, h, filepath.Join(t.TempDir(), "wt"))
+	b.push(map[string]any{"status": "failed"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the record gone", func() bool {
+		_, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json"))
+		return os.IsNotExist(err)
+	})
+	h.wts.mu.Lock()
+	defer h.wts.mu.Unlock()
+	if len(h.wts.removed) != 0 {
+		t.Error("a build that was not dropped lost its folder")
+	}
+}
+
+// A build waiting for a slot does not hold up an upgrade restart: the wait
+// ends with the drain, and the build lets go.
+func TestUpgradeEndsABuildsWaitForASlot(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	r, stop := h.startRunner(runner.Options{PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
+	defer func() { _ = stop() }()
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	// An ordinary run takes the one slot the open ask gave back, and keeps it.
+	h.agent.Delay = 3 * time.Second
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() { reply = elktest.Reply{Text: order("run-2")} })
+		return reply
+	})
+	waitFor(t, "the ordinary run", func() bool { return len(h.agent.Sessions()) == 2 })
+	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "allow"}})
+	// The build takes the answer and waits for the slot.
+	waitFor(t, "the answer taken", func() bool {
+		for _, c := range h.elk.CallsTo("run_inbox") {
+			if v, _ := c.Args["ask_step"].(float64); v > 0 {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(1500 * time.Millisecond)
+	r.DrainForTest("test: a newer Rein is installed")
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.reports("retract")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(h.reports("retract")) == 0 {
+		t.Fatal("the build kept waiting for a slot through the drain")
+	}
+	if n := len(h.session(0).Responses()); n != 0 {
+		t.Errorf("the answer was delivered (%d) while the ordinary run held the slot", n)
+	}
+}

@@ -45,6 +45,11 @@ const (
 	// never money.
 	EventUsage EventKind = "usage"
 
+	// EventTurnEnd — a live session's turn ended and the session waits for
+	// the next message ([RunSpec.Live]). [Event.TurnEnd] is set. Not
+	// terminal.
+	EventTurnEnd EventKind = "turn_end"
+
 	// EventDone — the session finished. [Event.Result] is set. The last event
 	// before the channel closes.
 	EventDone EventKind = "done"
@@ -89,6 +94,9 @@ type Event struct {
 	// Result is set on [EventDone].
 	Result *Result `json:"result,omitempty"`
 
+	// TurnEnd is set on [EventTurnEnd].
+	TurnEnd *TurnEnd `json:"turn_end,omitempty"`
+
 	// Err is set on [EventError].
 	Err error `json:"-"`
 
@@ -122,6 +130,17 @@ func (e Event) String() string {
 	return fmt.Sprintf("#%d %s", e.Seq, e.Kind)
 }
 
+// TurnEnd is how a live session's turn ended.
+type TurnEnd struct {
+	// Stopped is true when the turn was stopped ([TurnStopper]).
+	Stopped bool `json:"stopped,omitempty"`
+	// LimitUntil is set when the turn ended on an exhausted subscription
+	// window: when it resets.
+	LimitUntil time.Time `json:"limit_until,omitempty"`
+	// Text is the turn's own closing words, the vendor's result text.
+	Text string `json:"text,omitempty"`
+}
+
 // ToolUse is one tool call.
 type ToolUse struct {
 	ID    string          `json:"id"`              // the vendor's call id, for correlating a result
@@ -142,6 +161,14 @@ type PermissionRequest struct {
 
 	// Input is the call being authorised, verbatim.
 	Input json.RawMessage `json:"input,omitempty"`
+
+	// Kind is why a live session asks: install, network, push, delete or
+	// outside (a write outside the worktree). Empty from other sessions.
+	Kind string `json:"ask_kind,omitempty"`
+
+	// Withdrawn reports that the agent took back a request still open — an
+	// interrupt landed while it waited. Nothing answers it; it is closed.
+	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
 // PermissionResponse answers a [PermissionRequest] through [Session.Respond].

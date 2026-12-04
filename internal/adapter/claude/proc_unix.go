@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -41,4 +43,29 @@ func killProcess(cmd *exec.Cmd) error {
 		return cmd.Process.Kill()
 	}
 	return nil
+}
+
+// reapGroupExceptLeader kills every process in the session's process group
+// but its leader, claude itself: the tools and background tasks a stopped
+// turn leaves behind (StopTurn).
+func reapGroupExceptLeader(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	leader := cmd.Process.Pid
+	out, err := exec.Command("ps", "-A", "-o", "pid=,pgid=").Output()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(f[0])
+		pgid, err2 := strconv.Atoi(f[1])
+		if err1 == nil && err2 == nil && pgid == leader && pid != leader {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
 }

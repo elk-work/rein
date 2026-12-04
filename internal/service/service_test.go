@@ -193,3 +193,43 @@ func contains(ss []string, want string) bool {
 	}
 	return false
 }
+
+// TestServiceNameFromEnv: REIN_SERVICE names a second service (V2's own,
+// beside 1.x's), and its plist, Label and logs follow the name. Unset is
+// 1.x's work.elk.rein. Paths only: nothing is installed.
+func TestServiceNameFromEnv(t *testing.T) {
+	for _, tc := range []struct{ env, want string }{
+		{"", service.Name},
+		{"work.elk.rein.v2", "work.elk.rein.v2"},
+	} {
+		t.Setenv(service.EnvName, tc.env)
+		m, err := service.New(service.Config{Home: t.TempDir(), Executable: "rein"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := service.ResolvedName(); err != nil || got != tc.want {
+			t.Errorf("ResolvedName = %q, %v; want %q", got, err, tc.want)
+		}
+		if m.Name() != tc.want {
+			t.Errorf("REIN_SERVICE=%q: name = %q, want %q", tc.env, m.Name(), tc.want)
+		}
+		if runtime.GOOS == "darwin" && !strings.HasSuffix(m.DefinitionPath(), "/"+tc.want+".plist") {
+			t.Errorf("plist = %q, want %s.plist", m.DefinitionPath(), tc.want)
+		}
+		paths := m.LogPaths()
+		if !strings.HasSuffix(paths[1], tc.want+".out.log") || !strings.HasSuffix(paths[2], tc.want+".err.log") {
+			t.Errorf("log paths = %v, want %s.*.log", paths, tc.want)
+		}
+	}
+	t.Setenv(service.EnvName, "../evil")
+	if _, err := service.New(service.Config{Home: t.TempDir(), Executable: "rein"}); err == nil {
+		t.Error("a service name holding a path was accepted")
+	}
+	found := false
+	for _, k := range service.Passthrough {
+		found = found || k == service.EnvName
+	}
+	if !found {
+		t.Error("REIN_SERVICE is not carried into the service's environment")
+	}
+}
