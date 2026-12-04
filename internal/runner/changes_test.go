@@ -1,3 +1,5 @@
+//go:build !windows
+
 package runner
 
 import (
@@ -5,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -114,5 +117,16 @@ func TestChangesCapPatches(t *testing.T) {
 	}
 	if c.Added != 1000 || c.Patch != "" {
 		t.Errorf("big.txt = counts %+v, patch %d bytes", c, len(c.Patch))
+	}
+}
+
+func TestChangesStopAtTheFileCap(t *testing.T) {
+	wt := changesRepo(t)
+	for i := 0; i < maxChangedFiles+20; i++ {
+		writeFile(t, filepath.Join(wt.Dir, "gen", strconv.Itoa(i)+".txt"), "x\n")
+	}
+	got, _ := buildChanges(context.Background(), wt, nil)
+	if len(got) != maxChangedFiles {
+		t.Errorf("changes = %d, want the cap of %d", len(got), maxChangedFiles)
 	}
 }

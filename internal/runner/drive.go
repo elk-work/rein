@@ -34,7 +34,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	if wo.Build != nil && !qr.r.opts.Hosted {
 		// An Elk V2 build: a live session beside the loop, never submitted
 		// (build.go).
-		qr.startBuild(ctx, wo, nil)
+		qr.startBuild(ctx, wo, nil, ack)
 		return nil
 	}
 	if qr.r.opts.Hosted {

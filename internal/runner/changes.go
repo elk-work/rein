@@ -45,9 +45,6 @@ func buildChanges(ctx context.Context, wt *worktree.Worktree, redact func(string
 	var out []elk.BuildChange
 	total := 0
 	add := func(c elk.BuildChange, patch []byte) {
-		if len(out) >= maxChangedFiles {
-			return
-		}
 		p := redact(string(patch))
 		if len(p) <= maxPatchBytes && total+len(p) <= maxPatchesBytes {
 			c.Patch = p
@@ -61,6 +58,9 @@ func buildChanges(ctx context.Context, wt *worktree.Worktree, redact func(string
 		return nil, err
 	}
 	for _, rec := range strings.Split(strings.TrimRight(string(stat), "\x00"), "\x00") {
+		if len(out) >= maxChangedFiles {
+			break
+		}
 		f := strings.SplitN(rec, "\t", 3)
 		if len(f) != 3 {
 			continue
@@ -76,6 +76,9 @@ func buildChanges(ctx context.Context, wt *worktree.Worktree, redact func(string
 		return nil, err
 	}
 	for _, path := range strings.Split(strings.TrimRight(string(untracked), "\x00"), "\x00") {
+		if len(out) >= maxChangedFiles {
+			break
+		}
 		if path == "" {
 			continue
 		}

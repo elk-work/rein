@@ -280,9 +280,11 @@ var keyFormats = regexp.MustCompile(`\b(?:AKIA[0-9A-Z]{16}` +
 	`|xox[bpas]-[A-Za-z0-9-]{10,})` +
 	`|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?-----END [A-Z ]*PRIVATE KEY-----|.*)`)
 
-// keyAssignment is NAME=value where the name says it holds a secret. The
-// value is masked and the name kept, so a reader still sees what was set.
-var keyAssignment = regexp.MustCompile(`\b([A-Z0-9_]*(?:_KEY|_SECRET|_TOKEN|PASSWORD))([ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"'#]+)`)
+// keyAssignment is NAME=value where the name says it holds a secret, written
+// as a .env file or a shell writes it (no spaces round the =, so a code
+// constant such as `THEME_KEY = 'theme'` is left alone). The value is masked
+// and the name kept, so a reader still sees what was set.
+var keyAssignment = regexp.MustCompile(`\b([A-Z0-9_]*(?:_KEY|_SECRET|_TOKEN|PASSWORD))(=)("[^"\n]*"|'[^'\n]*'|[^\s"'#]+)`)
 
 // keyMarker replaces what the scan finds.
 const keyMarker = "[redacted:key]"

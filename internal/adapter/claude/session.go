@@ -472,6 +472,18 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 			}
 		}
 
+		if s.spec.Live && res == nil && !s.inTurn.Load() {
+			// A turn Rein did not start by writing: a message sent mid-turn,
+			// which claude answers as its own turn after the first result,
+			// or one it starts when background work reports back.
+			for _, ev := range evs {
+				if ev.Kind == adapter.EventText || ev.Kind == adapter.EventToolUse {
+					s.turnStarted.Store(s.awakeNow())
+					s.inTurn.Store(true)
+					break
+				}
+			}
+		}
 		if s.spec.Live {
 			// A live session's result is a turn boundary, never its end: the
 			// process waits for the next message, and stdin stays open. The

@@ -2,6 +2,7 @@ package claude
 
 import (
 	"encoding/json"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -88,11 +89,13 @@ var askRank = map[string]int{askPush: 5, askDelete: 4, askOutside: 3, askInstall
 // (split on &&, ||, ; and |). Any segment that asks makes the whole command
 // ask.
 func classifyCommand(cmd, worktree string, atBase func(string) bool) (string, bool) {
-	cmd = strings.TrimSpace(cmd)
+	cmd = strings.TrimSpace(stripQuotedHeredocs(cmd))
 	if cmd == "" {
 		return "", false
 	}
-	if strings.ContainsAny(cmd, "`\n") || strings.Contains(cmd, "$(") {
+	// Substitutions, groups, subshells, escapes and more than one line are
+	// shell grammar the split below cannot follow.
+	if strings.ContainsAny(cmd, "`\n(){}\\") || strings.Contains(cmd, "$(") {
 		return askNetwork, true
 	}
 	// Redirects that go nowhere are harmless; anything else writes a file
@@ -115,7 +118,7 @@ func classifyCommand(cmd, worktree string, atBase func(string) bool) (string, bo
 }
 
 func splitSegments(cmd string) []string {
-	for _, sep := range []string{"&&", "||", ";", "|"} {
+	for _, sep := range []string{"&&", "||", ";", "|", "&"} {
 		cmd = strings.ReplaceAll(cmd, sep, "\x00")
 	}
 	return strings.Split(cmd, "\x00")
@@ -143,7 +146,19 @@ var networkCommands = map[string]bool{
 var unreadable = map[string]bool{
 	"bash": true, "sh": true, "zsh": true, "fish": true, "eval": true, "source": true, ".": true,
 	"sudo": true, "env": true, "xargs": true, "nohup": true, "exec": true, "command": true, "time": true,
-	"doas": true, "su": true,
+	"doas": true, "su": true, "timeout": true, "nice": true, "caffeinate": true,
+	// Shell keywords: a compound command, read as a whole or not at all.
+	"if": true, "then": true, "else": true, "elif": true, "fi": true, "for": true, "while": true,
+	"until": true, "do": true, "done": true, "case": true, "esac": true, "function": true, "select": true,
+}
+
+// unquote strips one pair of matching quotes around a whole word. ok is
+// false for a word holding any other quote, which the policy cannot read.
+func unquote(w string) (string, bool) {
+	if len(w) >= 2 && (w[0] == '"' || w[0] == '\'') && w[len(w)-1] == w[0] {
+		w = w[1 : len(w)-1]
+	}
+	return w, !strings.ContainsAny(w, `"'`)
 }
 
 func classifySegment(seg, worktree string, cwd *string, atBase func(string) bool) string {
@@ -155,7 +170,7 @@ func classifySegment(seg, worktree string, cwd *string, atBase func(string) bool
 	if len(words) == 0 {
 		return ""
 	}
-	name, sub := words[0], ""
+	name, sub := path.Base(words[0]), ""
 	if len(words) > 1 {
 		sub = words[1]
 	}
@@ -173,7 +188,8 @@ func classifySegment(seg, worktree string, cwd *string, atBase func(string) bool
 		if len(words) > 1 {
 			dir = words[1]
 		}
-		if strings.HasPrefix(dir, "~") || strings.HasPrefix(dir, "$") {
+		dir, ok := unquote(dir)
+		if !ok || strings.HasPrefix(dir, "~") || strings.HasPrefix(dir, "$") {
 			return askOutside
 		}
 		_, inside := relInside(worktree, *cwd, dir)
@@ -261,7 +277,8 @@ func classifyRemove(args []string, worktree, cwd string, atBase func(string) boo
 			continue
 		}
 		paths++
-		if strings.ContainsAny(a, "*?[{~$") {
+		a, ok := unquote(a)
+		if !ok || strings.ContainsAny(a, "*?[{~$") {
 			return askDelete
 		}
 		rel, ok := relInside(worktree, cwd, a)
@@ -276,4 +293,30 @@ func classifyRemove(args []string, worktree, cwd string, atBase func(string) boo
 		return askDelete
 	}
 	return ""
+}
+
+// stripQuotedHeredocs replaces each `$(cat <<'TAG'` … `TAG` `)` with a plain
+// word. A heredoc with a quoted delimiter expands nothing, so cat of it is
+// only text: Claude Code's own commit recipe writes every commit message that
+// way, and it must not ask. Any other substitution is left for the
+// fail-closed check.
+func stripQuotedHeredocs(cmd string) string {
+	const open = "$(cat <<'"
+	for {
+		i := strings.Index(cmd, open)
+		if i < 0 {
+			return cmd
+		}
+		rest := cmd[i+len(open):]
+		j := strings.Index(rest, "'\n")
+		if j <= 0 || strings.ContainsAny(rest[:j], " '\"$") {
+			return cmd
+		}
+		end := "\n" + rest[:j] + "\n)"
+		k := strings.Index(rest[j+1:], end)
+		if k < 0 {
+			return cmd
+		}
+		cmd = cmd[:i] + "HEREDOC" + rest[j+1+k+len(end):]
+	}
 }

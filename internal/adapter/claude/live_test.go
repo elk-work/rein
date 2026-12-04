@@ -492,3 +492,23 @@ func TestDeleteAsksOnlyForWhatExistedBeforeTheBuild(t *testing.T) {
 		t.Fatalf("deleting a file from before the build: %s %+v", ev.Kind, ev.Permission)
 	}
 }
+
+// A message sent mid-turn is queued by claude and answered as a turn of its
+// own after the first result (testdata/multiturn.jsonl has one result per
+// message). That second turn is a turn: Stop reaches it.
+func TestSteerQueuedBehindATurnIsItsOwnTurn(t *testing.T) {
+	text := `{"type":"assistant","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"on the steer"}]}}`
+	s := startLive(t, liveStub(t, `if [ "$n" = 2 ]; then echo '`+liveResult("turn 1")+`'; echo '`+text+`'; fi`), adapter.RunSpec{})
+	time.Sleep(100 * time.Millisecond)
+	_ = s.Send(context.Background(), "steer")
+	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd); ev.TurnEnd.Text != "turn 1" {
+		t.Fatalf("first turn end = %+v", ev.TurnEnd)
+	}
+	nextEvent(t, s, 10*time.Second, adapter.EventText)
+	if err := s.StopTurn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd); !ev.TurnEnd.Stopped {
+		t.Errorf("the steer's turn did not stop: %+v", ev.TurnEnd)
+	}
+}

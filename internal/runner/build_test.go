@@ -499,3 +499,69 @@ func TestCrashAfterFailedResumeSetsCrashed(t *testing.T) {
 		return false
 	})
 }
+
+// A message sent mid-turn goes in at once (a steer). Claude answers it as a
+// turn of its own after the first ends; the driver follows it as a turn.
+func TestBuildSteerMidTurn(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	assertion, _, _ := countingAssertion()
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, "steer") {
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}},
+				{Kind: adapter.EventText, Text: "on the steer"}, {Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+		}
+		return []adapter.Event{{Kind: adapter.EventText, Text: "working"}}
+	}
+	h.startLoop(runner.Options{Assertion: assertion})
+	s := h.session(0)
+	waitFor(t, "the first say", func() bool { return len(h.reports("say")) == 1 })
+	b.push(comment("steer: keep it short"))
+	waitFor(t, "two turn ends", func() bool { return len(h.reports("turn_end")) == 2 })
+	if got := h.reports("say"); len(got) != 2 || got[1] != "on the steer" {
+		t.Errorf("says = %q", got)
+	}
+	if len(s.Sent()) != 1 {
+		t.Errorf("sent = %q", s.Sent())
+	}
+	waitFor(t, "the power hold to go", func() bool { return !assertion.Held() })
+}
+
+// A comment Elk hands back on a report reply, not on run_inbox, still
+// reaches the session.
+func TestBuildTakesCommentsFromReportReplies(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	var once sync.Once
+	h.elk.Handle("report_progress", func(args map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: "Progress recorded on `run-1`. Lease refreshed."}
+		if args["kind"] == "say" {
+			once.Do(func() { reply.Text += "\n" + commentBlock })
+		}
+		return reply
+	})
+	h.agent.Turn = func(in string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the comment in the session", func() bool { return len(s.Sent()) == 1 })
+}
+
+// A build dropped while this Mac was off ends at the next start: its
+// worktree goes, its branch and nothing else stays.
+func TestResumeOfADroppedBuildEndsIt(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	writeRecord(t, h, filepath.Join(t.TempDir(), "wt"))
+	b.push(map[string]any{"status": "cancelled"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the worktree removed", func() bool {
+		h.wts.mu.Lock()
+		defer h.wts.mu.Unlock()
+		return len(h.wts.removed) == 1
+	})
+	waitFor(t, "the record deleted", func() bool {
+		_, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json"))
+		return os.IsNotExist(err)
+	})
+}

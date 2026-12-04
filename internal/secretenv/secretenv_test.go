@@ -140,7 +140,7 @@ func TestKeyScanMasksCommonKeyFormats(t *testing.T) {
 			t.Errorf("%q → %q, want the name kept and the value masked", line, got)
 		}
 	}
-	for _, clean := range []string{"API_KEY=", "API_KEY=\n", "pass the token to the client", "sk-short", "MONKEY=banana",
+	for _, clean := range []string{"API_KEY=", "API_KEY=\n", "pass the token to the client", "sk-short", "MONKEY=banana", "const THEME_KEY = 'theme'",
 		"the-ask-policy-reads-every-segment-of-a-long-command-name"} {
 		if got := r.String(clean); got != clean {
 			t.Errorf("%q was changed to %q", clean, got)

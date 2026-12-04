@@ -61,9 +61,6 @@ type buildRecord struct {
 	// nobody can answer now, and a turn that never said it ended.
 	OpenAsk bool `json:"open_ask,omitempty"`
 	InTurn  bool `json:"in_turn,omitempty"`
-
-	// waiting is comments read while resuming, for the session to take.
-	waiting string
 }
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
@@ -99,9 +96,12 @@ func (qr *queueRunner) forgetBuild(runID string) {
 
 // startBuild drives a build beside the queue's loop, which goes on claiming.
 // rec is nil for a build just claimed, and its record when resuming.
-func (qr *queueRunner) startBuild(ctx context.Context, wo *elk.WorkOrder, rec *buildRecord) {
+func (qr *queueRunner) startBuild(ctx context.Context, wo *elk.WorkOrder, rec *buildRecord, ack *elk.ToolResult) {
 	root := qr.root()
 	child := qr.forkRun()
+	if ack != nil {
+		child.holdComments(ack.Text) // comments that came back on the claim's acknowledgement
+	}
 	untrack := root.trackReview(wo.RunID, child)
 	root.reviews.Add(1)
 	go func() {
@@ -114,7 +114,9 @@ func (qr *queueRunner) startBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 }
 
 // resumeBuilds picks up this queue's builds an earlier Rein here was driving.
-// It runs before the queue's first claim.
+// It runs before the queue's first claim, and asks Elk nothing itself: each
+// build's own inbox says whether it is still running, and one that is not is
+// ended there like any dropped build.
 func (qr *queueRunner) resumeBuilds(ctx context.Context) {
 	if qr.r.opts.StateDir == "" || qr.r.opts.Hosted {
 		return
@@ -131,20 +133,10 @@ func (qr *queueRunner) resumeBuilds(ctx context.Context) {
 		if rec.Queue != label {
 			continue
 		}
-		in, err := qr.elk.RunInbox(ctx, rec.RunID, rec.Cursor, 0)
-		if err == nil && in.Status != "" && in.Status != "running" {
-			qr.logf("build %s: Elk says it is %s; removing its worktree, keeping branch %s", rec.RunID, in.Status, rec.Branch)
-			qr.removeBuildWorktree(&rec)
-			qr.forgetBuild(rec.RunID)
-			continue
-		}
-		if err == nil {
-			rec.Cursor, rec.waiting = in.Cursor, in.Comments
-		}
 		qr.logf("build %s: resuming session %s in %s", rec.RunID, rec.SessionID, rec.WorktreeDir)
 		r := rec
 		qr.startBuild(ctx, &elk.WorkOrder{RunID: rec.RunID, Build: &elk.BuildOrder{
-			ID: rec.BuildID, Branch: rec.Branch, SessionID: rec.SessionID}}, &r)
+			ID: rec.BuildID, Branch: rec.Branch, SessionID: rec.SessionID}}, &r, nil)
 	}
 }
 
@@ -430,12 +422,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			rec.InTurn = false
 		}
 		qr.saveBuild(rec)
-		if rec.waiting != "" {
-			tell(rec.waiting)
-		}
 	}
 
 	for !over {
+		// A message Elk handed back on a report's reply rather than on
+		// run_inbox: report_progress delivers comments too.
+		if c := qr.takeComments(); c != "" {
+			tell(c)
+			continue
+		}
 		var upgrade <-chan struct{}
 		if !turn {
 			upgrade = qr.r.upgradeStarted
@@ -490,6 +485,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			if !ok {
 				events = nil
 				continue
+			}
+			switch ev.Kind {
+			case adapter.EventText, adapter.EventToolUse, adapter.EventPermissionRequest:
+				// A turn the agent started itself, after the last one ended
+				// (a steer it queued, background work reporting back).
+				if !turn {
+					beginTurn()
+				}
 			}
 			switch ev.Kind {
 			case adapter.EventText:

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package claude
 
 import (
@@ -81,6 +83,25 @@ func TestClassify(t *testing.T) {
 		asks(k)(bash(c))
 	}
 	asks("network")("SomeNewTool", `{}`)
+	// Quotes, groups and the rest of the shell's grammar.
+	asks("delete")(bash(`rm "a.txt"`))
+	asks("delete")(bash(`rm 'a.txt'`))
+	asks("outside")(bash(`cd "../.." && rm -rf x`))
+	free(bash(`rm "b.txt"`))
+	for _, c := range []string{"npm test & curl https://x", "(curl https://x)", "{ curl https://x; }",
+		"if true; then curl https://x; fi", "for f in a.txt; do rm $f; done", "/usr/bin/curl https://x",
+		`rm a\ b`, `rm "a"b'c'`} {
+		k := "network"
+		if strings.HasPrefix(c, "rm") && !strings.Contains(c, `\`) {
+			k = "delete"
+		}
+		asks(k)(bash(c))
+	}
+	asks("network")(bash("timeout 5 npm install x"))
+	// Claude Code's own commit recipe: a quoted heredoc read by cat is text.
+	free(bash("git commit -m \"$(cat <<'EOF'\nAdd the toggle\n\nCo-Authored-By: x\nEOF\n)\""))
+	asks("network")(bash("git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\" && curl https://x"))
+	asks("network")(bash("git commit -m \"$(cat <<EOF\n$(curl x)\nEOF\n)\""))
 
 	for _, r := range rows {
 		kind, ask := classify(r.tool, json.RawMessage(r.input), wt, atBase)
