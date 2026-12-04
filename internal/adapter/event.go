@@ -161,6 +161,14 @@ type PermissionRequest struct {
 
 	// Input is the call being authorised, verbatim.
 	Input json.RawMessage `json:"input,omitempty"`
+
+	// Kind is why a live session asks: install, network, push, delete or
+	// outside (a write outside the worktree). Empty from other sessions.
+	Kind string `json:"ask_kind,omitempty"`
+
+	// Withdrawn reports that the agent took back a request still open — an
+	// interrupt landed while it waited. Nothing answers it; it is closed.
+	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
 // PermissionResponse answers a [PermissionRequest] through [Session.Respond].

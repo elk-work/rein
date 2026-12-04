@@ -5,6 +5,7 @@ package claude
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -34,7 +35,8 @@ func liveResult(text string) string {
 // with $n the message's number from 1 and $line the line itself; empty means
 // "answer the turn at once". An interrupt request ends the turn as claude
 // does, and the process stays.
-func liveStub(t *testing.T, onUser string) string {
+// extra are more case branches, matched before the stock ones.
+func liveStub(t *testing.T, onUser string, extra ...string) string {
 	t.Helper()
 	if onUser == "" {
 		onUser = `echo '` + liveResult("turn '$n'") + `'`
@@ -44,6 +46,7 @@ func liveStub(t *testing.T, onUser string) string {
 		"n=0\n" +
 		"while IFS= read -r line; do\n" +
 		"  case \"$line\" in\n" +
+		strings.Join(extra, "\n") + "\n" +
 		"    *'\"subtype\":\"interrupt\"'*)\n" +
 		"      echo '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"x\",\"response\":{\"still_queued\":[]}}}'\n" +
 		"      echo '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"stop_reason\":\"tool_use\",\"terminal_reason\":\"aborted_tools\",\"session_id\":\"live-1\"}' ;;\n" +
@@ -160,9 +163,9 @@ func TestNonLiveSessionStillClosesAtResult(t *testing.T) {
 func TestLiveIdleClockOnlyRunsInATurn(t *testing.T) {
 	// Turn 2 never answers.
 	s := startLive(t, liveStub(t, `[ "$n" = 1 ] && echo '`+liveResult("turn '$n'")+`'`),
-		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: 50 * time.Millisecond}})
+		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: 200 * time.Millisecond}})
 	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
-	if !quietFor(s, 300*time.Millisecond) {
+	if !quietFor(s, 600*time.Millisecond) {
 		t.Fatal("an idle session between turns was killed")
 	}
 	if err := s.Send(context.Background(), "second"); err != nil {
@@ -317,5 +320,175 @@ func TestLimitTurnEndCarriesResetTime(t *testing.T) {
 	}
 	if ev.TurnEnd.Stopped {
 		t.Error("a limit turn read as a stop")
+	}
+}
+
+// ---- asks (D1: ASK-A over --permission-prompt-tool stdio)
+
+func canUse(id, command string) string {
+	return `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"` + command + `"},"tool_use_id":"tu-` + id + `"}}`
+}
+
+// onResponse is a case branch run for every control_response Rein writes,
+// after logging it to log.
+func onResponse(log, then string) string {
+	return "    *'\"type\":\"control_response\"'*)\n      echo \"$line\" >> " + log + "\n      " + then + " ;;"
+}
+
+func readLog(t *testing.T, path string) string {
+	t.Helper()
+	b, _ := os.ReadFile(path)
+	return string(b)
+}
+
+// The flags the V2 spike found: `--permission-prompts host` alone auto-denies
+// every call, and asks arrive only with the Agent SDK's hidden
+// `--permission-prompt-tool stdio`. A CLI upgrade that drops it fails here
+// first, not in a builder's session.
+func TestBuildArgvAsksOverStdio(t *testing.T) {
+	args := liveArgs(t, adapter.RunSpec{SessionID: "s", Prompt: "go"})
+	for _, want := range [][]string{{"--permission-mode", "manual"}, {"--permission-prompt-tool", "stdio"}} {
+		if !containsSeq(args, want) {
+			t.Errorf("argv missing %v: %v", want, args)
+		}
+	}
+	if slices.Contains(args, "bypassPermissions") {
+		t.Errorf("a live session bypasses permissions: %v", args)
+	}
+}
+
+func TestFreeToolNeverAsks(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "responses")
+	s := startLive(t, liveStub(t, `echo '`+canUse("r1", "npm test")+`'`,
+		onResponse(log, `echo '`+liveResult("done")+`'`)), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd, adapter.EventPermissionRequest)
+	if ev.Kind != adapter.EventTurnEnd {
+		t.Fatalf("npm test asked: %+v", ev.Permission)
+	}
+	got := readLog(t, log)
+	if !strings.Contains(got, `"request_id":"r1"`) || !strings.Contains(got, `"behavior":"allow"`) ||
+		!strings.Contains(got, `"updatedInput":{"command":"npm test"}`) {
+		t.Errorf("response = %s", got)
+	}
+}
+
+func TestAskWaitsForRespond(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "responses")
+	s := startLive(t, liveStub(t, `echo '`+canUse("r'$n'", "npm install x")+`'`,
+		onResponse(log, `echo '`+liveResult("done")+`'`)), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest)
+	p := ev.Permission
+	if p.ID != "r1" || p.Kind != "install" || p.Summary != "npm install x" || p.Tool != "Bash" {
+		t.Fatalf("request = %+v", p)
+	}
+	if !quietFor(s, 200*time.Millisecond) || readLog(t, log) != "" {
+		t.Fatal("the ask did not wait for an answer")
+	}
+	if err := s.Respond(context.Background(), adapter.PermissionResponse{ID: "r1", Allow: true}); err != nil {
+		t.Fatalf("Respond: %v", err)
+	}
+	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if got := readLog(t, log); !strings.Contains(got, `"behavior":"allow"`) || !strings.Contains(got, `"updatedInput":{"command":"npm install x"}`) {
+		t.Errorf("allow response = %s", got)
+	}
+
+	_ = s.Send(context.Background(), "again")
+	nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest)
+	if err := s.Respond(context.Background(), adapter.PermissionResponse{ID: "r1"}); err == nil {
+		t.Error("an answer to a request that is not open was taken")
+	}
+	_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: "r2", Allow: false, Reason: "Not now"})
+	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if got := readLog(t, log); !strings.Contains(got, `"behavior":"deny","message":"Not now"`) {
+		t.Errorf("deny response = %s", got)
+	}
+}
+
+// The CLI asks parallel calls one at a time, the next only after the
+// previous answer; Rein forwards them in that order.
+func TestParallelAsksAreSerialised(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "responses")
+	next := `k=$((k+1)); if [ "$k" -lt 3 ]; then echo '` + canUse("r'$((k+1))'", "curl https://x") + `'; else echo '` + liveResult("done") + `'; fi`
+	s := startLive(t, liveStub(t, `k=0; echo '`+canUse("r1", "curl https://x")+`'`, onResponse(log, next)), adapter.RunSpec{})
+	for i, allow := range []bool{true, false, false} {
+		ev := nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest)
+		if want := "r" + strconv.Itoa(i+1); ev.Permission.ID != want {
+			t.Fatalf("request %d = %s, want %s", i+1, ev.Permission.ID, want)
+		}
+		if !quietFor(s, 100*time.Millisecond) {
+			t.Fatal("the session ended")
+		}
+		_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: ev.Permission.ID, Allow: allow, Reason: "Not now"})
+	}
+	nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if got := strings.Count(readLog(t, log), "control_response"); got != 3 {
+		t.Errorf("responses written = %d, want 3", got)
+	}
+}
+
+func TestOpenAskPausesWatchdogs(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "responses")
+	// After the answer the turn goes silent, so the clocks must kill it.
+	s := startLive(t, liveStub(t, `echo '`+canUse("r1", "npm install x")+`'`, onResponse(log, ":")),
+		adapter.RunSpec{Timeouts: adapter.Timeouts{Idle: 400 * time.Millisecond, Total: 400 * time.Millisecond}})
+	nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest)
+	if !quietFor(s, 1200*time.Millisecond) {
+		t.Fatal("a turn waiting on the builder was killed")
+	}
+	_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: "r1", Allow: true})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventError, adapter.EventDone)
+	if ev.Result == nil || ev.Result.Status != adapter.StatusTimedOut {
+		t.Fatalf("after the answer the silent turn ended %s %+v, want timed out", ev.Kind, ev.Result)
+	}
+}
+
+// An interrupt during an open ask: the CLI withdraws it with
+// control_cancel_request, and Rein says so, so the build closes the ask.
+func TestInterruptWithdrawsOpenAsk(t *testing.T) {
+	cancel := "    *'\"subtype\":\"interrupt\"'*)\n" +
+		"      echo '{\"type\":\"control_cancel_request\",\"request_id\":\"r1\"}'\n" +
+		"      echo '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"terminal_reason\":\"aborted_tools\",\"session_id\":\"live-1\"}' ;;"
+	s := startLive(t, liveStub(t, `echo '`+canUse("r1", "npm install x")+`'`, cancel), adapter.RunSpec{})
+	nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest)
+	if err := s.StopTurn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest)
+	if ev.Permission.ID != "r1" || !ev.Permission.Withdrawn {
+		t.Fatalf("after the cancel: %+v, want r1 withdrawn", ev.Permission)
+	}
+	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd); !ev.TurnEnd.Stopped {
+		t.Errorf("turn end = %+v", ev.TurnEnd)
+	}
+	if err := s.Respond(context.Background(), adapter.PermissionResponse{ID: "r1", Allow: true}); err == nil {
+		t.Error("an answer to a withdrawn ask was taken")
+	}
+}
+
+// A delete asks only for what was tracked at the build's base commit.
+func TestDeleteAsksOnlyForWhatExistedBeforeTheBuild(t *testing.T) {
+	wt := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(wt, "old.txt"), []byte("x"), 0o600)
+	for _, args := range [][]string{{"add", "old.txt"}, {"-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "y"}} {
+		if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	base, _ := exec.Command("git", "-C", wt, "rev-parse", "HEAD").Output()
+	log := filepath.Join(t.TempDir(), "responses")
+	s := startLive(t, liveStub(t, `if [ "$n" = 1 ]; then echo '`+canUse("r1", "rm new.txt")+`'; else echo '`+canUse("r2", "rm old.txt")+`'; fi`,
+		onResponse(log, `echo '`+liveResult("done")+`'`)),
+		adapter.RunSpec{WorktreeDir: wt, BaseSHA: strings.TrimSpace(string(base))})
+	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd, adapter.EventPermissionRequest); ev.Kind != adapter.EventTurnEnd {
+		t.Fatal("deleting a file the build made asked")
+	}
+	_ = s.Send(context.Background(), "two")
+	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd, adapter.EventPermissionRequest); ev.Kind != adapter.EventPermissionRequest || ev.Permission.Kind != "delete" {
+		t.Fatalf("deleting a file from before the build: %s %+v", ev.Kind, ev.Permission)
 	}
 }

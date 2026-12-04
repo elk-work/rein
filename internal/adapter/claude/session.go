@@ -98,6 +98,18 @@ type Session struct {
 	stopRequested atomic.Bool
 	stopSeq       atomic.Int64
 
+	// A live session's open ask (asks.go): the request Claude Code is
+	// waiting on, and the call it would run. askOpen pauses the turn's
+	// clocks; askSince is when it opened, an awake reading.
+	askMu    sync.Mutex
+	askID    string
+	askInput json.RawMessage
+	askOpen  atomic.Bool
+	askSince atomic.Int64
+	// atBase answers the ask policy's "was this tracked at the base commit?"
+	// It is built once, on the stream goroutine, which is its only reader.
+	atBase func(string) bool
+
 	emitMu     sync.Mutex
 	seq        uint64
 	emitClosed bool
@@ -187,13 +199,15 @@ func (s *Session) Send(ctx context.Context, input string) error {
 
 // Respond implements [adapter.Session].
 //
-// Always [adapter.ErrNotSupported]: the manifest declares approvals partial,
-// and the contract says an adapter that does not declare it yes must refuse
-// here. Claude Code 2.1.251 gives a headless caller no way to answer a
-// permission prompt — see the manifest note.
+// A live session answers its open ask (asks.go). Anything else is
+// [adapter.ErrNotSupported]: the manifest declares approvals partial, and a
+// run session's `claude -p` auto-denies — see the manifest note.
 func (s *Session) Respond(ctx context.Context, resp adapter.PermissionResponse) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.spec.Live {
+		return s.answerAsk(resp)
 	}
 	return fmt.Errorf("%w: claude declares approvals=partial; `claude -p` auto-denies "+
 		"a permission request and offers no channel to answer one", adapter.ErrNotSupported)
@@ -412,6 +426,9 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 	authChecked := false
 	for scanner.Scan() {
 		s.markActivity()
+		if s.spec.Live && s.handleControl(scanner.Bytes()) {
+			continue
+		}
 		evs, res, _ := s.dec.decode([]byte(s.redact(scanner.Text())))
 		s.trackRequest(scanner.Bytes())
 
@@ -796,6 +813,8 @@ func (s *Session) watchLive(now int64, startup, idle, total time.Duration) bool 
 	case first != 0 && !s.initSeen.Load() && since(now, first) > startup:
 		s.timeout(fmt.Sprintf("no session start within %s", startup))
 		return true
+	case s.askOpen.Load():
+		// Waiting on the builder is not the agent being slow.
 	case inTurn && total > 0 && since(now, s.turnStarted.Load()) > total:
 		s.timeout(fmt.Sprintf("a turn exceeded its budget of %s", total))
 		return true
