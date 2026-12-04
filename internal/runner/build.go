@@ -16,6 +16,7 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/elk"
+	"github.com/elk-work/rein/internal/power"
 	"github.com/elk-work/rein/internal/secretenv"
 	"github.com/elk-work/rein/internal/worktree"
 )
@@ -46,6 +47,20 @@ import (
 // that answers at once (or a fake) is not hammered.
 var buildInboxFloor = time.Second
 
+// A goal's caps: the runtime's own goal mode checks the goal every time the
+// agent tries to stop, and Rein stops it after this many checks, or after
+// this much turn time on the awake clock with no end, whichever comes first.
+const (
+	GoalCheckCap = 25
+	GoalTimeCap  = 2 * time.Hour
+)
+
+// buildTick is a build's periodic tick: the goal's time cap.
+var buildTick = 30 * time.Second
+
+// buildClock is what a goal's turn time is measured on.
+var buildClock power.Clock = power.System
+
 // buildRecord is what survives a restart.
 type buildRecord struct {
 	RunID   string `json:"run_id"`
@@ -73,6 +88,11 @@ type buildRecord struct {
 	// FirstPrompt is the build's work order, the first message of any
 	// session started from scratch.
 	FirstPrompt string `json:"first_prompt,omitempty"`
+	// GoalRev is the goal revision this Mac last took; Goal is the goal it
+	// is working toward, "" for none; GoalChecks counts that goal's checks.
+	GoalRev    int    `json:"goal_rev,omitempty"`
+	Goal       string `json:"goal,omitempty"`
+	GoalChecks int    `json:"goal_checks,omitempty"`
 }
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
@@ -305,7 +325,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
-			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text}
+			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev}
+		// A goal set before a new build's first claim is taken from the
+		// inbox like any other. A build that already had a session (a
+		// Continue) keeps its old goal where it was, met or stopped: the
+		// claim cannot say which, and Keep going sets it again.
+		if wo.Build.Goal != "" && wo.Build.SessionID == "" && rec.GoalRev > 0 {
+			rec.GoalRev--
+		}
 	}
 	qr.saveBuild(rec)
 
@@ -343,7 +370,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer stopPoll()
 	var askStep atomic.Int64 // what the next poll passes as ask_step
-	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, &askStep, inbox)
+	var goalRev atomic.Int64 // and as goal_rev
+	goalRev.Store(int64(rec.GoalRev))
+	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, &askStep, &goalRev, inbox)
+	setGoalState := func(state string) {
+		if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, GoalState: state}); err != nil {
+			qr.logf("build %s: update_build goal_state: %v", runID, err)
+		}
+	}
 
 	var (
 		sess   adapter.Session
@@ -360,6 +394,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// autoResumed is whether a session that ended on its own has been
 		// resumed since the builder last wrote: once, never in a loop.
 		autoResumed bool
+		// pendingGoal is a goal that came while a turn ran: it starts when
+		// that turn ends.
+		pendingGoal string
+		// capSentence is the next turn end's body, once a cap has stopped
+		// the goal.
+		capSentence string
+		// goalBusy is the goal's turn time so far, on the awake clock.
+		goalBusy  time.Duration
+		lastAwake = buildClock.Awake()
 	)
 	// A turn holds a slot and keeps the Mac awake, except while it waits on
 	// the builder's answer to an ask: then it holds neither.
@@ -561,8 +604,61 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
 			rec.InTurn = false
 		}
+		if rec.Goal != "" {
+			// A goal across a restart is not measured: it stops, and Keep
+			// going sets it again.
+			rec.Goal = ""
+			setGoalState("stopped")
+		}
 		qr.saveBuild(rec)
 	}
+
+	// startGoal gives the session the goal, in a turn of its own.
+	startGoal := func(text string) {
+		gs, ok := sess.(adapter.GoalSetter)
+		switch {
+		case sess == nil:
+			post(elk.Progress{Kind: elk.ProgressStep, Body: "The session isn't running. Send a message, then set the goal again."})
+			setGoalState("stopped")
+		case !ok:
+			post(elk.Progress{Kind: elk.ProgressStep, Body: "Goals aren't available for this agent yet."})
+			setGoalState("stopped")
+		case beginTurn():
+			if err := gs.SetGoal(ctx, text); err != nil {
+				qr.logf("build %s: setting the goal: %v", runID, err)
+				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The goal couldn't be set."})
+				setGoalState("stopped")
+				endTurn()
+				return
+			}
+			rec.Goal, rec.GoalChecks, goalBusy = text, 0, 0
+			setGoalState("working")
+		}
+		qr.saveBuild(rec)
+	}
+	// clearGoal ends the goal in the session; a running turn stops with it.
+	clearGoal := func() {
+		if gs, ok := sess.(adapter.GoalSetter); ok {
+			if err := gs.ClearGoal(ctx); err != nil {
+				qr.logf("build %s: clearing the goal: %v", runID, err)
+			}
+		}
+	}
+	// capGoal stops a goal at a cap: the session's goal goes, and the turn's
+	// end says why.
+	capGoal := func(sentence string) {
+		rec.Goal = ""
+		qr.saveBuild(rec)
+		setGoalState("stopped")
+		capSentence = sentence
+		clearGoal()
+		if !turn {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: capSentence})
+			capSentence = ""
+		}
+	}
+	tick := time.NewTicker(buildTick)
+	defer tick.Stop()
 
 	for !over {
 		// A message Elk handed back on a report's reply rather than on
@@ -575,6 +671,17 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		case <-ctx.Done():
 			// Shutting down: the build carries on at the next start.
 			return nil
+
+		case <-tick.C:
+			now := buildClock.Awake()
+			if rec.Goal != "" && turn && hold != nil {
+				// Turn time only: not while an ask waits on the builder.
+				if goalBusy += now - lastAwake; goalBusy >= GoalTimeCap {
+					capGoal("Stopped after 2 hours on the goal.")
+				}
+			}
+			lastAwake = now
+
 		case <-qr.r.upgradeStarted:
 			// A newer Rein takes over, and does not wait on a builder who
 			// may never answer: the ask is retracted and the turn stopped,
@@ -614,6 +721,23 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					}
 				}
 				closeAsk()
+			}
+			if g := in.Goal; g != nil && g.Rev > rec.GoalRev {
+				rec.GoalRev = g.Rev
+				goalRev.Store(int64(g.Rev))
+				switch {
+				case g.Text == "":
+					pendingGoal = ""
+					if rec.Goal != "" {
+						rec.Goal = ""
+						clearGoal()
+					}
+					qr.saveBuild(rec)
+				case turn:
+					pendingGoal = g.Text
+				default:
+					startGoal(g.Text)
+				}
 			}
 			if in.StopTurn && turn && sess != nil {
 				if s, ok := sess.(adapter.TurnStopper); ok {
@@ -660,6 +784,16 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					body = "Edited `" + p + "`"
 				}
 				post(elk.Progress{Kind: elk.ProgressTool, Body: body})
+			case adapter.EventGoalCheck:
+				if ev.GoalCheck == nil || rec.Goal == "" {
+					break // after a cap or a clear
+				}
+				rec.GoalChecks++
+				qr.saveBuild(rec)
+				post(elk.Progress{Kind: elk.ProgressGoalCheck, Body: clip(qr.redactString(ev.GoalCheck.Note), 500)})
+				if rec.GoalChecks >= GoalCheckCap {
+					capGoal(fmt.Sprintf("Stopped after %d checks on the goal.", GoalCheckCap))
+				}
 			case adapter.EventUsage:
 				if u := ev.Usage; u != nil {
 					pending.Add(elk.Usage{CostUSD: u.CostUSD, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
@@ -701,12 +835,32 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					// No resume until the builder says Try again.
 					body = "Your Claude Code limit resets at " + te.LimitUntil.Local().Format("3:04 PM") + "."
 				}
+				switch {
+				case capSentence != "":
+					body, capSentence = capSentence, ""
+				case rec.Goal != "" && te.Goal == "met":
+					body, rec.Goal = "Goal met", ""
+					setGoalState("met")
+				case rec.Goal != "":
+					// Still set (a Stop, a limit) or never taken: stopped in
+					// Elk, and cleared here so the next message does not
+					// quietly pick it up again.
+					rec.Goal = ""
+					setGoalState("stopped")
+					if te.Goal == "open" {
+						clearGoal()
+					}
+				}
 				qr.relayChanges(ctx, runID, wt)
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 				if !te.LimitUntil.IsZero() {
 					trouble("limit", te.LimitUntil)
 				}
 				endTurn()
+				if g := pendingGoal; g != "" {
+					pendingGoal = ""
+					startGoal(g)
+				}
 			case adapter.EventDone, adapter.EventError:
 				sess, events = nil, nil
 				if askID != "" {
@@ -808,11 +962,11 @@ func sameFolder(a, b string) bool {
 // so the answer can wait up to one poll (about 25 seconds). Cancelling the
 // poll would risk a comment Elk hands out as it is cancelled; the fix is Elk
 // ending a poll when the run's holder posts an ask.
-func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep *atomic.Int64, news chan<- elk.Inbox) {
+func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep, goalRev *atomic.Int64, news chan<- elk.Inbox) {
 	fails := 0
 	for ctx.Err() == nil {
 		start := time.Now()
-		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()))
+		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()), int(goalRev.Load()))
 		pause := time.Until(start.Add(buildInboxFloor))
 		if err != nil {
 			if ctx.Err() == nil && (fails == 0 || !elk.IsUnknownTool(err)) {
@@ -823,7 +977,8 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor 
 		} else {
 			fails = 0
 			cursor = in.Cursor
-			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil {
+			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil ||
+				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) {
 				select {
 				case news <- *in:
 				case <-ctx.Done():

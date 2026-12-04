@@ -314,6 +314,17 @@ type TurnStopper interface {
 	StopTurn(ctx context.Context) error
 }
 
+// GoalSetter is a live session that can pursue a goal by itself, across
+// turns, with the runtime's own goal mode: it keeps working, checks the goal
+// whenever it tries to stop, and reports each check ([EventGoalCheck]) until
+// the goal is met. A runtime without one does not implement it.
+type GoalSetter interface {
+	// SetGoal starts working toward goal, stopping a running turn first.
+	SetGoal(ctx context.Context, goal string) error
+	// ClearGoal stops a running turn and removes the goal.
+	ClearGoal(ctx context.Context) error
+}
+
 // RunPreparer is implemented by an adapter whose work order names something
 // the run loop must honour before anything exists on disk — today the check
 // adapter, whose packet names the exact commit a workflow job runs at.

@@ -120,6 +120,10 @@ type Session struct {
 	// It is built once, on the stream goroutine, which is its only reader.
 	atBase func(string) bool
 
+	// The goal (goal.go).
+	goalMu sync.Mutex
+	gs     goalState
+
 	emitMu     sync.Mutex
 	seq        uint64
 	emitClosed bool
@@ -438,7 +442,7 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 	authChecked := false
 	for scanner.Scan() {
 		s.markActivity()
-		if s.spec.Live && s.handleControl(scanner.Bytes()) {
+		if s.spec.Live && (s.handleControl(scanner.Bytes()) || s.goalStreamLine(scanner.Bytes())) {
 			continue
 		}
 		evs, res, _ := s.dec.decode([]byte(s.redact(scanner.Text())))
@@ -509,7 +513,7 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 			}
 			if res != nil && !s.dec.emptyTurn {
 				last = res
-				s.endTurn(res)
+				s.turnOver(res)
 			}
 			continue
 		}
@@ -589,8 +593,9 @@ func (s *Session) runAttempt(stdout io.ReadCloser) adapter.Event {
 	return s.terminalEvent(result, scanErr, waitErr)
 }
 
-// endTurn reports a live session's turn as over.
-func (s *Session) endTurn(res *adapter.Result) {
+// turnEnd is how a live session's turn ended, read at its result (turnOver
+// sends it).
+func (s *Session) turnEnd(res *adapter.Result) *adapter.TurnEnd {
 	te := &adapter.TurnEnd{Text: res.Summary}
 	te.Stopped = s.stopRequested.Swap(false) || s.dec.aborted
 	if res.Status != adapter.StatusSucceeded {
@@ -598,8 +603,7 @@ func (s *Session) endTurn(res *adapter.Result) {
 			te.LimitUntil = rl.ExhaustedUntil
 		}
 	}
-	s.inTurn.Store(false)
-	s.emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: te, Text: res.Summary})
+	return te
 }
 
 // StopTurn implements [adapter.TurnStopper] for a live session: Claude

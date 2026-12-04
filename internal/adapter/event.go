@@ -50,6 +50,11 @@ const (
 	// terminal.
 	EventTurnEnd EventKind = "turn_end"
 
+	// EventGoalCheck — the runtime's own goal evaluator checked a live
+	// session's goal ([GoalSetter]) and found it not yet met. [Event.GoalCheck]
+	// is set. Not terminal.
+	EventGoalCheck EventKind = "goal_check"
+
 	// EventDone — the session finished. [Event.Result] is set. The last event
 	// before the channel closes.
 	EventDone EventKind = "done"
@@ -97,6 +102,9 @@ type Event struct {
 	// TurnEnd is set on [EventTurnEnd].
 	TurnEnd *TurnEnd `json:"turn_end,omitempty"`
 
+	// GoalCheck is set on [EventGoalCheck].
+	GoalCheck *GoalCheck `json:"goal_check,omitempty"`
+
 	// Err is set on [EventError].
 	Err error `json:"-"`
 
@@ -139,6 +147,16 @@ type TurnEnd struct {
 	LimitUntil time.Time `json:"limit_until,omitempty"`
 	// Text is the turn's own closing words, the vendor's result text.
 	Text string `json:"text,omitempty"`
+	// Goal is the session's goal as the turn ended: "" when none was set
+	// (or it was cleared), "met", or "open" (still set: the turn was
+	// stopped, or ended for another reason).
+	Goal string `json:"goal,omitempty"`
+}
+
+// GoalCheck is one check of a goal that is not yet met.
+type GoalCheck struct {
+	// Note is the evaluator's reason, in its own words.
+	Note string `json:"note"`
 }
 
 // ToolUse is one tool call.

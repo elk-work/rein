@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
@@ -340,7 +341,12 @@ type Session struct {
 	inject chan adapter.Event
 	end    chan error
 
+	// turning is true from a message taken to the turn end it emits.
+	turning atomic.Bool
+
 	mu          sync.Mutex
+	goals       []string
+	clears      int
 	stops       int
 	sent        []string
 	responses   []adapter.PermissionResponse
@@ -392,6 +398,54 @@ func (s *Session) StopTurn(ctx context.Context) error {
 	return s.Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Stopped: true, Text: "Stopped"}})
 }
 
+// SetGoal implements [adapter.GoalSetter]: it records the goal and takes
+// "/goal <goal>" as a message, so a test's Turn scripts the goal's turn.
+func (s *Session) SetGoal(ctx context.Context, goal string) error {
+	s.mu.Lock()
+	s.goals = append(s.goals, goal)
+	s.mu.Unlock()
+	if s.inputs == nil {
+		return fmt.Errorf("%w: not a live session", adapter.ErrNotSupported)
+	}
+	select {
+	case s.inputs <- "/goal " + goal:
+		return nil
+	case <-s.done:
+		return adapter.ErrSessionClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ClearGoal implements [adapter.GoalSetter]: it counts the clear and, as a
+// real session does, stops a running turn.
+func (s *Session) ClearGoal(context.Context) error {
+	s.mu.Lock()
+	s.clears++
+	s.mu.Unlock()
+	if s.turning.Load() {
+		// Not inline: the caller may be the reader the session is blocked on.
+		go func() {
+			_ = s.Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Stopped: true, Text: "Stopped"}})
+		}()
+	}
+	return nil
+}
+
+// Goals are the goals set, and Clears counts the clears.
+func (s *Session) Goals() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.goals...)
+}
+
+// Clears counts the [Session.ClearGoal] calls.
+func (s *Session) Clears() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.clears
+}
+
 // StopTurns counts the [Session.StopTurn] calls.
 func (s *Session) StopTurns() int {
 	s.mu.Lock()
@@ -425,6 +479,9 @@ func (s *Session) live(turn func(string) []adapter.Event) {
 	defer close(s.events)
 	var seq uint64
 	emit := func(ev adapter.Event) {
+		if ev.Kind == adapter.EventTurnEnd {
+			s.turning.Store(false)
+		}
 		seq++
 		ev.Seq = seq
 		if ev.At.IsZero() {
@@ -436,6 +493,7 @@ func (s *Session) live(turn func(string) []adapter.Event) {
 		}
 	}
 	take := func(input string) {
+		s.turning.Store(true)
 		evs := []adapter.Event{{Kind: adapter.EventText, Text: "on it: " + input},
 			{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}}
 		if turn != nil {
