@@ -22,7 +22,7 @@ import (
 // process working inside the build's folder, lowest port first.
 
 func TestListeningPortsParsesLsof(t *testing.T) {
-	out := "p501\nf12\nn*:5173\np502\nf8\nn127.0.0.1:3000\nf9\nn[::1]:24678\nf10\nn*:5173\np999\nf3\nn127.0.0.1:80\n"
+	out := "p501\nf12\nn*:5173\np502\nf8\nn127.0.0.1:3000\nf9\nn[::1]:24678\nf10\nn*:5173\np999\nf3\nn127.0.0.1:80\np501\nf4\nn192.168.1.5:9000\n"
 	got := parseListening(out, map[int]bool{501: true, 502: true})
 	want := []listener{{502, "127.0.0.1", 3000}, {501, "*", 5173}, {502, "*", 5173}, {502, "[::1]", 24678}}
 	if !reflect.DeepEqual(got, want) {

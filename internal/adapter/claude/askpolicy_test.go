@@ -130,7 +130,9 @@ func TestClassify(t *testing.T) {
 		"mv README.md /tmp/x", "cp README.md /Users/someone/.zshrc", "mkdir /tmp/x", "echo x > /etc/y",
 		"echo x > ../escape.txt", "cd src && echo x > ../../escape.txt", "npm test 2> /tmp/err.txt",
 		"npm test &> /tmp/out", "echo x >> ~/.zshrc", "echo x > $HOME/x", "echo x | tee /tmp/x",
-		"echo x > .claude/settings.json", "echo x > *.txt"} {
+		"echo x > .claude/settings.json", "echo x > *.txt", "echo hi >ok>/Users/x/.zshrc",
+		"echo hi > ok>/etc/y", "echo hi >ok>>/tmp/x", "echo hi 2>ok>/tmp/x", "echo x > .git/hooks/pre-commit",
+		"echo x >> .git/config", "touch .git/hooks/post-checkout", "tee .git/info/exclude"} {
 		asks("outside")("Bash", bashInput(c))
 	}
 	checkRows(t, wt, baseFiles, rows)

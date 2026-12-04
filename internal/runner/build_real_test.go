@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -68,6 +69,7 @@ func startServer(t *testing.T, dir string) (cmd *exec.Cmd, done <-chan struct{})
 	_ = ln.Close()
 	cmd = exec.Command("python3", "-m", "http.server", strings.TrimPrefix(addr, "127.0.0.1:"), "--bind", "127.0.0.1")
 	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no terminal, as an agent's server
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

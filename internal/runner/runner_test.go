@@ -109,7 +109,7 @@ func (f *fakeWorktrees) Remove(_ context.Context, wt *worktree.Worktree) error {
 	return nil
 }
 
-func (f *fakeWorktrees) StopProcessesIn(_ context.Context, dir string) []string {
+func (f *fakeWorktrees) StopProcessesIn(_ context.Context, dir string, _ time.Time) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopped = append(f.stopped, dir)

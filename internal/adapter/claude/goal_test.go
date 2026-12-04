@@ -328,3 +328,20 @@ func TestGoalLoopCommitsWithoutAnAsk(t *testing.T) {
 		t.Errorf("allowed %d steps, want 2:\n%s", n, blob)
 	}
 }
+
+// A resumed session may hold a goal its last process set, unknown here:
+// ClearGoal clears it anyway, and the reply is never relayed.
+func TestClearGoalOnAResumedSessionClearsAnyway(t *testing.T) {
+	bin, log := goalStub(t, "Goal set: "+testGoal, metGoal, probeMet)
+	s := startGoal(t, bin)
+	if err := s.ClearGoal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyTrue(t, func() bool {
+		got := written(t, log)
+		return len(got) == 2 && got[1] == "/goal clear"
+	}, func() string { return strings.Join(written(t, log), " | ") })
+	if !quietTurns(s, 300*time.Millisecond) {
+		t.Error("the clear's reply was relayed")
+	}
+}

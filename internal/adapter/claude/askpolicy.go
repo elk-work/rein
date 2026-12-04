@@ -113,10 +113,17 @@ func (p *askPolicy) write(cwd, f string) string {
 		return askOutside
 	}
 	rel, in := p.inside(cwd, f)
-	if !in || isClaudeSettings(rel) {
+	if !in || guarded(rel) {
 		return askOutside
 	}
 	return ""
+}
+
+// guarded are the worktree's own files that decide what runs unasked:
+// Claude Code's settings, and git's records (hooks, config).
+func guarded(rel string) bool {
+	r := foldCase(rel)
+	return isClaudeSettings(rel) || r == ".git" || strings.HasPrefix(r, ".git/")
 }
 
 func isClaudeSettings(rel string) bool {
@@ -349,6 +356,12 @@ func (p *askPolicy) redirects(words []string, cwd string) (rest []string, kind s
 			i++
 			target = words[i]
 		}
+		if strings.ContainsAny(target, "<>&|") {
+			// Chained redirects in one word (`>ok>/Users/x/.zshrc`): which
+			// file each writes is not read here, so it asks.
+			kind = rankier(kind, askOutside)
+			continue
+		}
 		if m[2][0] == '<' || nullDevices[target] {
 			continue
 		}
@@ -545,7 +558,7 @@ func (p *askPolicy) allInside(args []string, cwd string) string {
 		if !ok || strings.ContainsAny(a, "*?[{~$") {
 			return askOutside
 		}
-		if rel, in := p.inside(cwd, a); !in || isClaudeSettings(rel) {
+		if rel, in := p.inside(cwd, a); !in || guarded(rel) {
 			return askOutside
 		}
 	}

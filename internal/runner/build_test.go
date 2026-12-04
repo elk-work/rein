@@ -1300,3 +1300,22 @@ func TestShipFromARecordKnowsItsTask(t *testing.T) {
 		t.Errorf("ship = %q", ship.calls[0])
 	}
 }
+
+// A goal in the record when the build resumes is stopped, and cleared in the
+// resumed session before anything else, which may still hold it.
+func TestResumeClearsAStaleGoal(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	writeRecord(t, h, filepath.Join(t.TempDir(), "wt"))
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	_ = os.WriteFile(path, []byte(strings.Replace(string(blob), `"queue"`, `"goal":"tests pass","goal_rev":3,"queue"`, 1)), 0o600)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the clear", func() bool { return s.Clears() == 1 })
+	waitFor(t, "stopped", func() bool { return slices.Contains(h.goalStates(), "stopped") })
+	if len(s.Sent()) != 0 {
+		t.Errorf("something reached the session before the clear: %q", s.Sent())
+	}
+}

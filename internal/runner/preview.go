@@ -66,6 +66,10 @@ type listener struct {
 	port int
 }
 
+// loopbackHosts are the listening addresses a Preview may load: loopback,
+// or every address.
+var loopbackHosts = map[string]bool{"127.0.0.1": true, "[::1]": true, "*": true}
+
 // listeningOn is what pids listen on, by port.
 func listeningOn(ctx context.Context, pids map[int]bool) ([]listener, error) {
 	if len(pids) == 0 {
@@ -100,8 +104,8 @@ func parseListening(out string, pids map[int]bool) []listener {
 		case strings.HasPrefix(line, "n") && pids[pid]:
 			i := strings.LastIndexByte(line, ':')
 			p, err := strconv.Atoi(line[i+1:])
-			if i <= 1 || err != nil || p <= 0 {
-				continue
+			if i <= 1 || err != nil || p <= 0 || !loopbackHosts[line[1:i]] {
+				continue // a server on another address is not shown on this Mac
 			}
 			l := listener{pid: pid, host: line[1:i], port: p}
 			if !slices.Contains(ls, l) {

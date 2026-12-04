@@ -353,7 +353,7 @@ type WorktreeManager interface {
 	Remove(ctx context.Context, wt *worktree.Worktree) error
 	// StopProcessesIn stops everything still working in a build's folder
 	// before it is removed, and says what it stopped.
-	StopProcessesIn(ctx context.Context, dir string) []string
+	StopProcessesIn(ctx context.Context, dir string, since time.Time) []string
 }
 
 // Runner serves one or more queues.

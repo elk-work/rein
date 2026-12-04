@@ -91,15 +91,19 @@ func (m *Manager) stopBuildDaemons(dir string) []string {
 // before they are killed.
 const processStopGrace = 5 * time.Second
 
-// StopProcessesIn stops every process of the user Rein runs as whose working
-// directory is inside dir, except Rein itself: SIGTERM, up to five seconds,
-// then SIGKILL. It returns what it stopped, as "<pid> <command>", for the log.
+// StopProcessesIn stops the processes the build started in dir: those of the
+// user Rein runs as, with no controlling terminal, started at or after since
+// (the build's start), except Rein itself. SIGTERM, up to five seconds, then
+// SIGKILL. It returns what it stopped, as "<pid> <command>", for the log.
+// The person's own (a shell, an editor, a server they ran from a terminal, or
+// anything there before the build) is left, and then so is the folder:
+// [Manager.Remove] refuses while anything works there.
 //
 // It is for a build's end (Drop, or its pull request merged), whose folder is
 // going and whose dev server, started by the agent, would otherwise hold it
 // for ever: [Manager.Remove] refuses while anything works there. A run's reap
 // never calls it; there, what is still working is work.
-func (m *Manager) StopProcessesIn(_ context.Context, dir string) []string {
+func (m *Manager) StopProcessesIn(_ context.Context, dir string, since time.Time) []string {
 	probe := m.LiveProcesses
 	if probe == nil {
 		probe = ProcessesIn
@@ -120,6 +124,11 @@ func (m *Manager) StopProcessesIn(_ context.Context, dir string) []string {
 			continue
 		}
 		if mine, _, err := processOwnerAndCommand(pid); err != nil || !mine {
+			continue
+		}
+		tty, started, err := processTTYAndStart(pid)
+		if err != nil || tty || since.IsZero() || started.Before(since.Truncate(time.Second)) {
+			m.log("worktree: left pid %d in %s: not the build's", pid, dir)
 			continue
 		}
 		wg.Add(1)

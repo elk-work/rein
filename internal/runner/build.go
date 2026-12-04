@@ -103,6 +103,9 @@ type buildRecord struct {
 	BaseRef  string `json:"base_ref,omitempty"`
 	ActionID string `json:"action_id,omitempty"`
 	Title    string `json:"title,omitempty"`
+	// StartedAt is when this Mac began the build's run: what runs in its
+	// folder from then, with no terminal, is the build's to stop at its end.
+	StartedAt time.Time `json:"started_at,omitempty"`
 	// Shipping is a ship under way.
 	Shipping bool `json:"shipping,omitempty"`
 }
@@ -193,7 +196,7 @@ func (qr *queueRunner) resumeBuilds(ctx context.Context) {
 func (qr *queueRunner) removeBuildWorktree(rec *buildRecord) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if stopped := qr.r.opts.Worktrees.StopProcessesIn(ctx, rec.WorktreeDir); len(stopped) > 0 {
+	if stopped := qr.r.opts.Worktrees.StopProcessesIn(ctx, rec.WorktreeDir, rec.StartedAt); len(stopped) > 0 {
 		qr.logf("build %s: stopped what still ran in its folder: %s", rec.RunID, strings.Join(stopped, "; "))
 	}
 	wt := &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: rec.RunID}
@@ -349,7 +352,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
 			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev,
-			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction}
+			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction, StartedAt: time.Now()}
 		// A goal set before a new build's first claim is taken from the
 		// inbox like any other. A build that already had a session (a
 		// Continue) keeps its old goal where it was, met or stopped: the
@@ -431,6 +434,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// for the running turn to end, and a message or a new goal cancels
 		// it in Elk, whose next reply says so.
 		shipWanted bool
+		// lastShipStep is the last ship's line on the build.
+		lastShipStep string
 	)
 	// A turn holds a slot and keeps the Mac awake, except while it waits on
 	// the builder's answer to an ask: then it holds neither.
@@ -634,9 +639,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		if rec.Goal != "" {
 			// A goal across a restart is not measured: it stops, and Keep
-			// going sets it again.
+			// going sets it again. The resumed session may still hold it, so
+			// it is cleared there before anything else.
 			rec.Goal = ""
 			setGoalState("stopped")
+			if gs, ok := sess.(adapter.GoalSetter); ok {
+				if err := gs.ClearGoal(ctx); err != nil {
+					qr.logf("build %s: clearing the goal after the restart: %v", runID, err)
+				}
+			}
 		}
 		qr.saveBuild(rec)
 	}
@@ -705,7 +716,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		if res.PRURL != "" {
 			step = "Opened a pull request: " + res.PRURL
 		}
-		post(elk.Progress{Kind: elk.ProgressStep, Body: step})
+		if step != lastShipStep {
+			// A ship again (Continue, a restart) says nothing new for the
+			// same pull request.
+			post(elk.Progress{Kind: elk.ProgressStep, Body: step})
+			lastShipStep = step
+		}
 		rec.Shipping = false
 		qr.saveBuild(rec)
 	}

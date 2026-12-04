@@ -103,29 +103,13 @@ func (s *Session) SetGoal(ctx context.Context, goal string) error {
 
 // ClearGoal implements [adapter.GoalSetter].
 func (s *Session) ClearGoal(ctx context.Context) error {
+	// Written even when no goal is known here: a resumed session may hold
+	// one its last process set.
 	s.goalMu.Lock()
-	if s.gs.goal == "" && !s.setPending() {
-		s.goalMu.Unlock()
-		return nil
-	}
 	lines := []goalLine{{localClear, "/goal clear"}}
 	stop := s.queueOrWrite(lines)
 	s.goalMu.Unlock()
 	return s.afterQueue(ctx, stop, lines)
-}
-
-func (s *Session) setPending() bool {
-	for _, c := range s.gs.pending {
-		if c.kind == localSet {
-			return true
-		}
-	}
-	for _, q := range s.gs.queued {
-		if q.kind == localSet {
-			return true
-		}
-	}
-	return false
 }
 
 // queueOrWrite decides, under goalMu, whether lines wait for the running
