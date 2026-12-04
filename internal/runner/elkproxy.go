@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -49,6 +50,9 @@ type elkProxy struct {
 	stamp string
 	// onTasks hears a build's tasks from each finish_build_task reply.
 	onTasks func([]elk.BuildTask)
+	// onSteps hears each valid set_build_steps call, which the proxy answers
+	// itself: Elk has no such tool.
+	onSteps func(done, total int)
 	secret  string
 	srv     *http.Server
 	ln      net.Listener
@@ -188,6 +192,14 @@ func (p *elkProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		finishes = finishes || m.Tool == "finish_build_task"
+		if m.Tool == setBuildSteps && p.allowed[setBuildSteps] {
+			if len(msgs) > 1 {
+				writeRPCErrorText(w, m.ID, "Call "+setBuildSteps+" on its own, not in a batch.")
+				return
+			}
+			p.answerSteps(w, m.ID, body)
+			return
+		}
 	}
 	if p.stamp != "" {
 		if body, ok = stampRunID(body, p.stamp); !ok {
@@ -373,6 +385,9 @@ func (p *elkProxy) filterOne(m map[string]any) bool {
 		}
 		kept = append(kept, t)
 	}
+	if p.allowed[setBuildSteps] {
+		kept = append(kept, setBuildStepsTool)
+	}
 	result["tools"] = kept
 	return true
 }
@@ -440,4 +455,52 @@ func tasksIn(out []byte) ([]elk.BuildTask, bool) {
 		}
 	}
 	return nil, false
+}
+
+// setBuildSteps is the build's own step counter, served by the proxy and never
+// by Elk, so any agent with an MCP client can say "step N of M" the same way.
+const setBuildSteps = "set_build_steps"
+
+var setBuildStepsTool = map[string]any{
+	"name": setBuildSteps,
+	"description": "Say how far through the build's work you are: done steps finished of total. " +
+		"Call it with done 0 when you plan the work, again as each step finishes, and with a new total if the plan changes.",
+	"inputSchema": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"done":  map[string]any{"type": "integer", "minimum": 0, "maximum": 999},
+			"total": map[string]any{"type": "integer", "minimum": 1, "maximum": 999},
+		},
+		"required": []string{"done", "total"},
+	},
+}
+
+// answerSteps answers one set_build_steps call. The bounds are Elk's on
+// action_runs.progress_step and progress_total (scout 0495); a pair outside
+// them is refused and goes nowhere.
+func (p *elkProxy) answerSteps(w http.ResponseWriter, id json.RawMessage, body []byte) {
+	var msg struct {
+		Params map[string]json.RawMessage `json:"params"`
+	}
+	var args map[string]json.RawMessage
+	var done, total *int // nil for missing or null
+	ok := json.Unmarshal(body, &msg) == nil &&
+		json.Unmarshal(msg.Params["arguments"], &args) == nil &&
+		json.Unmarshal(args["done"], &done) == nil && json.Unmarshal(args["total"], &total) == nil &&
+		done != nil && total != nil && *total >= 1 && *total <= 999 && *done >= 0 && *done <= *total
+	text := "Not recorded: send done and total as whole numbers, with total from 1 to 999 and done from 0 to total."
+	if ok {
+		text = fmt.Sprintf("Step %d of %d recorded.", *done, *total)
+		if p.onSteps != nil {
+			p.onSteps(*done, *total)
+		}
+	}
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	blob, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": text}}, "isError": !ok,
+	}})
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(blob)
 }

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1382,5 +1384,49 @@ func TestTaskListReachesAResumedSession(t *testing.T) {
 	waitFor(t, "the second message", func() bool { return len(s.Sent()) == 2 })
 	if strings.Contains(s.Sent()[1], "## Tasks in this build") {
 		t.Error("an unchanged list was sent again")
+	}
+}
+
+// set_build_steps reaches Elk only as the pair on Rein's next report for the
+// build's own run, whatever run the session names; the call itself never does.
+func TestBuildStepsRideTheNextReport(t *testing.T) {
+	h := connectorHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	srv, _ := h.agent.Specs()[0].MCPServers[adapter.RunConnectorName].(map[string]any)
+	url, _ := srv["url"].(string)
+	call := func(args string) string {
+		resp, err := http.Post(url, "application/json", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_build_steps","arguments":`+args+`}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return string(body)
+	}
+	if body := call(`{"done":0,"total":1000}`); !strings.Contains(body, "Not recorded") {
+		t.Fatalf("out of range = %s", body)
+	}
+	if body := call(`{"done":2,"total":5,"run_id":"run-other"}`); !strings.Contains(body, "Step 2 of 5 recorded.") {
+		t.Fatalf("set_build_steps = %s", body)
+	}
+	b.push(comment("carry on"))
+	waitFor(t, "the second turn's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	var pairs [][2]any
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if c.Args["step_total"] != nil {
+			if c.Arg("run_id") != "run-1" {
+				t.Errorf("the pair went to run %q", c.Arg("run_id"))
+			}
+			pairs = append(pairs, [2]any{c.Args["step_number"], c.Args["step_total"]})
+		}
+	}
+	if len(pairs) != 1 || pairs[0] != [2]any{float64(2), float64(5)} {
+		t.Errorf("pairs sent = %v, want 2 of 5 once", pairs)
+	}
+	if n := len(h.elk.CallsTo("set_build_steps")); n != 0 {
+		t.Errorf("Elk saw set_build_steps %d times", n)
 	}
 }

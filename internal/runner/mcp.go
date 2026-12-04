@@ -145,7 +145,7 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 }
 
 // BuildConnectorTools are the only Elk tools a build's session reaches.
-var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant"}
+var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant", setBuildSteps}
 
 // resolveMCP builds a queue's allow-list. A server is left out, and said so,
 // when the queue's adapter cannot express it (Grok and a stdio server), when

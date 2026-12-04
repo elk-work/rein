@@ -289,6 +289,8 @@ func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
 		"Stay inside this camp's work. If something they ask belongs elsewhere, say so, then call send_to_assistant " +
 		"with one or two sentences and carry on here. When a task in this build is done, call finish_build_task " +
 		"with its task id.\n\n" +
+		"Before you start, break the work into steps and call set_build_steps with done 0 and the total. " +
+		"Call it again as each step finishes, and if the plan changes, send the new total.\n\n" +
 		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
 		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
 		"say so. Never push or open a pull request yourself: the builder ships from Elk.\n\n" +
@@ -339,10 +341,22 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// endStatus is the run's status once it is no longer running, "" when
 	// Elk did not say.
 	endStatus := ""
+	// steps is the latest set_build_steps pair not yet sent: it rides the
+	// next report, because Elk records a pair only with a line of the feed.
+	var steps atomic.Pointer[[2]int]
 	post := func(p elk.Progress) (step int) {
 		p.RunID = runID
+		var sent *[2]int
+		if p.Kind != elk.ProgressRetract { // a retract with no open ask records nothing
+			if sent = steps.Swap(nil); sent != nil {
+				p.StepNumber, p.StepTotal = sent[0], sent[1]
+			}
+		}
 		res, err := qr.reportProgressResult(ctx, p, &pending)
 		if err != nil {
+			if sent != nil {
+				steps.CompareAndSwap(nil, sent) // unless a newer pair came
+			}
 			if errors.Is(err, elk.ErrCancelled) {
 				over = true
 				var nr *elk.NotRunningError
@@ -458,6 +472,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			tasksSeen <- ts
 		}
+		proxy.onSteps = func(done, total int) { steps.Store(&[2]int{done, total}) }
 	}
 
 	// Asks and Changes leave the Mac, so a build's redactor also scans for

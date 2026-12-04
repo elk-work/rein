@@ -858,6 +858,9 @@ type Progress struct {
 	Files []string
 	// Plan, when not nil, replaces the run's plan (scout 0710).
 	Plan []PlanItem
+	// StepNumber of StepTotal is the run's step (scout 0495), sent only
+	// when StepTotal is set; 0 of N is a plan with nothing done yet.
+	StepNumber, StepTotal int
 }
 
 // PlanItem is one line of the agent's plan; Status is pending, in_progress
@@ -900,6 +903,9 @@ func (c *Client) ReportProgress(ctx context.Context, p Progress) (*ToolResult, e
 	}
 	if p.Plan != nil {
 		args["plan"] = p.Plan
+	}
+	if p.StepTotal > 0 {
+		args["step_number"], args["step_total"] = p.StepNumber, p.StepTotal
 	}
 	p.Usage.put(args)
 

@@ -38,11 +38,13 @@ var freeTools = map[string]bool{
 	"KillBash": true, "ExitPlanMode": true, "Skill": true,
 }
 
-// buildElkTools are a build's two Elk tools, through its own connector (the
+// buildElkTools are a build's Elk tools, through its own connector (the
 // server named elk, allow-listed and stamped with the build's run): marking a
-// task finished and handing work to the Assistant leave nothing to ask about.
+// task finished, handing work to the Assistant and saying which step the build
+// is on leave nothing to ask about.
 // Every other tool of that server, or of any other, still asks.
-var buildElkTools = map[string]bool{"mcp__elk__finish_build_task": true, "mcp__elk__send_to_assistant": true}
+var buildElkTools = map[string]bool{"mcp__elk__finish_build_task": true, "mcp__elk__send_to_assistant": true,
+	"mcp__elk__set_build_steps": true}
 
 // fileTools write the file their input names.
 var fileTools = map[string]string{
