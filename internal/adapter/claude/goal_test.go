@@ -306,3 +306,25 @@ func TestGoalRefusalRelaysTheCLISentence(t *testing.T) {
 		t.Errorf("turn end = %+v, want no goal", te)
 	}
 }
+
+// A goal that commits a step at a time runs with no builder: writing a file
+// in the worktree by redirect and committing it never asks.
+func TestGoalLoopCommitsWithoutAnAsk(t *testing.T) {
+	bin, log := goalStub(t, "Goal set: "+testGoal, []string{
+		canUse("r1", "echo 1 > count.txt && git commit -qam x"),
+		feedback(testGoal, "count.txt is 1"),
+		canUse("r2", "echo 2 > count.txt && git commit -qam x"),
+		liveResult("count.txt is 2"),
+	}, probeMet)
+	s := startGoal(t, bin)
+	_ = s.SetGoal(context.Background(), testGoal)
+	for _, ev := range collect(t, s) {
+		if ev.Kind == adapter.EventPermissionRequest {
+			t.Errorf("a committing step asked: %+v", ev.Permission)
+		}
+	}
+	blob, _ := os.ReadFile(log)
+	if n := strings.Count(string(blob), `"behavior":"allow"`); n != 2 {
+		t.Errorf("allowed %d steps, want 2:\n%s", n, blob)
+	}
+}

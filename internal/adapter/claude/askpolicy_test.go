@@ -81,6 +81,17 @@ func TestClassify(t *testing.T) {
 		free("Bash", bashInput(c))
 	}
 
+	// Redirects to files inside the worktree, wherever the shell stands in
+	// it, are writes like any other; reads and the null device are free.
+	for _, c := range []string{"echo 1 > count.txt", "echo 1 >count.txt", "echo x >> log.txt", "npm test 2> err.txt",
+		"npm test &> out.txt", "npm test &>> out.txt", "echo 1 >| count.txt", "echo x > src/nested/out.txt",
+		"cd src && echo x > ../top.txt", "echo x > " + wt + "/abs.txt", "npm test > /dev/null 2>&1",
+		"echo x > /dev/stdout", "echo x 1>&2", "echo x > /dev/stderr", "wc -l < /etc/hosts", "cat <<< hello",
+		"tee x", "echo x | tee -a log.txt", "echo 1 > count.txt && git commit -qam x",
+		"echo 1 > count.txt && git commit -qam \"Increment count to 1\""} {
+		free("Bash", bashInput(c))
+	}
+
 	// Install.
 	for _, c := range []string{"npm install stripe", "pnpm add x", "yarn add x", "pip install x",
 		"python -m pip install requests", "brew install x", "cargo add x", "go get x", "npm i x", "npx create-thing"} {
@@ -88,7 +99,7 @@ func TestClassify(t *testing.T) {
 	}
 	// Network, the default for whatever is not on the list.
 	for _, c := range []string{"curl https://x", "wget x", "git fetch", "git pull", "git clone x", "ssh h",
-		"python3 script.py", "node server.js", "make deploy", "ln -s /Users/someone h", "tee x",
+		"python3 script.py", "node server.js", "make deploy", "ln -s /Users/someone h",
 		"bash -c x", "sh -c x", "eval x", "echo $(whoami)", "echo `whoami`", "npm test && curl x",
 		"sudo ls", "env X=1 curl x", "timeout 5 npm test", "ls | xargs rm", "ls\ncurl x",
 		"npm test & curl https://x", "(curl https://x)", "{ curl https://x; }", "if true; then ls; fi",
@@ -116,7 +127,10 @@ func TestClassify(t *testing.T) {
 	asks("outside")("Write", fileInput(wt+"/.claude/settings.json"))
 	asks("outside")("Edit", fileInput(".claude/settings.local.json"))
 	for _, c := range []string{"rm /Users/x/other/a", "cd .. && rm a.txt", `cd "../.." && rm -rf x`,
-		"mv README.md /tmp/x", "cp README.md /Users/someone/.zshrc", "mkdir /tmp/x", "echo x > /etc/y"} {
+		"mv README.md /tmp/x", "cp README.md /Users/someone/.zshrc", "mkdir /tmp/x", "echo x > /etc/y",
+		"echo x > ../escape.txt", "cd src && echo x > ../../escape.txt", "npm test 2> /tmp/err.txt",
+		"npm test &> /tmp/out", "echo x >> ~/.zshrc", "echo x > $HOME/x", "echo x | tee /tmp/x",
+		"echo x > .claude/settings.json", "echo x > *.txt"} {
 		asks("outside")("Bash", bashInput(c))
 	}
 	checkRows(t, wt, baseFiles, rows)
