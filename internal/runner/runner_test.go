@@ -53,6 +53,7 @@ type fakeWorktrees struct {
 	created  []string
 	requests []worktree.Request
 	reaped   []string
+	removed  []string
 	err      error
 	ark      worktree.ArkState
 }
@@ -70,8 +71,12 @@ func (f *fakeWorktrees) Create(_ context.Context, req worktree.Request) (*worktr
 	if base == "" {
 		base = "origin/main"
 	}
+	branch := worktree.BranchPrefix + req.RunID
+	if req.Branch != "" {
+		branch = req.Branch
+	}
 	return &worktree.Worktree{
-		Dir: dir, Repo: req.Repo, Branch: worktree.BranchPrefix + req.RunID, RunID: req.RunID,
+		Dir: dir, Repo: req.Repo, Branch: branch, RunID: req.RunID,
 		BaseRef: base, BaseSHA: "abc1234567", BaseNote: "the remote's default branch",
 		Ark: f.ark,
 	}, nil
@@ -90,6 +95,13 @@ func (f *fakeWorktrees) Reap(_ context.Context, wt *worktree.Worktree) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reaped = append(f.reaped, wt.Dir)
+	return nil
+}
+
+func (f *fakeWorktrees) Remove(_ context.Context, wt *worktree.Worktree) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removed = append(f.removed, wt.Dir)
 	return nil
 }
 

@@ -31,6 +31,12 @@ import (
 // things would leave a claim to lapse and the run to be handed to somebody
 // else fifteen minutes later, having already been worked.
 func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.ToolResult) error {
+	if wo.Build != nil && !qr.r.opts.Hosted {
+		// An Elk V2 build: a live session beside the loop, never submitted
+		// (build.go).
+		qr.startBuild(ctx, wo, nil)
+		return nil
+	}
 	if qr.r.opts.Hosted {
 		qr.hostedDeadline = time.Now().Add(qr.r.opts.Config.Hosted.RunCap())
 	}

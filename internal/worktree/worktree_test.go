@@ -466,3 +466,29 @@ func TestCreateReadsTheInitStopMarkerPastTheTrim(t *testing.T) {
 		t.Errorf("stop = %+v", stop)
 	}
 }
+
+// An Elk V2 build names its own branch, and dropping it removes the worktree
+// and keeps the branch (answer 2: "end the session, remove the worktree,
+// keep the branch").
+func TestBuildBranchAndRemoveKeepsIt(t *testing.T) {
+	repo := newRepo(t)
+	m := &worktree.Manager{Root: t.TempDir(), Ark: "definitely-not-installed"}
+	ctx := context.Background()
+	wt, err := m.Create(ctx, worktree.Request{Repo: repo, RunID: "run-b", Branch: "elk/add-dark-mode-1a2b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wt.Branch != "elk/add-dark-mode-1a2b" {
+		t.Fatalf("branch = %q", wt.Branch)
+	}
+	write(t, filepath.Join(wt.Dir, "new.txt"), "x\n")
+	if err := m.Remove(ctx, wt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(wt.Dir); !os.IsNotExist(err) {
+		t.Errorf("the worktree directory is still there: %v", err)
+	}
+	if got := strings.TrimSpace(git(t, repo, "branch", "--list", "elk/add-dark-mode-1a2b")); got == "" {
+		t.Error("Remove deleted the build's branch")
+	}
+}

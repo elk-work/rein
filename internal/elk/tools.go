@@ -21,6 +21,7 @@ const (
 	ToolReportProgress    = "report_progress"
 	ToolAskElk            = "ask_elk"
 	ToolRunInbox          = "run_inbox"
+	ToolUpdateBuild       = "update_build"
 	ToolSubmitDeliverable = "submit_deliverable"
 	ToolHeartbeatExecutor = "heartbeat_executor"
 	// ToolReconnectOwnCredential replaces the calling queue's credential, with
@@ -489,6 +490,17 @@ type WorkOrder struct {
 	// Asked and Received are when this machine sent the claim_run that
 	// answered with this work order, and when its reply arrived.
 	Asked, Received time.Time
+	// Build is set when the run is an Elk V2 build: one live session the
+	// builder steers turn by turn, never submitted. Nil for every other run,
+	// and from an Elk that does not send it.
+	Build *BuildOrder
+}
+
+// BuildOrder is the claim's `build`.
+type BuildOrder struct {
+	ID, Branch, Repository string
+	// SessionID is the agent session the build already has, or "".
+	SessionID string
 }
 
 // rehandRE is the sentence Elk puts before a work order it hands back to the
@@ -672,6 +684,20 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 		wo.Model = strings.TrimSpace(*structured.Model)
 	}
 	wo.TaskNumber = claimTaskNumber(res.Structured)
+	var b struct {
+		Build *struct {
+			ID         string  `json:"id"`
+			Branch     string  `json:"branch"`
+			Repository string  `json:"repository"`
+			SessionID  *string `json:"session_id"`
+		} `json:"build"`
+	}
+	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
+		wo.Build = &BuildOrder{ID: b.Build.ID, Branch: b.Build.Branch, Repository: b.Build.Repository}
+		if b.Build.SessionID != nil {
+			wo.Build.SessionID = *b.Build.SessionID
+		}
+	}
 	return wo, nil
 }
 
@@ -758,12 +784,17 @@ const (
 	ProgressGate ProgressKind = "gate"
 	// ProgressSay is the agent's own reply text (scout 0710).
 	ProgressSay ProgressKind = "say"
+	// ProgressAsk is a build's ask: something it will not do until the
+	// builder says so. Only the builder releases it (Elk V2).
+	ProgressAsk ProgressKind = "ask"
+	// ProgressTurnEnd is a build's turn ending (Elk V2).
+	ProgressTurnEnd ProgressKind = "turn_end"
 )
 
 // Valid reports whether k is one of Elk's kinds.
 func (k ProgressKind) Valid() bool {
 	switch k {
-	case ProgressStep, ProgressTool, ProgressQuestion, ProgressGate, ProgressSay:
+	case ProgressStep, ProgressTool, ProgressQuestion, ProgressGate, ProgressSay, ProgressAsk, ProgressTurnEnd:
 		return true
 	}
 	return false
@@ -849,14 +880,35 @@ type Inbox struct {
 	Status string
 	// Model is the model a person chose for this run, or "" for none.
 	Model string
+	// StopTurn is a build's Stop: true once per Stop, consumed by this
+	// answer.
+	StopTurn bool
+	// Answer is the first release of a build's ask after the ask_step the
+	// poll passed, or nil.
+	Answer *InboxAnswer
+}
+
+// InboxAnswer releases a build's ask: Kind `answer` with Body `allow` or
+// `deny`, or `retract`.
+type InboxAnswer struct {
+	Step int
+	Kind string
+	Body string
 }
 
 // RunInbox waits up to about 25 seconds for something to change on a run Rein
 // holds: a comment, its status, or the model a person chose for it. It renews
 // the run's lease. An Elk without the tool answers [IsUnknownTool]; a reply
 // with no structured content is an empty inbox with the cursor kept.
-func (c *Client) RunInbox(ctx context.Context, runID string, cursor int) (*Inbox, error) {
-	res, err := c.call(ctx, ToolRunInbox, map[string]any{"run_id": runID, "cursor": cursor})
+//
+// askStep, when above zero, asks for the first release of a build's ask after
+// that step ([Inbox.Answer]); zero leaves answers out, as an older Rein did.
+func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep int) (*Inbox, error) {
+	args := map[string]any{"run_id": runID, "cursor": cursor}
+	if askStep > 0 {
+		args["ask_step"] = askStep
+	}
+	res, err := c.call(ctx, ToolRunInbox, args)
 	if err != nil {
 		return nil, err
 	}
@@ -868,6 +920,12 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor int) (*Inbox
 		Cursor   *int    `json:"cursor"`
 		Status   string  `json:"status"`
 		Model    *string `json:"model"`
+		StopTurn bool    `json:"stop_turn"`
+		Answer   *struct {
+			Step int    `json:"step"`
+			Kind string `json:"kind"`
+			Body string `json:"body"`
+		} `json:"answer"`
 	}
 	in := &Inbox{Cursor: cursor}
 	if len(res.Structured) == 0 || json.Unmarshal(res.Structured, &body) != nil {
@@ -880,7 +938,66 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor int) (*Inbox
 	if body.Model != nil {
 		in.Model = strings.TrimSpace(*body.Model)
 	}
+	in.StopTurn = body.StopTurn
+	if a := body.Answer; a != nil {
+		in.Answer = &InboxAnswer{Step: a.Step, Kind: strings.TrimSpace(a.Kind), Body: strings.TrimSpace(a.Body)}
+	}
 	return in, nil
+}
+
+// BuildChange is one file a build changed: its counts, and its patch, which
+// is empty when too large to send.
+type BuildChange struct {
+	Path           string
+	Added, Removed int
+	Patch          string
+}
+
+// BuildUpdate is `update_build`: what the Mac knows about a build that the
+// event stream does not carry. Empty fields are not sent. Trouble, when not
+// nil, is set: `crashed`, `limit`, or "" to clear it.
+type BuildUpdate struct {
+	RunID        string
+	SessionID    string
+	Changes      []BuildChange
+	Trouble      *string
+	TroubleUntil time.Time
+}
+
+// UpdateBuild records a build's session id, changes or trouble on the build
+// a running run carries.
+func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
+	args := map[string]any{"run_id": u.RunID}
+	putIf(args, "session_id", u.SessionID)
+	if u.Changes != nil {
+		changes := make([]map[string]any, len(u.Changes))
+		for i, ch := range u.Changes {
+			var patch any
+			if ch.Patch != "" {
+				patch = ch.Patch
+			}
+			changes[i] = map[string]any{"path": ch.Path, "added": ch.Added, "removed": ch.Removed, "patch": patch}
+		}
+		args["changes"] = changes
+	}
+	if u.Trouble != nil {
+		var t any
+		if *u.Trouble != "" {
+			t = *u.Trouble
+		}
+		args["trouble"] = t
+	}
+	if !u.TroubleUntil.IsZero() {
+		args["trouble_until"] = u.TroubleUntil.UTC().Format(time.RFC3339)
+	}
+	res, err := c.call(ctx, ToolUpdateBuild, args)
+	if err != nil {
+		return err
+	}
+	if nr := asNotRunning(u.RunID, res, "Not recorded: "); nr != nil {
+		return nr
+	}
+	return res.Err()
 }
 
 // CommentsIn returns the task comments Elk delivered in a reply, from the

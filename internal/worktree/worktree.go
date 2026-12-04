@@ -105,6 +105,10 @@ type Request struct {
 	// before anything is created, with an [InitStop] naming `repo_access`.
 	// Must be a full 40- or 64-character hex object name.
 	Commit string
+
+	// Branch, when set, names the branch in place of the run's own: an Elk V2
+	// build's, which outlives the worktree ([Manager.Remove]).
+	Branch string
 }
 
 // Worktree is one checkout Rein owns.
@@ -245,6 +249,9 @@ func (m *Manager) Create(ctx context.Context, req Request) (*Worktree, error) {
 	m.log("worktree: basing run %s on %s (%s)", req.RunID, base, note)
 
 	branch := BranchPrefix + id
+	if req.Branch != "" {
+		branch = req.Branch
+	}
 	if err := m.run(ctx, repoAbs, "worktree", "add", "-B", branch, dir, base); err != nil {
 		return nil, err
 	}
@@ -526,6 +533,19 @@ var initStopRE = regexp.MustCompile(`(?m)^elk-init-stop: (\S+) ?(.*)$`)
 // [ErrInUse] and leaves it (ark:rein#80). A build daemon the run left behind
 // is not work: it is stopped first, so it cannot hold the worktree for ever.
 func (m *Manager) Reap(ctx context.Context, wt *Worktree) error {
+	if wt == nil || wt.Hosted || wt.Dir == "" {
+		return m.Remove(ctx, wt)
+	}
+	if err := m.Remove(ctx, wt); err != nil {
+		return err
+	}
+	m.deleteBranch(ctx, wt)
+	return nil
+}
+
+// Remove is [Manager.Reap] without deleting the branch: the worktree goes and
+// its branch stays, which is how a dropped Elk V2 build ends.
+func (m *Manager) Remove(ctx context.Context, wt *Worktree) error {
 	if wt != nil && wt.Hosted {
 		return os.RemoveAll(wt.Dir)
 	}
@@ -554,7 +574,6 @@ func (m *Manager) Reap(ctx context.Context, wt *Worktree) error {
 		}
 		_ = m.run(ctx, wt.Repo, "worktree", "prune")
 	}
-	m.deleteBranch(ctx, wt)
 	return nil
 }
 
