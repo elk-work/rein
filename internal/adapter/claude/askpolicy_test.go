@@ -285,3 +285,13 @@ func TestBuildElkToolsRaiseNoAsk(t *testing.T) {
 		{"mcp__other__finish_build_task", `{}`, "network", true},
 	})
 }
+
+// Sprint 3: ask_person with a kind is still the build's own tool, keyed on
+// its name, and never raises an ask.
+func TestAskPersonWithKindNeverAsks(t *testing.T) {
+	wt := policyWorktree(t)
+	checkRows(t, wt, baseFiles, []policyRow{
+		{"mcp__elk__ask_person", `{"question":"Blue or green?","kind":"taste"}`, "", false},
+		{"mcp__elk__ask_person", `{"question":"Ship it?","kind":"ships"}`, "", false},
+	})
+}

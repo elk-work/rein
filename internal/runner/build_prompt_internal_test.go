@@ -56,3 +56,18 @@ func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
 		t.Errorf("no AGENTS.md: pointed at it anyway")
 	}
 }
+
+// The prompt offers ask_person's kind, and names no runtime or provider:
+// any coding tool may be driving the build.
+func TestBuildPromptOffersKind(t *testing.T) {
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "")
+	if !strings.Contains(got, "pass kind too") {
+		t.Errorf("the prompt does not offer kind:\n%s", got)
+	}
+	rules := strings.ReplaceAll(got, "CLAUDE.md", "") // the repository's file, not a runtime
+	for _, name := range []string{"Claude", "Anthropic", "OpenCode", "Kimi", "Gemini", "Codex", "OpenAI", "Cursor"} {
+		if strings.Contains(rules, name) {
+			t.Errorf("the build prompt names %q", name)
+		}
+	}
+}

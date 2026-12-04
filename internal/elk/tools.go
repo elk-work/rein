@@ -866,6 +866,9 @@ type Progress struct {
 	// StepNumber of StepTotal is the run's step (scout 0495), sent only
 	// when StepTotal is set; 0 of N is a plan with nothing done yet.
 	StepNumber, StepTotal int
+	// Needs is whose call a question is, one of scout's responsibility verbs
+	// (0924), sent only when set: Elk asks whoever holds it in the camp.
+	Needs string
 }
 
 // PlanItem is one line of the agent's plan; Status is pending, in_progress
@@ -912,6 +915,7 @@ func (c *Client) ReportProgress(ctx context.Context, p Progress) (*ToolResult, e
 	if p.StepTotal > 0 {
 		args["step_number"], args["step_total"] = p.StepNumber, p.StepTotal
 	}
+	putIf(args, "needs", p.Needs)
 	p.Usage.put(args)
 
 	res, err := c.call(ctx, ToolReportProgress, args)

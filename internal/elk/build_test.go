@@ -265,3 +265,22 @@ func TestUpdateBuildSnapshot(t *testing.T) {
 		t.Error("snapshot sent when there was none")
 	}
 }
+
+// Sprint 3: a question names whose call it is as needs, sent only when set.
+func TestReportProgressSendsNeeds(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Text("report_progress", "Progress recorded.")
+	c := newClient(t, s)
+	_, _ = c.ReportProgress(context.Background(), elk.Progress{RunID: "run-1", Kind: elk.ProgressQuestion, Body: "Blue?", Needs: "taste"})
+	_, _ = c.ReportProgress(context.Background(), elk.Progress{RunID: "run-1", Kind: elk.ProgressQuestion, Body: "Blue?"})
+	calls := s.CallsTo("report_progress")
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d", len(calls))
+	}
+	if calls[0].Args["needs"] != "taste" {
+		t.Errorf("needs = %v", calls[0].Args["needs"])
+	}
+	if _, ok := calls[1].Args["needs"]; ok {
+		t.Error("needs sent with no kind")
+	}
+}

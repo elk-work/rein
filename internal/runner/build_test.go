@@ -1493,3 +1493,52 @@ func TestAskPersonPostsAQuestion(t *testing.T) {
 		}
 	}
 }
+
+// askPersonVia calls ask_person through the build's own connector.
+func askPersonVia(t *testing.T, h *harness, args string) string {
+	t.Helper()
+	srv, _ := h.agent.Specs()[0].MCPServers[adapter.RunConnectorName].(map[string]any)
+	url, _ := srv["url"].(string)
+	resp, err := http.Post(url, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":`+args+`}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return string(body)
+}
+
+// Sprint 3: a question with a kind reaches Elk as one question whose needs
+// names it, so Elk asks whoever holds that call.
+func TestAskPersonWithKindPostsNeeds(t *testing.T) {
+	h := connectorHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if body := askPersonVia(t, h, `{"question":"Which shade of pine?","kind":"taste"}`); !strings.Contains(body, "Asked. Stop here") {
+		t.Fatalf("ask_person = %s", body)
+	}
+	waitFor(t, "the question", func() bool { return len(h.reports("question")) == 1 })
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if c.Arg("kind") == "question" && c.Arg("needs") != "taste" {
+			t.Errorf("needs = %v, want taste", c.Args["needs"])
+		}
+	}
+}
+
+func TestAskPersonWithoutKindSendsNoNeeds(t *testing.T) {
+	h := connectorHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if body := askPersonVia(t, h, `{"question":"Which shade of pine?"}`); !strings.Contains(body, "Asked. Stop here") {
+		t.Fatalf("ask_person = %s", body)
+	}
+	waitFor(t, "the question", func() bool { return len(h.reports("question")) == 1 })
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if _, ok := c.Args["needs"]; ok {
+			t.Errorf("a %s report carried needs %v", c.Arg("kind"), c.Args["needs"])
+		}
+	}
+}

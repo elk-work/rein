@@ -294,7 +294,9 @@ func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
 		"with its task id.\n\n" +
 		"Before you start, break the work into steps and call set_build_steps with done 0 and the total. " +
 		"Call it again as each step finishes, and if the plan changes, send the new total.\n\n" +
-		"When you need a decision only the person can make, call ask_person with the question and stop.\n\n" +
+		"When you need a decision only the person can make, call ask_person with the question and stop. " +
+		"If it is someone else's call in this camp, such as taste, technical or market, pass kind too, " +
+		"and Elk asks whoever holds it.\n\n" +
 		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
 		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
 		"say so. Never push or open a pull request yourself: the builder ships from Elk.\n\n" +
@@ -466,7 +468,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// questions carries each ask_person call to the loop, which posts it:
 	// unbuffered, so the loop holds the question before the session hears
 	// "Asked", and posts it before the turn end that follows.
-	questions := make(chan string)
+	questions := make(chan askedQuestion)
 	proxy, err := qr.startRunConnector(&spec, BuildConnectorTools, runID)
 	if err != nil {
 		qr.logf("build %s: its Elk tools could not start (%v); building without them", runID, err)
@@ -486,7 +488,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer stopPoll()
 	if proxy != nil {
-		proxy.onQuestion = func(q string) bool {
+		proxy.onQuestion = func(q askedQuestion) bool {
 			select {
 			case questions <- q:
 				return true
@@ -894,7 +896,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		case q := <-questions:
 			// Not an ask: nothing here waits on its step. The reply is the
 			// builder's next message, through the inbox like any other.
-			post(elk.Progress{Kind: elk.ProgressQuestion, Body: qr.redactString(q)})
+			post(elk.Progress{Kind: elk.ProgressQuestion, Body: qr.redactString(q.Text), Needs: q.Kind})
 
 		case ts := <-tasksSeen:
 			// The session read this list in the finish reply.

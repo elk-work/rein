@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -56,7 +57,7 @@ type elkProxy struct {
 	onSteps func(done, total int)
 	// onQuestion hears each valid ask_person call, which the proxy answers
 	// itself; false when the build can no longer take it.
-	onQuestion func(question string) bool
+	onQuestion func(askedQuestion) bool
 	secret     string
 	srv        *http.Server
 	ln         net.Listener
@@ -533,6 +534,16 @@ const askPerson = "ask_person"
 // maxQuestionRunes caps a question: one the person reads on a phone.
 const maxQuestionRunes = 2000
 
+// questionKinds are whose call a question may be: scout's
+// private.responsibility_verbs() (0924), in its order.
+var questionKinds = []string{"owns", "taste", "technical", "market", "does", "reviews", "ships"}
+
+// askedQuestion is one ask_person call: the question, and whose call it is,
+// "" for the person the agent builds with.
+type askedQuestion struct {
+	Text, Kind string
+}
+
 var askPersonTool = map[string]any{
 	"name": askPerson,
 	"description": "Ask the person a question only they can answer: a decision, a preference, something you cannot find out. " +
@@ -541,6 +552,10 @@ var askPersonTool = map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"question": map[string]any{"type": "string", "minLength": 1, "maxLength": maxQuestionRunes},
+			"kind": map[string]any{"type": "string", "enum": questionKinds,
+				"description": "Whose call this is in the camp, when it is not only the person you build with: " +
+					"owns, taste, technical, market, does, reviews or ships. Elk asks whoever holds it, " +
+					"or the person you build with when nobody does."},
 		},
 		"required": []string{"question"},
 	},
@@ -557,12 +572,22 @@ func (p *elkProxy) answerQuestion(w http.ResponseWriter, id json.RawMessage, bod
 		json.Unmarshal(msg.Params["arguments"], &args) == nil &&
 		json.Unmarshal(args["question"], &q) == nil
 	q = strings.TrimSpace(q)
+	// A null or empty kind is no kind: some runtimes fill optional strings.
+	var kind *string
+	kindOK := len(args["kind"]) == 0 || json.Unmarshal(args["kind"], &kind) == nil &&
+		(kind == nil || *kind == "" || slices.Contains(questionKinds, *kind))
+	asked := askedQuestion{Text: q}
+	if kind != nil {
+		asked.Kind = *kind
+	}
 	switch {
 	case !ok || q == "":
 		writeRPCResult(w, id, "Not asked: send question as text.", true)
 	case utf8.RuneCountInString(q) > maxQuestionRunes:
 		writeRPCResult(w, id, fmt.Sprintf("Not asked: keep the question under %d characters.", maxQuestionRunes), true)
-	case p.onQuestion == nil || !p.onQuestion(q):
+	case !kindOK:
+		writeRPCResult(w, id, "Not asked: kind must be one of owns, taste, technical, market, does, reviews or ships.", true)
+	case p.onQuestion == nil || !p.onQuestion(asked):
 		writeRPCResult(w, id, "Not asked: the build is ending.", true)
 	default:
 		writeRPCResult(w, id, "Asked. Stop here; the answer arrives as the next message.", false)
