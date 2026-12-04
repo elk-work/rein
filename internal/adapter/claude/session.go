@@ -110,7 +110,10 @@ type Session struct {
 	askInput json.RawMessage
 	// policy is the session's ask policy, which keeps the Bash tool's
 	// working directory between calls. Guarded by askMu.
-	policy   *askPolicy
+	policy *askPolicy
+	// askAfter is the directory the open ask's command would leave the
+	// shell in, taken if it is allowed. Guarded by askMu.
+	askAfter string
 	askOpen  atomic.Bool
 	askSince atomic.Int64
 	// atBase answers the ask policy's "was this tracked at the base commit?"

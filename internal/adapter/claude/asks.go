@@ -52,14 +52,14 @@ func (s *Session) handleControl(raw []byte) bool {
 		if s.policy == nil {
 			s.policy = newAskPolicy(s.spec.WorktreeDir, s.trackedAtBase())
 		}
-		kind, ask := s.policy.classify(c.Request.ToolName, c.Request.Input)
+		kind, ask, after := s.policy.classify(c.Request.ToolName, c.Request.Input)
 		s.askMu.Unlock()
 		if !ask {
 			s.writeControl(c.RequestID, allowBody(c.Request.Input), "")
 			return true
 		}
 		s.askMu.Lock()
-		s.askID, s.askInput = c.RequestID, c.Request.Input
+		s.askID, s.askInput, s.askAfter = c.RequestID, c.Request.Input, after
 		s.askMu.Unlock()
 		s.askSince.Store(s.awakeNow())
 		s.askOpen.Store(true)
@@ -99,8 +99,9 @@ func (s *Session) answerAsk(resp adapter.PermissionResponse) error {
 	input := s.askInput
 	s.askID, s.askInput = "", nil
 	if resp.Allow && s.policy != nil {
-		s.policy.allowed()
+		s.policy.allowed(s.askAfter)
 	}
+	s.askAfter = ""
 	s.askMu.Unlock()
 	s.resumeClocks()
 	if resp.Allow {
