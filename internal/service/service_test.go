@@ -207,6 +207,9 @@ func TestServiceNameFromEnv(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if got, err := service.ResolvedName(); err != nil || got != tc.want {
+			t.Errorf("ResolvedName = %q, %v; want %q", got, err, tc.want)
+		}
 		if m.Name() != tc.want {
 			t.Errorf("REIN_SERVICE=%q: name = %q, want %q", tc.env, m.Name(), tc.want)
 		}

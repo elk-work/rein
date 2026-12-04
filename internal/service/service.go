@@ -65,6 +65,9 @@ const EnvName = "REIN_SERVICE"
 // launchd label, so no path separators and no dot-only names.
 var serviceNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
+// ResolvedName is the service's name: [EnvName] when set, else [Name].
+func ResolvedName() (string, error) { return nameFromEnv() }
+
 // nameFromEnv is [EnvName] when set, else [Name].
 func nameFromEnv() (string, error) {
 	n := strings.TrimSpace(os.Getenv(EnvName))

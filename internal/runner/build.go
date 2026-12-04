@@ -62,6 +62,9 @@ type buildRecord struct {
 	// run_inbox's ask_step takes, and, after a restart, an ask the dead
 	// session took with it, which nobody can answer now.
 	AskStep int `json:"ask_step,omitempty"`
+	// OpenAsk is an ask posted and not yet answered or retracted, whether
+	// or not its step is known.
+	OpenAsk bool `json:"open_ask,omitempty"`
 	// InTurn is a turn a session that died never said had ended.
 	InTurn bool `json:"in_turn,omitempty"`
 	// CampInstructions are the camp's, from the claim, kept for a resume.
@@ -341,21 +344,46 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// resumed since the builder last wrote: once, never in a loop.
 		autoResumed bool
 	)
+	// A turn holds a slot and keeps the Mac awake, except while it waits on
+	// the builder's answer to an ask: then it holds neither.
+	awake := false
+	takeSlot := func() bool {
+		if hold == nil {
+			h, ok := qr.r.gate.enter(ctx, slotRequest{queue: rec.Queue, prio: prioRevision, runID: runID}, func(string) {})
+			if !ok {
+				return false
+			}
+			hold = h
+			h.setRun(runID)
+		}
+		if !awake {
+			awake = true
+			qr.r.awake.Hold()
+		}
+		return true
+	}
+	giveSlot := func() {
+		if hold != nil {
+			hold.release()
+			hold = nil
+		}
+		if awake {
+			awake = false
+			qr.r.awake.Release()
+		}
+	}
 	beginTurn := func() bool {
 		if turn {
 			return true
 		}
-		h, ok := qr.r.gate.enter(ctx, slotRequest{queue: rec.Queue, prio: prioRevision, runID: runID}, func(string) {})
-		if !ok {
+		if !takeSlot() {
 			return false
 		}
-		hold, turn = h, true
-		h.setRun(runID)
+		turn = true
 		autoResumed = false
 		if troubled {
 			trouble("", time.Time{})
 		}
-		qr.r.awake.Hold()
 		rec.InTurn = true
 		qr.saveBuild(rec)
 		return true
@@ -364,12 +392,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// shutdown leaves a turn: still in the record, for the next start to
 	// close.
 	release := func() {
-		if turn {
-			turn = false
-			hold.release()
-			hold = nil
-			qr.r.awake.Release()
-		}
+		turn = false
+		giveSlot()
 	}
 	defer release()
 	endTurn := func() {
@@ -421,7 +445,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	defer stopSession()
 	closeAsk := func() {
-		askID, rec.AskStep = "", 0
+		askID, rec.AskStep, rec.OpenAsk = "", 0, false
 		askStep.Store(0)
 		qr.saveBuild(rec)
 	}
@@ -497,9 +521,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
 			}
 		}
-		if rec.AskStep > 0 {
+		if rec.OpenAsk || rec.AskStep > 0 {
 			post(elk.Progress{Kind: elk.ProgressRetract, Body: "The session restarted before an answer."})
-			rec.AskStep = 0
+			rec.AskStep, rec.OpenAsk = 0, false
 		}
 		if rec.InTurn {
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
@@ -515,15 +539,23 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			tell(c)
 			continue
 		}
-		var upgrade <-chan struct{}
-		if !turn {
-			upgrade = qr.r.upgradeStarted
-		}
 		select {
 		case <-ctx.Done():
 			// Shutting down: the build carries on at the next start.
 			return nil
-		case <-upgrade:
+		case <-qr.r.upgradeStarted:
+			// A newer Rein takes over, and does not wait on a builder who
+			// may never answer: the ask is retracted and the turn stopped,
+			// and the record keeps the turn for the next start to close.
+			qr.logf("build %s: leaving it for the restart", runID)
+			if askID != "" || rec.OpenAsk {
+				retract("Stopped for an update; ask again after it.")
+			}
+			if turn && sess != nil {
+				if s, ok := sess.(adapter.TurnStopper); ok {
+					_ = s.StopTurn(ctx)
+				}
+			}
 			return nil
 
 		case in := <-inbox:
@@ -538,6 +570,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			// The open ask's release; one for an ask already closed here
 			// (a poll that passed its step before it closed) is stale.
 			if a := in.Answer; a != nil && askID != "" && rec.AskStep > 0 && a.Step > rec.AskStep {
+				// The turn carries on: its slot and power hold come back
+				// first.
+				if !takeSlot() {
+					return nil
+				}
 				resp := adapter.PermissionResponse{ID: askID, Allow: a.Kind == "answer" && a.Body == "allow", Reason: "Not now"}
 				if sess != nil {
 					if err := sess.Respond(ctx, resp); err != nil {
@@ -609,6 +646,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					break
 				}
 				askID = p.ID
+				rec.OpenAsk = true
+				qr.saveBuild(rec)
+				giveSlot() // the builder may take a while
 				step := post(elk.Progress{Kind: elk.ProgressAsk, Body: orDefault(p.Summary, p.Tool), Why: askWhy(p.Kind)})
 				if step == 0 {
 					qr.logf("build %s: Elk did not say which step the ask landed on; its answer cannot be read", runID)

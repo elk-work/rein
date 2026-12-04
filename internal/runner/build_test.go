@@ -94,6 +94,13 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 // startLoop runs the daemon until the returned stop is called.
 func (h *harness) startLoop(opts runner.Options) (stop func() error) {
 	h.t.Helper()
+	_, stop = h.startRunner(opts)
+	return stop
+}
+
+// startRunner is startLoop that also hands back the runner.
+func (h *harness) startRunner(opts runner.Options) (r *runner.Runner, stop func() error) {
+	h.t.Helper()
 	if opts.StateDir == "" {
 		opts.StateDir = h.state()
 	}
@@ -111,7 +118,7 @@ func (h *harness) startLoop(opts runner.Options) (stop func() error) {
 		return runErr
 	}
 	h.t.Cleanup(func() { _ = stop() })
-	return stop
+	return r, stop
 }
 
 func (h *harness) state() string {
@@ -330,7 +337,7 @@ func TestBuildHoldsNoSlotBetweenTurns(t *testing.T) {
 	h := newHarness(t)
 	b := h.buildElk(nil)
 	assertion, starts, _ := countingAssertion()
-	h.startLoop(runner.Options{Assertion: assertion, PollInterval: 20 * time.Millisecond})
+	h.startLoop(runner.Options{Assertion: assertion, PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
 	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
 	waitFor(t, "the power hold to go", func() bool { return !assertion.Held() })
 	if *starts == 0 {
@@ -737,4 +744,73 @@ func TestBuildRefusesAnAgentWithoutLiveSessions(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// An upgrade restart does not wait for a builder who may never answer: an
+// open turn is stopped, its ask retracted, its slot and power hold given
+// back, and the build is left in its record for the new Rein to resume.
+func TestUpgradeDuringATurnLeavesTheBuildForTheNextStart(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	assertion, _, _ := countingAssertion()
+	r, stop := h.startRunner(runner.Options{Assertion: assertion})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	r.DrainForTest("test: a newer Rein is installed")
+	// The loop ends by itself; stop only collects what Run returned.
+	waitFor(t, "the build to let go", func() bool { return !assertion.Held() && len(h.reports("retract")) == 1 })
+	if err := stop(); !errors.Is(err, runner.ErrRestartForUpgrade) {
+		t.Fatalf("Run returned %v, want the restart", err)
+	}
+	if s.StopTurns() != 1 {
+		t.Errorf("stops = %d, want the turn stopped", s.StopTurns())
+	}
+	if assertion.Held() {
+		t.Error("the power hold outlived the build's loop")
+	}
+	blob, err := os.ReadFile(filepath.Join(h.state(), "builds", "run-1.json"))
+	if err != nil || !strings.Contains(string(blob), `"in_turn": true`) {
+		t.Errorf("record = %s (%v), want the build kept with its turn open", blob, err)
+	}
+}
+
+// While the builder thinks about an ask, the turn holds no slot: an
+// ordinary run claimed meanwhile is driven and submitted.
+func TestOpenAskGivesTheSlotBack(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+	h.startLoop(runner.Options{PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
+	s := h.session(0)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() { reply = elktest.Reply{Text: order("run-2")} })
+		return reply
+	})
+	waitFor(t, "an ordinary run submitted beside the open ask", func() bool {
+		return len(h.elk.CallsTo("submit_deliverable")) == 1
+	})
+	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "allow"}})
+	waitFor(t, "the answer", func() bool { return len(s.Responses()) == 1 })
+}
+
+// A record that says an ask was open is retracted on resume, whatever step
+// it holds.
+func TestResumeRetractsAnOpenAskWithNoStep(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"queue"`, `"open_ask":true,"queue"`, 1))
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the retract", func() bool { return len(h.reports("retract")) == 1 })
 }

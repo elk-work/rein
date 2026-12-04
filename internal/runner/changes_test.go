@@ -130,3 +130,17 @@ func TestChangesStopAtTheFileCap(t *testing.T) {
 		t.Errorf("changes = %d, want the cap of %d", len(got), maxChangedFiles)
 	}
 }
+
+func TestChangesRedactPaths(t *testing.T) {
+	wt := changesRepo(t)
+	writeFile(t, filepath.Join(wt.Dir, "AKIAIOSFODNN7EXAMPLE.txt"), "x\n")
+	got, _ := buildChanges(context.Background(), wt, (*secretenv.Redactor)(nil).WithKeyScan().String)
+	for _, c := range got {
+		if strings.Contains(c.Path, "AKIA") {
+			t.Errorf("a path carried a key: %q", c.Path)
+		}
+	}
+	if len(got) != 1 {
+		t.Errorf("changes = %+v", got)
+	}
+}

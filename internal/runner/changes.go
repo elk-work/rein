@@ -45,6 +45,7 @@ func buildChanges(ctx context.Context, wt *worktree.Worktree, redact func(string
 	var out []elk.BuildChange
 	total := 0
 	add := func(c elk.BuildChange, patch []byte) {
+		c.Path = redact(c.Path)
 		p := redact(string(patch))
 		if len(p) <= maxPatchBytes && total+len(p) <= maxPatchesBytes {
 			c.Patch = p

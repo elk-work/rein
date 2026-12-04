@@ -281,17 +281,21 @@ func runServiceSimple(cmd *cobra.Command, action string) error {
 
 func runServiceStatus(cmd *cobra.Command) error {
 	out := cmd.OutOrStdout()
+	name, err := service.ResolvedName()
+	if err != nil {
+		return err
+	}
 	if installed, running := service.LogonTaskInstalled(); installed {
 		state := "installed, not running"
 		if running {
 			state = "running"
 		}
-		fmt.Fprintf(out, "%s: %s (starts at sign-in, task %s)\n", service.Name, state, service.LogonTaskName)
+		fmt.Fprintf(out, "%s: %s (starts at sign-in, task %s)\n", name, state, service.LogonTaskName)
 		return nil
 	}
 	m, err := serviceManager(cmd, service.Config{})
 	if errors.Is(err, service.ErrNoManager) {
-		fmt.Fprintf(out, "%s: service manager unavailable\n", service.Name)
+		fmt.Fprintf(out, "%s: service manager unavailable\n", name)
 		return nil
 	}
 	if err != nil {
