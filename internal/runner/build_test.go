@@ -381,7 +381,7 @@ func writeRecord(t *testing.T, h *harness, wt string) {
 	_ = os.MkdirAll(wt, 0o700)
 	rec := map[string]any{"run_id": "run-1", "build_id": "bld-1", "session_id": "sess-1", "worktree_dir": wt,
 		"branch": buildBranch, "repo": filepath.Join(filepath.Dir(h.cfg.WorkDir), "scout"), "base_sha": "abc",
-		"queue": queue, "cursor": 4}
+		"queue": queue, "cursor": 4, "camp_instructions": "Ship small."}
 	blob, _ := json.Marshal(rec)
 	dir := filepath.Join(h.state(), "builds")
 	_ = os.MkdirAll(dir, 0o700)
@@ -400,6 +400,9 @@ func TestResumeBuildsAfterRestart(t *testing.T) {
 	s := h.session(0)
 	if sp := s.Spec(); sp.ResumeID != "sess-1" || sp.WorktreeDir != wt || !sp.Live {
 		t.Fatalf("resume spec = resume %q dir %q live %v", sp.ResumeID, sp.WorktreeDir, sp.Live)
+	}
+	if sp := s.Spec(); !strings.Contains(sp.SystemPrompt, "## This camp\n\nShip small.") {
+		t.Errorf("a resumed build lost its camp's instructions:\n%s", sp.SystemPrompt)
 	}
 	b.push(comment("carry on"))
 	waitFor(t, "the message", func() bool { return len(s.Sent()) == 1 })

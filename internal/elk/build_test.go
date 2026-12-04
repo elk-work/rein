@@ -15,13 +15,14 @@ func TestClaimRunReadsTheBuild(t *testing.T) {
 	s := elktest.New(t, testToken)
 	s.Reply("claim_run", elktest.Reply{Text: workOrder, Structured: map[string]any{
 		"run_id": "run-77",
-		"build":  map[string]any{"id": "bld-1", "branch": "elk/add-dark-mode-1a2b", "repository": "dummy", "session_id": nil},
+		"build": map[string]any{"id": "bld-1", "branch": "elk/add-dark-mode-1a2b", "repository": "dummy", "session_id": nil,
+			"camp_instructions": "Ship small."},
 	}})
 	wo, err := newClient(t, s).ClaimRun(context.Background(), elk.ClaimRequest{Queue: "q"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := elk.BuildOrder{ID: "bld-1", Branch: "elk/add-dark-mode-1a2b", Repository: "dummy"}
+	want := elk.BuildOrder{ID: "bld-1", Branch: "elk/add-dark-mode-1a2b", Repository: "dummy", CampInstructions: "Ship small."}
 	if wo.Build == nil || *wo.Build != want {
 		t.Fatalf("build = %+v, want %+v", wo.Build, want)
 	}

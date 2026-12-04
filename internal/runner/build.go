@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -61,6 +62,8 @@ type buildRecord struct {
 	AskStep int `json:"ask_step,omitempty"`
 	// InTurn is a turn a session that died never said had ended.
 	InTurn bool `json:"in_turn,omitempty"`
+	// CampInstructions are the camp's, from the claim, kept for a resume.
+	CampInstructions string `json:"camp_instructions,omitempty"`
 }
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
@@ -158,15 +161,43 @@ func newSessionID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
+// The layers of a build's appended system prompt, in order: Elk's build
+// rules, the camp's instructions, and the repository's own as the authority
+// on code. Claude Code ranks --append-system-prompt above CLAUDE.md
+// (measured on 2.1.336), which is why the last line hands code questions
+// back to the repository.
+const (
+	buildRepoAuthority = "The repository's own CLAUDE.md or AGENTS.md is the authority on how to build, " +
+		"test and style code here; follow it."
+	// Claude Code reads CLAUDE.md and never AGENTS.md (2.1.336).
+	buildReadAgentsMD = "Read AGENTS.md at the repository root before starting; it holds this repository's instructions."
+)
+
 // buildSystemPrompt is a build's standing instruction. Not prompt.md: a build
 // has no deliverable, no Elk tools and no landing step.
-func buildSystemPrompt(wt *worktree.Worktree) string {
-	return "You are working on a build with the person who started it, in the folder " + wt.Dir +
+func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
+	var b strings.Builder
+	b.WriteString("You are working on a build with the person who started it, in the folder " + wt.Dir +
 		", on the branch " + wt.Branch + ". They read everything you write and steer you turn by turn: " +
-		"do what their latest message asks, then end your turn with a short note of what you did and what " +
-		"is next. Work inside this folder. Installs, network calls, pushes and deleting files that existed " +
-		"before the build are put to the person first; if one is declined, carry on without it and say so. " +
-		"Never push or open a pull request unless they ask."
+		"do what their latest message asks, then end your turn with a short note of what you did and what is next.\n\n" +
+		"Stay inside this camp's work. If something they ask belongs elsewhere, say so and recommend the camp it " +
+		"belongs to, or offer to hand it to the Assistant, rather than doing it here.\n\n" +
+		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
+		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
+		"say so. Never push or open a pull request unless they ask.")
+	if camp = strings.TrimSpace(camp); camp != "" {
+		b.WriteString("\n\n## This camp\n\n" + camp)
+	}
+	b.WriteString("\n\n" + buildRepoAuthority)
+	if exists(filepath.Join(wt.Dir, "AGENTS.md")) && !exists(filepath.Join(wt.Dir, "CLAUDE.md")) {
+		b.WriteString("\n\n" + buildReadAgentsMD)
+	}
+	return b.String()
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // askWhy is the ask's second line, by kind.
@@ -249,7 +280,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			sid = newSessionID()
 		}
 		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: sid, WorktreeDir: wt.Dir,
-			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q)}
+			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
+			CampInstructions: wo.Build.CampInstructions}
 	}
 	qr.saveBuild(rec)
 
@@ -259,7 +291,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	spec := adapter.RunSpec{
 		RunID: runID, Auth: qr.q.Auth, AgentKind: qr.q.AgentKind,
-		SystemPrompt:   buildSystemPrompt(wt),
+		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions),
 		PermissionMode: adapter.PermissionFull,
 		Model:          choice.Model, Effort: choice.Effort,
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},

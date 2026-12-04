@@ -501,6 +501,8 @@ type BuildOrder struct {
 	ID, Branch, Repository string
 	// SessionID is the agent session the build already has, or "".
 	SessionID string
+	// CampInstructions is what the build's camp tells its agents, or "".
+	CampInstructions string
 }
 
 // rehandRE is the sentence Elk puts before a work order it hands back to the
@@ -690,12 +692,16 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			Branch     string  `json:"branch"`
 			Repository string  `json:"repository"`
 			SessionID  *string `json:"session_id"`
+			Camp       *string `json:"camp_instructions"`
 		} `json:"build"`
 	}
 	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
 		wo.Build = &BuildOrder{ID: b.Build.ID, Branch: b.Build.Branch, Repository: b.Build.Repository}
 		if b.Build.SessionID != nil {
 			wo.Build.SessionID = *b.Build.SessionID
+		}
+		if b.Build.Camp != nil {
+			wo.Build.CampInstructions = strings.TrimSpace(*b.Build.Camp)
 		}
 	}
 	return wo, nil

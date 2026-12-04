@@ -1,0 +1,58 @@
+package runner
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/elk-work/rein/internal/worktree"
+)
+
+// A build's appended system prompt is three layers, in order: Elk's build
+// rules, the camp's instructions, then the repository's own instructions as
+// the authority on code.
+func TestBuildPromptLayers(t *testing.T) {
+	wt := &worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}
+	got := buildSystemPrompt(wt, "Ship small. Ask Sarah about pricing copy.")
+	rules := strings.Index(got, "Stay inside this camp")
+	camp := strings.Index(got, "## This camp\n\nShip small. Ask Sarah about pricing copy.")
+	repo := strings.Index(got, buildRepoAuthority)
+	if rules < 0 || camp < 0 || repo < 0 || !(rules < camp && camp < repo) {
+		t.Fatalf("layers out of order or missing (rules %d, camp %d, repo %d):\n%s", rules, camp, repo, got)
+	}
+	for _, want := range []string{"the Assistant", "worktree", "deleting files that existed before the build"} {
+		if !strings.Contains(got[:camp], want) {
+			t.Errorf("the build rules do not say %q", want)
+		}
+	}
+
+	if got := buildSystemPrompt(wt, "  "); strings.Contains(got, "This camp") {
+		t.Errorf("no camp instructions, but a camp heading:\n%s", got)
+	}
+}
+
+// Claude Code reads CLAUDE.md and not AGENTS.md, so a repository that keeps
+// only AGENTS.md is pointed at it.
+func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
+	agentsOnly := t.TempDir()
+	if err := os.WriteFile(filepath.Join(agentsOnly, "AGENTS.md"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: agentsOnly}, ""); !strings.HasSuffix(got, buildReadAgentsMD) {
+		t.Errorf("AGENTS.md only: no pointer to it:\n%s", got)
+	}
+
+	both := t.TempDir()
+	for _, f := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if err := os.WriteFile(filepath.Join(both, f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: both}, ""); strings.Contains(got, buildReadAgentsMD) {
+		t.Errorf("CLAUDE.md present: pointed at AGENTS.md anyway:\n%s", got)
+	}
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir()}, ""); strings.Contains(got, buildReadAgentsMD) {
+		t.Errorf("no AGENTS.md: pointed at it anyway")
+	}
+}
