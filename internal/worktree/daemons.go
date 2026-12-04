@@ -87,6 +87,12 @@ func (m *Manager) stopBuildDaemons(dir string) []string {
 	return stopped
 }
 
+// startSlack is how far a process's start, as ps reads it, may fall before
+// the build's start and still be the build's. Linux derives it from the boot
+// time, which drifts from the wall clock by seconds; the folder is the
+// build's own, so nothing of the person's starts in it that close before.
+var startSlack = 2 * time.Minute
+
 // processStopGrace is how long a build's leftover processes have to exit
 // before they are killed.
 const processStopGrace = 5 * time.Second
@@ -127,7 +133,7 @@ func (m *Manager) StopProcessesIn(_ context.Context, dir string, since time.Time
 			continue
 		}
 		tty, started, err := processTTYAndStart(pid)
-		if err != nil || tty || since.IsZero() || started.Before(since.Truncate(time.Second)) {
+		if err != nil || tty || since.IsZero() || started.Before(since.Truncate(time.Second).Add(-startSlack)) {
 			m.log("worktree: left pid %d in %s: not the build's", pid, dir)
 			continue
 		}

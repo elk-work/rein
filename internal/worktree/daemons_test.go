@@ -131,6 +131,9 @@ func TestStopProcessesInSparesRein(t *testing.T) {
 	// The person's own, there before the build began: never stopped.
 	theirs, _ := standIn(t, dir, "the-persons-editor")
 	time.Sleep(1100 * time.Millisecond) // ps reads start times to the second
+	old := *worktree.StartSlack
+	*worktree.StartSlack = 0 // ps and this clock agree here, to the second
+	t.Cleanup(func() { *worktree.StartSlack = old })
 	since := time.Now()
 	server, serverGone := standIn(t, dir, "a-dev-server")
 	self := os.Getpid()
