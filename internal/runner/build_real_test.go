@@ -3,8 +3,7 @@
 package runner_test
 
 import (
-	"bufio"
-	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,34 +59,27 @@ func startServer(t *testing.T, dir string) (cmd *exec.Cmd, done <-chan struct{})
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not on PATH")
 	}
-	cmd = exec.Command("python3", "-u", "-m", "http.server", "0", "--bind", "127.0.0.1")
-	cmd.Dir = dir
-	out, err := cmd.StdoutPipe()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	cmd = exec.Command("python3", "-m", "http.server", strings.TrimPrefix(addr, "127.0.0.1:"), "--bind", "127.0.0.1")
+	cmd.Dir = dir
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
-	}
-	serving := make(chan struct{})
-	go func() {
-		sc := bufio.NewScanner(out)
-		for sc.Scan() {
-			if strings.Contains(sc.Text(), "Serving HTTP") {
-				close(serving)
-				break
-			}
-		}
-		_, _ = io.Copy(io.Discard, out)
-	}()
-	select {
-	case <-serving:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the server never started")
 	}
 	gone := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(gone) }()
 	t.Cleanup(func() { _ = cmd.Process.Kill(); <-gone })
+	eventually(t, "the server serving", time.Minute, func() bool {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			_ = c.Close()
+		}
+		return err == nil
+	})
 	return cmd, gone
 }
 
