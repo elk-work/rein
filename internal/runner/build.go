@@ -1105,7 +1105,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				if !te.LimitUntil.IsZero() {
 					// No resume until the builder says Try again.
-					body = "Your Claude Code limit resets at " + te.LimitUntil.Local().Format("3:04 PM") + "."
+					body = "Your usage limit resets at " + te.LimitUntil.Local().Format("3:04 PM") + "."
 				}
 				switch {
 				case capSentence != "":

@@ -559,7 +559,7 @@ func TestLimitTurnSetsTroubleNotCrash(t *testing.T) {
 		}
 		return false
 	})
-	want := "Your Claude Code limit resets at " + until.Local().Format("3:04 PM") + "."
+	want := "Your usage limit resets at " + until.Local().Format("3:04 PM") + "."
 	if got := h.reports("turn_end"); len(got) != 1 || got[0] != want {
 		t.Errorf("turn end = %q, want %q", got, want)
 	}
