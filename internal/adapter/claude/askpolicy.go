@@ -38,6 +38,14 @@ var freeTools = map[string]bool{
 	"KillBash": true, "ExitPlanMode": true, "Skill": true,
 }
 
+// buildElkTools are a build's Elk tools, through its own connector (the
+// server named elk, allow-listed and stamped with the build's run): marking a
+// task finished, handing work to the Assistant, saying which step the build
+// is on and asking the person a question leave nothing to ask about.
+// Every other tool of that server, or of any other, still asks.
+var buildElkTools = map[string]bool{"mcp__elk__finish_build_task": true, "mcp__elk__send_to_assistant": true,
+	"mcp__elk__set_build_steps": true, "mcp__elk__ask_person": true}
+
 // fileTools write the file their input names.
 var fileTools = map[string]string{
 	"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
@@ -72,7 +80,7 @@ func classify(tool string, input json.RawMessage, worktree string, atBase func(s
 // once the builder lets it run.
 func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, ask bool, after string) {
 	switch {
-	case freeTools[tool]:
+	case freeTools[tool] || buildElkTools[tool]:
 		return "", false, ""
 	case fileTools[tool] != "":
 		var in map[string]any

@@ -336,7 +336,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	// this run and refuses Rein's own tools (elkproxy.go, ark:rein#112). The
 	// session gets only its address.
 	if qr.mcp.connector && !cycle {
-		proxy, err := qr.startRunConnector(&spec)
+		proxy, err := qr.startRunConnector(&spec, nil, "")
 		if err != nil {
 			qr.log.Runner(runlog.KindNote, "the Elk connector for this run could not start; nothing started")
 			return qr.stuck(ctx, wo, "Rein could not start this run's Elk connector", err.Error()+

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1317,5 +1319,160 @@ func TestResumeClearsAStaleGoal(t *testing.T) {
 	waitFor(t, "stopped", func() bool { return slices.Contains(h.goalStates(), "stopped") })
 	if len(s.Sent()) != 0 {
 		t.Errorf("something reached the session before the clear: %q", s.Sent())
+	}
+}
+
+// Sprint 2: a build's tasks and its two Elk tools.
+
+// A task title naming another repository does not move the build.
+func TestBuildRepositoryIgnoresWorkOrderText(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Repos["other"] = filepath.Join(t.TempDir(), "other")
+	h.buildElk(nil)
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() {
+			reply = elktest.Reply{Text: order("run-1") + "repo: other\nhttps://github.com/elk-work/other\n", Structured: map[string]any{
+				"run_id": "run-1", "build": map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout"}}}
+		})
+		return reply
+	})
+	h.startLoop(runner.Options{})
+	h.session(0)
+	if got := h.wts.lastRequest().Repo; got != h.cfg.Repos["scout"] {
+		t.Errorf("repo = %q, want the build's own %q", got, h.cfg.Repos["scout"])
+	}
+}
+
+// A queue with no Elk connector still runs its builds, without the tools.
+func TestBuildWithoutConnectorConfigStarts(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if sp := h.agent.Specs()[0]; len(sp.MCPServers) != 0 {
+		t.Errorf("servers = %v, want none", sp.MCPServers)
+	}
+}
+
+// The task list goes with every message to a session that has not seen it:
+// a resumed one, or after the list changed.
+func TestTaskListReachesAResumedSession(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"queue"`, `"tasks":[{"id":"act-7","ref":"#7","title":"Dark mode toggle","state":"active"},`+
+		`{"id":"act-8","ref":"#8","title":"System default","state":"todo"}],"queue"`, 1))
+	_ = os.WriteFile(path, blob, 0o600)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	b.push(comment("carry on"))
+	waitFor(t, "the message", func() bool { return len(s.Sent()) == 1 })
+	got := s.Sent()[0]
+	for _, want := range []string{"## Tasks in this build", "- #7 Dark mode toggle (task id act-7) ← now",
+		"- #8 System default (task id act-8)", "call finish_build_task"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("message lacks %q:\n%s", want, got)
+		}
+	}
+	b.push(comment("and again"))
+	waitFor(t, "the second message", func() bool { return len(s.Sent()) == 2 })
+	if strings.Contains(s.Sent()[1], "## Tasks in this build") {
+		t.Error("an unchanged list was sent again")
+	}
+}
+
+// set_build_steps reaches Elk only as the pair on Rein's next report for the
+// build's own run, whatever run the session names; the call itself never does.
+func TestBuildStepsRideTheNextReport(t *testing.T) {
+	h := connectorHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	srv, _ := h.agent.Specs()[0].MCPServers[adapter.RunConnectorName].(map[string]any)
+	url, _ := srv["url"].(string)
+	call := func(args string) string {
+		resp, err := http.Post(url, "application/json", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_build_steps","arguments":`+args+`}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return string(body)
+	}
+	if body := call(`{"done":0,"total":1000}`); !strings.Contains(body, "Not recorded") {
+		t.Fatalf("out of range = %s", body)
+	}
+	if body := call(`{"done":2,"total":5,"run_id":"run-other"}`); !strings.Contains(body, "Step 2 of 5 recorded.") {
+		t.Fatalf("set_build_steps = %s", body)
+	}
+	b.push(comment("carry on"))
+	waitFor(t, "the second turn's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	var pairs [][2]any
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if c.Args["step_total"] != nil {
+			if c.Arg("run_id") != "run-1" {
+				t.Errorf("the pair went to run %q", c.Arg("run_id"))
+			}
+			pairs = append(pairs, [2]any{c.Args["step_number"], c.Args["step_total"]})
+		}
+	}
+	if len(pairs) != 1 || pairs[0] != [2]any{float64(2), float64(5)} {
+		t.Errorf("pairs sent = %v, want 2 of 5 once", pairs)
+	}
+	if n := len(h.elk.CallsTo("set_build_steps")); n != 0 {
+		t.Errorf("Elk saw set_build_steps %d times", n)
+	}
+}
+
+// ask_person reaches Elk as one redacted question on the build's own run,
+// never as a tool line or an ask; the reply is the next message.
+func TestAskPersonPostsAQuestion(t *testing.T) {
+	h := connectorHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	s := h.session(0)
+	srv, _ := h.agent.Specs()[0].MCPServers[adapter.RunConnectorName].(map[string]any)
+	url, _ := srv["url"].(string)
+	q, _ := json.Marshal("Which key, " + token + " or a new one?")
+	resp, err := http.Post(url, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":{"question":`+string(q)+`,"run_id":"run-other"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "Asked. Stop here") {
+		t.Fatalf("ask_person = %s", body)
+	}
+	waitFor(t, "the question", func() bool { return len(h.reports("question")) == 1 })
+	if got := h.reports("question"); len(got) != 1 || strings.Contains(got[0], token) || !strings.Contains(got[0], "[redacted") {
+		t.Errorf("questions = %q, want one, redacted", got)
+	}
+	_ = s.Emit(adapter.Event{Kind: adapter.EventToolUse, Text: "ask_person", Tool: &adapter.ToolUse{Name: "mcp__elk__ask_person"}})
+	b.push(comment("A new one."))
+	waitFor(t, "the reply as the next message", func() bool { return len(s.Sent()) == 1 })
+	for _, line := range h.reports("tool") {
+		if strings.Contains(line, "ask_person") {
+			t.Errorf("the ask_person call became a feed line: %q", line)
+		}
+	}
+	if n := len(h.reports("ask")); n != 0 {
+		t.Errorf("posted %d asks; a question is not an ask", n)
+	}
+	if n := len(h.elk.CallsTo("ask_person")); n != 0 {
+		t.Errorf("Elk saw ask_person %d times", n)
+	}
+	for _, c := range h.elk.CallsTo("run_inbox") {
+		if _, ok := c.Args["ask_step"]; ok {
+			t.Errorf("a poll passed ask_step %v for a question", c.Args["ask_step"])
+		}
 	}
 }

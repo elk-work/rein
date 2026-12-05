@@ -35,7 +35,7 @@ func TestCodexRunConnectorIsDeclaredAndProxied(t *testing.T) {
 	qr := &queueRunner{r: &Runner{}, mcp: l, elkToken: "test-only-token"}
 	qr.r.opts.Config.Elk.MCPURL = upstream.URL
 	spec := adapter.RunSpec{MCPServers: qr.mcpServersForRun(), DeniedTools: l.denied}
-	proxy, err := qr.startRunConnector(&spec)
+	proxy, err := qr.startRunConnector(&spec, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,8 +32,10 @@ const maxShipChanges = 20
 // shipBuild ships wt's branch. title is the build's sentence as a pull
 // request title, sentence the body's first line, actionID the task the pull
 // request closes.
+// alsoCloses are the build's finished tasks, each closed by the same pull
+// request.
 func shipBuild(ctx context.Context, g GitHubLanding, wt *worktree.Worktree, title, sentence, actionID string,
-	changes []elk.BuildChange, redact func(string) string) shipResult {
+	alsoCloses []string, changes []elk.BuildChange, redact func(string) string) shipResult {
 	if actionID == "" {
 		return shipResult{Problem: "Elk couldn't tell which task this build belongs to, so it can't open a pull request for it."}
 	}
@@ -75,7 +77,7 @@ func shipBuild(ctx context.Context, g GitHubLanding, wt *worktree.Worktree, titl
 	}
 
 	// 4. Open one.
-	args := []string{"pr", "create", "--head", wt.Branch, "--title", redact(title), "--body", redact(shipBody(sentence, changes, actionID))}
+	args := []string{"pr", "create", "--head", wt.Branch, "--title", redact(title), "--body", redact(shipBody(sentence, changes, actionID, alsoCloses))}
 	if base, ok := strings.CutPrefix(wt.BaseRef, "origin/"); ok && base != "" {
 		args = append(args, "--base", base)
 	}
@@ -148,7 +150,7 @@ func lastLine(s string) string {
 }
 
 // shipBody is the pull request's body, before redaction.
-func shipBody(sentence string, changes []elk.BuildChange, actionID string) string {
+func shipBody(sentence string, changes []elk.BuildChange, actionID string, alsoCloses []string) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(sentence))
 	if len(changes) > 0 {
@@ -163,6 +165,12 @@ func shipBody(sentence string, changes []elk.BuildChange, actionID string) strin
 	} else {
 		b.WriteString("\n")
 	}
-	b.WriteString("\nCloses elk:" + actionID + "\n\nOpened from an Elk build.\n")
+	b.WriteString("\nCloses elk:" + actionID + "\n")
+	for _, id := range alsoCloses {
+		if id != actionID {
+			b.WriteString("Closes elk:" + id + "\n")
+		}
+	}
+	b.WriteString("\nOpened from an Elk build.\n")
 	return b.String()
 }

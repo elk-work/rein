@@ -269,3 +269,19 @@ func TestClassifyClosesTheReviewGaps(t *testing.T) {
 	asks("network", "make")
 	checkRows(t, wt, baseFiles, rows)
 }
+
+// Review Focus 4 (Sprint 2): a build's two Elk tools raise no ask; every
+// other Elk tool, and the same names on another server, still do.
+func TestBuildElkToolsRaiseNoAsk(t *testing.T) {
+	wt := policyWorktree(t)
+	checkRows(t, wt, baseFiles, []policyRow{
+		{"mcp__elk__finish_build_task", `{"task_id":"act-7"}`, "", false},
+		{"mcp__elk__send_to_assistant", `{"request":"x"}`, "", false},
+		{"mcp__elk__set_build_steps", `{"done":0,"total":3}`, "", false},
+		{"mcp__other__set_build_steps", `{}`, "network", true},
+		{"mcp__elk__ask_person", `{"question":"Blue or green?"}`, "", false},
+		{"mcp__other__ask_person", `{}`, "network", true},
+		{"mcp__elk__create_action", `{}`, "network", true},
+		{"mcp__other__finish_build_task", `{}`, "network", true},
+	})
+}

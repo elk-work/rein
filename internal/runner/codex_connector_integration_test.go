@@ -80,7 +80,7 @@ func TestIntegrationCodexRunConnector(t *testing.T) {
 	qr := &queueRunner{r: &Runner{}, mcp: l, elkToken: "fake-test-token"}
 	qr.r.opts.Config.Elk.MCPURL = upstream.URL
 	spec := adapter.RunSpec{}
-	proxy, err := qr.startRunConnector(&spec)
+	proxy, err := qr.startRunConnector(&spec, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
