@@ -22,6 +22,7 @@ const (
 	ToolAskElk            = "ask_elk"
 	ToolRunInbox          = "run_inbox"
 	ToolUpdateBuild       = "update_build"
+	ToolCreateImageUpload = "create_image_upload"
 	ToolSubmitDeliverable = "submit_deliverable"
 	ToolHeartbeatExecutor = "heartbeat_executor"
 	// ToolReconnectOwnCredential replaces the calling queue's credential, with
@@ -518,6 +519,9 @@ type BuildOrder struct {
 	GoalRev int
 	// Tasks are the build's tasks, in order, nil for none.
 	Tasks []BuildTask
+	// Snapshots is the builder's switch for snapshots of the Preview
+	// (scout 0930); run_inbox says it again on every reply.
+	Snapshots bool
 }
 
 // ActionIDIn reads the List item id out of a work order's text, "" when it
@@ -720,6 +724,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			Goal       *string     `json:"goal"`
 			GoalRev    int         `json:"goal_rev"`
 			Tasks      []BuildTask `json:"tasks"`
+			Snapshots  bool        `json:"snapshots"`
 		} `json:"build"`
 	}
 	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
@@ -733,7 +738,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 		if b.Build.Goal != nil {
 			wo.Build.Goal = strings.TrimSpace(*b.Build.Goal)
 		}
-		wo.Build.GoalRev, wo.Build.Tasks = b.Build.GoalRev, b.Build.Tasks
+		wo.Build.GoalRev, wo.Build.Tasks, wo.Build.Snapshots = b.Build.GoalRev, b.Build.Tasks, b.Build.Snapshots
 	}
 	return wo, nil
 }
@@ -861,6 +866,9 @@ type Progress struct {
 	// StepNumber of StepTotal is the run's step (scout 0495), sent only
 	// when StepTotal is set; 0 of N is a plan with nothing done yet.
 	StepNumber, StepTotal int
+	// Needs is whose call a question is, one of scout's responsibility verbs
+	// (0924), sent only when set: Elk asks whoever holds it in the camp.
+	Needs string
 }
 
 // PlanItem is one line of the agent's plan; Status is pending, in_progress
@@ -907,6 +915,7 @@ func (c *Client) ReportProgress(ctx context.Context, p Progress) (*ToolResult, e
 	if p.StepTotal > 0 {
 		args["step_number"], args["step_total"] = p.StepNumber, p.StepTotal
 	}
+	putIf(args, "needs", p.Needs)
 	p.Usage.put(args)
 
 	res, err := c.call(ctx, ToolReportProgress, args)
@@ -954,6 +963,9 @@ type Inbox struct {
 	// Goal is a build's goal newer than the goal_rev the poll passed, or
 	// nil. Its Text is "" when the builder removed it.
 	Goal *InboxGoal
+	// Snapshots is a build's snapshots switch, said on every reply; false
+	// from an Elk that does not say it.
+	Snapshots bool
 }
 
 // InboxGoal is a build's goal as the builder last set it.
@@ -998,13 +1010,14 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 		return nil, err
 	}
 	var body struct {
-		Comments string  `json:"comments"`
-		Cursor   *int    `json:"cursor"`
-		Status   string  `json:"status"`
-		Model    *string `json:"model"`
-		StopTurn bool    `json:"stop_turn"`
-		Ship     bool    `json:"ship"`
-		Answer   *struct {
+		Comments  string  `json:"comments"`
+		Cursor    *int    `json:"cursor"`
+		Status    string  `json:"status"`
+		Model     *string `json:"model"`
+		StopTurn  bool    `json:"stop_turn"`
+		Ship      bool    `json:"ship"`
+		Snapshots bool    `json:"snapshots"`
+		Answer    *struct {
 			Step int    `json:"step"`
 			Kind string `json:"kind"`
 			Body string `json:"body"`
@@ -1025,7 +1038,7 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 	if body.Model != nil {
 		in.Model = strings.TrimSpace(*body.Model)
 	}
-	in.StopTurn, in.Ship = body.StopTurn, body.Ship
+	in.StopTurn, in.Ship, in.Snapshots = body.StopTurn, body.Ship, body.Snapshots
 	if a := body.Answer; a != nil {
 		in.Answer = &InboxAnswer{Step: a.Step, Kind: strings.TrimSpace(a.Kind), Body: strings.TrimSpace(a.Body)}
 	}
@@ -1062,6 +1075,9 @@ type BuildUpdate struct {
 	// and ends the request. ShipDone ends a refused request without one.
 	PRURL    string
 	ShipDone bool
+	// Snapshot is a snapshot's path, uploaded to the URL
+	// [Client.CreateSnapshotUpload] signed: Elk records it on the build.
+	Snapshot string
 }
 
 // UpdateBuild records a build's session id, changes or trouble on the build
@@ -1092,6 +1108,7 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 	}
 	putIf(args, "goal_state", u.GoalState)
 	putIf(args, "pr_url", u.PRURL)
+	putIf(args, "snapshot", u.Snapshot)
 	if u.ShipDone {
 		args["ship_done"] = true
 	}
@@ -1115,6 +1132,30 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 		return nr
 	}
 	return res.Err()
+}
+
+// CreateSnapshotUpload asks Elk to sign an upload of one PNG snapshot of a
+// build's Preview (create_image_upload with snapshot, scout 0930): the path to
+// record with [BuildUpdate.Snapshot] and the URL to PUT the bytes to. Both are
+// read from the structured reply only; a refusal is an error with Elk's
+// sentence.
+func (c *Client) CreateSnapshotUpload(ctx context.Context, runID string) (path, uploadURL string, err error) {
+	res, err := c.call(ctx, ToolCreateImageUpload, map[string]any{"run_id": runID, "content_type": "image/png", "snapshot": true})
+	if err != nil {
+		return "", "", err
+	}
+	if err := res.Err(); err != nil {
+		return "", "", err
+	}
+	var body struct {
+		Path      string `json:"path"`
+		UploadURL string `json:"upload_url"`
+	}
+	if json.Unmarshal(res.Structured, &body) != nil || body.Path == "" || body.UploadURL == "" {
+		// Not res.Text: it carries the signed upload URL.
+		return "", "", errors.New("elk: create_image_upload gave no path and upload URL")
+	}
+	return body.Path, body.UploadURL, nil
 }
 
 // CommentsIn returns the task comments Elk delivered in a reply, from the

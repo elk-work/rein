@@ -40,6 +40,15 @@ type buildElk struct {
 	// ship is the builder's Ship, on every reply until a pull request (or a
 	// refusal) ends it or a message cancels it, as Elk does.
 	ship bool
+	// snapshots is the builder's snapshots switch, on the claim and on every
+	// run_inbox reply, as Elk says it.
+	snapshots bool
+}
+
+func (b *buildElk) setSnapshots(on bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.snapshots = on
 }
 
 func (b *buildElk) requestShip() {
@@ -73,9 +82,13 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
 		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
 		once.Do(func() {
+			b.mu.Lock()
+			snapshots := b.snapshots
+			b.mu.Unlock()
 			reply = elktest.Reply{Text: order("run-1"), Structured: map[string]any{
 				"run_id": "run-1",
-				"build":  map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID},
+				"build": map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID,
+					"snapshots": snapshots},
 			}}
 		})
 		return reply
@@ -105,6 +118,7 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		}
 		cur := b.cur
 		ship := b.ship
+		snapshots := b.snapshots
 		b.mu.Unlock()
 		if next == nil {
 			time.Sleep(10 * time.Millisecond)
@@ -114,6 +128,9 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 			next["status"] = "running"
 		}
 		next["cursor"] = cur
+		if next["snapshots"] == nil {
+			next["snapshots"] = snapshots
+		}
 		if _, ok := args["goal_rev"]; ok {
 			next["ship"] = ship
 		}
@@ -542,7 +559,7 @@ func TestLimitTurnSetsTroubleNotCrash(t *testing.T) {
 		}
 		return false
 	})
-	want := "Your Claude Code limit resets at " + until.Local().Format("3:04 PM") + "."
+	want := "Your usage limit resets at " + until.Local().Format("3:04 PM") + "."
 	if got := h.reports("turn_end"); len(got) != 1 || got[0] != want {
 		t.Errorf("turn end = %q, want %q", got, want)
 	}
@@ -1473,6 +1490,55 @@ func TestAskPersonPostsAQuestion(t *testing.T) {
 	for _, c := range h.elk.CallsTo("run_inbox") {
 		if _, ok := c.Args["ask_step"]; ok {
 			t.Errorf("a poll passed ask_step %v for a question", c.Args["ask_step"])
+		}
+	}
+}
+
+// askPersonVia calls ask_person through the build's own connector.
+func askPersonVia(t *testing.T, h *harness, args string) string {
+	t.Helper()
+	srv, _ := h.agent.Specs()[0].MCPServers[adapter.RunConnectorName].(map[string]any)
+	url, _ := srv["url"].(string)
+	resp, err := http.Post(url, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":`+args+`}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return string(body)
+}
+
+// Sprint 3: a question with a kind reaches Elk as one question whose needs
+// names it, so Elk asks whoever holds that call.
+func TestAskPersonWithKindPostsNeeds(t *testing.T) {
+	h := connectorHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if body := askPersonVia(t, h, `{"question":"Which shade of pine?","kind":"taste"}`); !strings.Contains(body, "Asked. Stop here") {
+		t.Fatalf("ask_person = %s", body)
+	}
+	waitFor(t, "the question", func() bool { return len(h.reports("question")) == 1 })
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if c.Arg("kind") == "question" && c.Arg("needs") != "taste" {
+			t.Errorf("needs = %v, want taste", c.Args["needs"])
+		}
+	}
+}
+
+func TestAskPersonWithoutKindSendsNoNeeds(t *testing.T) {
+	h := connectorHarness(t)
+	h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if body := askPersonVia(t, h, `{"question":"Which shade of pine?"}`); !strings.Contains(body, "Asked. Stop here") {
+		t.Fatalf("ask_person = %s", body)
+	}
+	waitFor(t, "the question", func() bool { return len(h.reports("question")) == 1 })
+	for _, c := range h.elk.CallsTo("report_progress") {
+		if _, ok := c.Args["needs"]; ok {
+			t.Errorf("a %s report carried needs %v", c.Arg("kind"), c.Args["needs"])
 		}
 	}
 }

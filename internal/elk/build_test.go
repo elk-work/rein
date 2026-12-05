@@ -3,6 +3,7 @@ package elk_test
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,5 +201,89 @@ func TestClaimRunReadsTheBuildsTasks(t *testing.T) {
 	want := []elk.BuildTask{{ID: "act-7", Ref: "#7", Title: "Toggle", State: "active"}, {ID: "act-8", Title: "Default", State: "todo"}}
 	if err != nil || !reflect.DeepEqual(wo.Build.Tasks, want) {
 		t.Fatalf("tasks = %+v, %v", wo.Build.Tasks, err)
+	}
+}
+
+// Sprint 3: the snapshots switch rides the claim and every run_inbox reply.
+func TestInboxReadsSnapshots(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("claim_run", elktest.Reply{Text: workOrder, Structured: map[string]any{"run_id": "run-77",
+		"build": map[string]any{"id": "bld-1", "branch": "b", "repository": "dummy", "snapshots": true}}})
+	c := newClient(t, s)
+	wo, err := c.ClaimRun(context.Background(), elk.ClaimRequest{Workspace: "Elk Scout", Queue: "mac-claude"})
+	if err != nil || wo.Build == nil || !wo.Build.Snapshots {
+		t.Fatalf("build = %#v, %v; want snapshots on", wo.Build, err)
+	}
+	s.Reply("run_inbox", elktest.Reply{Structured: map[string]any{"cursor": 1, "status": "running", "snapshots": true}})
+	in, err := c.RunInbox(context.Background(), "run-77", 0, 0, 0)
+	if err != nil || !in.Snapshots {
+		t.Fatalf("inbox = %#v, %v; want snapshots on", in, err)
+	}
+	s.Reply("run_inbox", elktest.Reply{Structured: map[string]any{"cursor": 1, "status": "running"}})
+	if in, _ = c.RunInbox(context.Background(), "run-77", 0, 0, 0); in.Snapshots {
+		t.Error("a reply without snapshots read as on")
+	}
+}
+
+// A snapshot upload is signed by create_image_upload and read from its
+// structured reply only; a refusal is an error carrying Elk's sentence.
+func TestCreateSnapshotUpload(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("create_image_upload", elktest.Reply{Text: "PUT the PNG.", Structured: map[string]any{
+		"path": "ws-1/bld-1/a.png", "upload_url": "https://x.supabase.co/upload/sign/a?token=t"}})
+	c := newClient(t, s)
+	path, u, err := c.CreateSnapshotUpload(context.Background(), "run-77")
+	if err != nil || path != "ws-1/bld-1/a.png" || u != "https://x.supabase.co/upload/sign/a?token=t" {
+		t.Fatalf("upload = %q %q %v", path, u, err)
+	}
+	args := s.CallsTo("create_image_upload")[0].Args
+	if args["run_id"] != "run-77" || args["content_type"] != "image/png" || args["snapshot"] != true {
+		t.Errorf("args = %v", args)
+	}
+	s.Reply("create_image_upload", elktest.Reply{Text: "Snapshots are off for this build.", IsError: true})
+	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77"); err == nil || !strings.Contains(err.Error(), "Snapshots are off") {
+		t.Errorf("a refusal = %v", err)
+	}
+	// The reply's text carries the signed URL: the error never repeats it.
+	s.Text("create_image_upload", "Upload URL: https://x/y?token=secret-sig")
+	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77"); err == nil {
+		t.Error("a reply with no structured path was taken")
+	} else if strings.Contains(err.Error(), "secret-sig") {
+		t.Errorf("the error carries the upload token: %v", err)
+	}
+}
+
+func TestUpdateBuildSnapshot(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Text("update_build", "Snapshot saved.")
+	c := newClient(t, s)
+	if err := c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", Snapshot: "ws-1/bld-1/a.png"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.CallsTo("update_build")[0].Args["snapshot"]; got != "ws-1/bld-1/a.png" {
+		t.Errorf("snapshot = %v", got)
+	}
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", GoalState: "met"})
+	if _, ok := s.CallsTo("update_build")[1].Args["snapshot"]; ok {
+		t.Error("snapshot sent when there was none")
+	}
+}
+
+// Sprint 3: a question names whose call it is as needs, sent only when set.
+func TestReportProgressSendsNeeds(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Text("report_progress", "Progress recorded.")
+	c := newClient(t, s)
+	_, _ = c.ReportProgress(context.Background(), elk.Progress{RunID: "run-1", Kind: elk.ProgressQuestion, Body: "Blue?", Needs: "taste"})
+	_, _ = c.ReportProgress(context.Background(), elk.Progress{RunID: "run-1", Kind: elk.ProgressQuestion, Body: "Blue?"})
+	calls := s.CallsTo("report_progress")
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d", len(calls))
+	}
+	if calls[0].Args["needs"] != "taste" {
+		t.Errorf("needs = %v", calls[0].Args["needs"])
+	}
+	if _, ok := calls[1].Args["needs"]; ok {
+		t.Error("needs sent with no kind")
 	}
 }

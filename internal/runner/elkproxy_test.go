@@ -341,9 +341,9 @@ func TestProxyAnswersAskPerson(t *testing.T) {
 	p := buildProxy(t, up)
 	var got []string
 	taking := true
-	p.onQuestion = func(q string) bool {
+	p.onQuestion = func(q askedQuestion) bool {
 		if taking {
-			got = append(got, q)
+			got = append(got, q.Text)
 		}
 		return taking
 	}
@@ -384,5 +384,73 @@ func TestProxyLeavesAskPersonToElkOutsideABuild(t *testing.T) {
 	post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":{"question":"x"}}}`)
 	if len(up.tools) != 1 || up.tools[0] != "ask_person" {
 		t.Errorf("Elk saw %q", up.tools)
+	}
+}
+
+// ask_person may name whose call it is, from scout's seven responsibility
+// verbs; the question stays the only required argument.
+func TestAskPersonSchemaOffersKinds(t *testing.T) {
+	up := &fakeElk{listRaw: `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`}
+	p := buildProxy(t, up)
+	_, body := post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	var list struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				InputSchema struct {
+					Properties map[string]struct {
+						Enum []string `json:"enum"`
+					} `json:"properties"`
+					Required []string `json:"required"`
+				} `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatalf("%v: %s", err, body)
+	}
+	for _, tool := range list.Result.Tools {
+		if tool.Name != askPerson {
+			continue
+		}
+		kind, ok := tool.InputSchema.Properties["kind"]
+		if !ok || strings.Join(kind.Enum, ",") != "owns,taste,technical,market,does,reviews,ships" {
+			t.Errorf("kind = %+v, want the seven verbs in order", kind)
+		}
+		if strings.Join(tool.InputSchema.Required, ",") != "question" {
+			t.Errorf("required = %q", tool.InputSchema.Required)
+		}
+		return
+	}
+	t.Fatalf("no ask_person in %s", body)
+}
+
+// A kind outside the seven is refused and nothing is posted; a null or empty
+// kind is no kind, since some runtimes fill optional strings that way.
+func TestAskPersonRefusesAnUnknownKind(t *testing.T) {
+	p := buildProxy(t, &fakeElk{})
+	var got []askedQuestion
+	p.onQuestion = func(q askedQuestion) bool { got = append(got, q); return true }
+	call := func(args string) string {
+		_, body := post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_person","arguments":`+args+`}}`)
+		return body
+	}
+	for _, bad := range []string{`{"question":"Blue?","kind":"design"}`, `{"question":"Blue?","kind":7}`, `{"question":"Blue?","kind":"Taste"}`} {
+		if body := call(bad); !strings.Contains(body, "Not asked: kind must be one of owns, taste, technical, market, does, reviews or ships.") ||
+			!strings.Contains(body, `"isError":true`) {
+			t.Errorf("%s = %s, want the kind refusal", bad, body)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("refused questions were posted: %+v", got)
+	}
+	for _, args := range []string{`{"question":"Blue?","kind":"taste"}`, `{"question":"Blue?","kind":null}`, `{"question":"Blue?","kind":""}`} {
+		if body := call(args); !strings.Contains(body, "Asked. Stop here") {
+			t.Errorf("%s = %s", args, body)
+		}
+	}
+	want := []askedQuestion{{"Blue?", "taste"}, {"Blue?", ""}, {"Blue?", ""}}
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("heard %+v, want %+v", got, want)
 	}
 }

@@ -31,3 +31,17 @@ func SetShip(ship func(branch, title, actionID string) (prURL, problem string)) 
 	}
 	return func() { shipFunc = old }
 }
+
+// TakeSnapshot is takeSnapshot, for the argv test.
+var TakeSnapshot = takeSnapshot
+
+// SetPreviewScan replaces the look for a build's Preview with scan, and
+// returns the restore.
+func SetPreviewScan(scan func(dir string) (port int, url string)) (restore func()) {
+	old := previewScan
+	previewScan = func(_ context.Context, dir string) preview {
+		port, url := scan(dir)
+		return preview{port, url}
+	}
+	return func() { previewScan = old }
+}
