@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,25 @@ type buildElk struct {
 	inbox []map[string]any
 	cur   int
 	step  int
+	// goal is the build's goal, handed to a poll that passes an older
+	// goal_rev, as Elk does.
+	goal map[string]any
+	// ship is the builder's Ship, on every reply until a pull request (or a
+	// refusal) ends it or a message cancels it, as Elk does.
+	ship bool
+}
+
+func (b *buildElk) requestShip() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ship = true
+}
+
+// setGoal is the builder setting (or, with "", removing) the build's goal.
+func (b *buildElk) setGoal(rev int, text string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.goal = map[string]any{"rev": rev, "text": text}
 }
 
 // push queues one run_inbox answer. An answer carrying `answer` is held
@@ -39,6 +59,9 @@ type buildElk struct {
 func (b *buildElk) push(reply map[string]any) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if reply["comments"] != nil {
+		b.ship = false // a message cancels a ship
+	}
 	b.inbox = append(b.inbox, reply)
 }
 
@@ -75,7 +98,11 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		if next != nil && next["comments"] != nil {
 			b.cur++
 		}
+		if rev, ok := args["goal_rev"].(float64); ok && b.goal != nil && b.goal["rev"].(int) > int(rev) && next == nil {
+			next = map[string]any{"goal": b.goal}
+		}
 		cur := b.cur
+		ship := b.ship
 		b.mu.Unlock()
 		if next == nil {
 			time.Sleep(10 * time.Millisecond)
@@ -85,9 +112,19 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 			next["status"] = "running"
 		}
 		next["cursor"] = cur
+		if _, ok := args["goal_rev"]; ok {
+			next["ship"] = ship
+		}
 		return elktest.Reply{Text: "inbox", Structured: next}
 	})
-	h.elk.Text("update_build", "Build updated.")
+	h.elk.Handle("update_build", func(args map[string]any) elktest.Reply {
+		if args["pr_url"] != nil || args["ship_done"] != nil {
+			b.mu.Lock()
+			b.ship = false
+			b.mu.Unlock()
+		}
+		return elktest.Reply{Text: "Build updated."}
+	})
 	return b
 }
 
@@ -902,5 +939,383 @@ func TestUpgradeEndsABuildsWaitForASlot(t *testing.T) {
 	}
 	if n := len(h.session(0).Responses()); n != 0 {
 		t.Errorf("the answer was delivered (%d) while the ordinary run held the slot", n)
+	}
+}
+
+// Continue after Drop: a new run on the same build, its record gone with the
+// old run. The claim's session id resumes the same conversation in the
+// build's own folder.
+func TestContinueAfterDropResumesSameSession(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk("sess-1")
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	if sp := s.Spec(); sp.ResumeID != "sess-1" || sp.WorktreeDir != filepath.Join(h.wts.root, "bld-1") {
+		t.Errorf("continue = resume %q dir %q, want sess-1 in the build's folder", sp.ResumeID, sp.WorktreeDir)
+	}
+}
+
+// A merged pull request ends the build's run as done: the build is over,
+// like a drop, so its folder goes and its branch stays.
+func TestMergedBuildEndsLikeADrop(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.push(map[string]any{"status": "done"})
+	waitFor(t, "the worktree removed", func() bool {
+		h.wts.mu.Lock()
+		defer h.wts.mu.Unlock()
+		return len(h.wts.removed) == 1 && len(h.wts.stopped) == 1
+	})
+}
+
+// Sprint 1b: Add a goal.
+
+const goalText = "The settings page has dark mode and the tests pass"
+
+func goalCheck(note string) adapter.Event {
+	return adapter.Event{Kind: adapter.EventGoalCheck, GoalCheck: &adapter.GoalCheck{Note: note}}
+}
+
+func goalTurnEnd(goal string) adapter.Event {
+	return adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Goal: goal}}
+}
+
+// goalStates is every goal_state update_build sent.
+func (h *harness) goalStates() []string {
+	var out []string
+	for _, c := range h.elk.CallsTo("update_build") {
+		if v := c.Arg("goal_state"); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// onGoal scripts the goal's turn; every other message ends its turn at once.
+func onGoal(evs ...adapter.Event) func(string) []adapter.Event {
+	return func(in string) []adapter.Event {
+		if strings.HasPrefix(in, "/goal ") {
+			return evs
+		}
+		return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+	}
+}
+
+func TestGoalFromInboxStartsATurn(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	assertion, _, _ := countingAssertion()
+	h.agent.Turn = onGoal(adapter.Event{Kind: adapter.EventText, Text: "working on it"})
+	h.startLoop(runner.Options{Assertion: assertion})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	s := h.session(0)
+	waitFor(t, "the goal set", func() bool { return len(s.Goals()) == 1 })
+	if got := s.Goals()[0]; got != goalText {
+		t.Errorf("goal = %q", got)
+	}
+	waitFor(t, "working", func() bool { return slices.Contains(h.goalStates(), "working") })
+	if !assertion.Held() {
+		t.Error("the goal's turn holds no power assertion")
+	}
+	waitFor(t, "a poll passing the new revision", func() bool {
+		calls := h.elk.CallsTo("run_inbox")
+		return calls[len(calls)-1].Args["goal_rev"] == float64(1)
+	})
+	if n := len(s.Goals()); n != 1 {
+		t.Errorf("the goal was set %d times", n)
+	}
+}
+
+func TestGoalChecksRelay(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = onGoal(goalCheck("two tests fail"), goalCheck("token: "+token), goalTurnEnd("met"))
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	waitFor(t, "the goal's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	got := h.reports("goal_check")
+	if len(got) != 2 || got[0] != "two tests fail" || strings.Contains(got[1], token) {
+		t.Errorf("goal checks = %q, want both, the second redacted", got)
+	}
+}
+
+func TestGoalMetSetsMet(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = onGoal(goalCheck("not yet"), goalTurnEnd("met"))
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	waitFor(t, "the goal's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	if got := h.reports("turn_end")[1]; got != "Goal met" {
+		t.Errorf("turn end = %q", got)
+	}
+	waitFor(t, "met", func() bool { return slices.Contains(h.goalStates(), "met") })
+	if n := h.session(0).Clears(); n != 0 {
+		t.Errorf("a met goal was cleared %d times", n)
+	}
+}
+
+// Review Focus 3: a goal that never converges stops after 25 checks, once,
+// with the cap's sentence as its one turn end.
+func TestGoalCapStopsAndClears(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	var evs []adapter.Event
+	for i := 0; i < 30; i++ {
+		evs = append(evs, goalCheck(fmt.Sprintf("check %d", i)))
+	}
+	h.agent.Turn = onGoal(evs...)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	waitFor(t, "the cap", func() bool { return len(h.reports("turn_end")) == 2 })
+	if got := h.reports("turn_end")[1]; got != "Stopped after 25 checks on the goal." {
+		t.Errorf("turn end = %q", got)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := h.session(0).Clears(); n != 1 {
+		t.Errorf("clears = %d, want 1", n)
+	}
+	if n := len(h.reports("goal_check")); n != 25 {
+		t.Errorf("checks relayed = %d, want 25", n)
+	}
+	if n := len(h.reports("turn_end")); n != 2 {
+		t.Errorf("turn ends = %q, want the cap's alone", h.reports("turn_end"))
+	}
+	if states := h.goalStates(); states[len(states)-1] != "stopped" {
+		t.Errorf("goal states = %q", states)
+	}
+}
+
+// Review Focus 3: a model that never tries to stop writes no checks; the
+// time cap bounds it, counted on the awake clock while the turn works.
+func TestGoalTimeCapBoundsANonStopper(t *testing.T) {
+	clock := &sleepClock{wall: time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC), awake: time.Hour}
+	t.Cleanup(runner.SetBuildClock(clock))
+	old := *runner.BuildTick
+	*runner.BuildTick = 10 * time.Millisecond
+	t.Cleanup(func() { *runner.BuildTick = old })
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = onGoal(adapter.Event{Kind: adapter.EventText, Text: "still going"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	waitFor(t, "working", func() bool { return slices.Contains(h.goalStates(), "working") })
+	clock.mu.Lock()
+	clock.awake += 2*time.Hour + time.Minute
+	clock.mu.Unlock()
+	waitFor(t, "the cap", func() bool { return len(h.reports("turn_end")) == 2 })
+	if got := h.reports("turn_end")[1]; got != "Stopped after 2 hours on the goal." {
+		t.Errorf("turn end = %q", got)
+	}
+	if n := h.session(0).Clears(); n != 1 {
+		t.Errorf("clears = %d, want 1", n)
+	}
+}
+
+// An ask during a goal holds the turn like any other; the answer lets the
+// goal go on, and nothing restarts it.
+func TestGoalAskWaitsWithoutRestarting(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = onGoal(askTurn("p1"))
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "allow"}})
+	s := h.session(0)
+	waitFor(t, "the answer", func() bool { return len(s.Responses()) == 1 })
+	if len(s.Goals()) != 1 || s.Clears() != 0 || len(h.agent.Sessions()) != 1 {
+		t.Errorf("goals %q clears %d sessions %d", s.Goals(), s.Clears(), len(h.agent.Sessions()))
+	}
+}
+
+func TestEmptyGoalClears(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = onGoal(adapter.Event{Kind: adapter.EventText, Text: "working"})
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	s := h.session(0)
+	waitFor(t, "the goal set", func() bool { return len(s.Goals()) == 1 })
+	b.setGoal(2, "")
+	waitFor(t, "the goal cleared", func() bool { return s.Clears() == 1 })
+	if len(s.Goals()) != 1 {
+		t.Errorf("goals = %q", s.Goals())
+	}
+}
+
+// A goal still set when its turn ends (a Stop, a limit) is stopped in Elk
+// and cleared in the session, so the next message does not pick it up again.
+func TestGoalLeftOpenIsStoppedAndCleared(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = onGoal(goalTurnEnd("open"))
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.setGoal(1, goalText)
+	waitFor(t, "the goal's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	waitFor(t, "stopped", func() bool { return slices.Contains(h.goalStates(), "stopped") })
+	waitFor(t, "the clear", func() bool { return h.session(0).Clears() == 1 })
+	if got := h.reports("turn_end")[1]; got != "Done for now" {
+		t.Errorf("turn end = %q", got)
+	}
+}
+
+// Sprint 1b: Ship.
+
+const prURL = "https://github.com/elk-work/elk-v2-dummy/pull/7"
+
+// fakeShip records each ship and opens prURL.
+type fakeShip struct {
+	mu    sync.Mutex
+	calls []string
+	gate  chan struct{}
+}
+
+func (f *fakeShip) install(t *testing.T) {
+	t.Cleanup(runner.SetShip(func(branch, title, actionID string) (string, string) {
+		f.mu.Lock()
+		f.calls = append(f.calls, branch+" "+actionID)
+		gate := f.gate
+		f.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
+		return prURL, ""
+	}))
+}
+
+func (f *fakeShip) n() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func TestInboxShipWaitsForTurnEnd(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	h.startLoop(runner.Options{})
+	waitFor(t, "the say", func() bool { return len(h.reports("say")) == 1 })
+	b.requestShip()
+	time.Sleep(300 * time.Millisecond)
+	if ship.n() != 0 {
+		t.Fatal("shipped mid-turn")
+	}
+	_ = h.session(0).Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}})
+	waitFor(t, "the ship", func() bool { return ship.n() == 1 })
+	waitFor(t, "the pull request on the build", func() bool {
+		for _, c := range h.elk.CallsTo("update_build") {
+			if c.Arg("pr_url") == prURL {
+				return true
+			}
+		}
+		return false
+	})
+	waitFor(t, "the step", func() bool { return slices.Contains(h.reports("step"), "Opened a pull request: "+prURL) })
+	time.Sleep(200 * time.Millisecond)
+	if n := ship.n(); n != 1 {
+		t.Errorf("shipped %d times", n)
+	}
+	if ship.calls[0] != buildBranch+" act-1" {
+		t.Errorf("ship = %q", ship.calls[0])
+	}
+}
+
+func TestMessageBeforeTurnEndDropsShip(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, "one more thing") {
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+		}
+		return []adapter.Event{{Kind: adapter.EventText, Text: "working"}}
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the say", func() bool { return len(h.reports("say")) == 1 })
+	b.requestShip()
+	time.Sleep(100 * time.Millisecond)
+	b.push(comment("one more thing"))
+	waitFor(t, "the turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	if n := ship.n(); n != 0 {
+		t.Errorf("shipped %d times after a message cancelled it", n)
+	}
+}
+
+// Ship holds no slot: an ordinary run is driven and submitted while a ship
+// is under way.
+func TestShipDoesNotTakeASlot(t *testing.T) {
+	ship := &fakeShip{gate: make(chan struct{})}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{PollInterval: 20 * time.Millisecond, MaxConcurrent: 1})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.requestShip()
+	waitFor(t, "the ship under way", func() bool { return ship.n() == 1 })
+	var once sync.Once
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
+		once.Do(func() { reply = elktest.Reply{Text: order("run-2")} })
+		return reply
+	})
+	waitFor(t, "an ordinary run submitted beside the ship", func() bool {
+		return len(h.elk.CallsTo("submit_deliverable")) == 1
+	})
+	close(ship.gate)
+}
+
+// A build resumed from a 1a record still knows its task for Closes elk:.
+func TestShipFromARecordKnowsItsTask(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"Add a dark mode toggle"`, `"Claimed Elk run `+"`run-1`"+`\n**Action id:** `+"`act-9`"+`\n"`, 1))
+	_ = os.WriteFile(path, blob, 0o600)
+	h.startLoop(runner.Options{})
+	h.session(0)
+	b.requestShip()
+	waitFor(t, "the ship", func() bool { return ship.n() == 1 })
+	if ship.calls[0] != buildBranch+" act-9" {
+		t.Errorf("ship = %q", ship.calls[0])
+	}
+}
+
+// A goal in the record when the build resumes is stopped, and cleared in the
+// resumed session before anything else, which may still hold it.
+func TestResumeClearsAStaleGoal(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	writeRecord(t, h, filepath.Join(t.TempDir(), "wt"))
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	_ = os.WriteFile(path, []byte(strings.Replace(string(blob), `"queue"`, `"goal":"tests pass","goal_rev":3,"queue"`, 1)), 0o600)
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the clear", func() bool { return s.Clears() == 1 })
+	waitFor(t, "stopped", func() bool { return slices.Contains(h.goalStates(), "stopped") })
+	if len(s.Sent()) != 0 {
+		t.Errorf("something reached the session before the clear: %q", s.Sent())
 	}
 }

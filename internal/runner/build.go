@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/elk"
+	"github.com/elk-work/rein/internal/power"
 	"github.com/elk-work/rein/internal/secretenv"
 	"github.com/elk-work/rein/internal/worktree"
 )
@@ -45,6 +47,21 @@ import (
 // that answers at once (or a fake) is not hammered.
 var buildInboxFloor = time.Second
 
+// A goal's caps: the runtime's own goal mode checks the goal every time the
+// agent tries to stop, and Rein stops it after this many checks, or after
+// this much turn time on the awake clock with no end, whichever comes first.
+const (
+	GoalCheckCap = 25
+	GoalTimeCap  = 2 * time.Hour
+)
+
+// buildTick is a build's periodic tick: the goal's time cap, and a look for
+// the Preview.
+var buildTick = 30 * time.Second
+
+// buildClock is what a goal's turn time is measured on.
+var buildClock power.Clock = power.System
+
 // buildRecord is what survives a restart.
 type buildRecord struct {
 	RunID   string `json:"run_id"`
@@ -72,7 +89,29 @@ type buildRecord struct {
 	// FirstPrompt is the build's work order, the first message of any
 	// session started from scratch.
 	FirstPrompt string `json:"first_prompt,omitempty"`
+	// GoalRev is the goal revision this Mac last took; Goal is the goal it
+	// is working toward, "" for none; GoalChecks counts that goal's checks.
+	GoalRev    int    `json:"goal_rev,omitempty"`
+	Goal       string `json:"goal,omitempty"`
+	GoalChecks int    `json:"goal_checks,omitempty"`
+	// PreviewPort is the Preview port last sent to Elk, 0 for none.
+	PreviewPort int    `json:"preview_port,omitempty"`
+	PreviewURL  string `json:"preview_url,omitempty"`
+	// BaseRef is the ref the branch was cut from, by name: what a pull
+	// request is opened against. ActionID is the task the pull request
+	// closes, and Title its title.
+	BaseRef  string `json:"base_ref,omitempty"`
+	ActionID string `json:"action_id,omitempty"`
+	Title    string `json:"title,omitempty"`
+	// StartedAt is when this Mac began the build's run: what runs in its
+	// folder from then, with no terminal, is the build's to stop at its end.
+	StartedAt time.Time `json:"started_at,omitempty"`
+	// Shipping is a ship under way.
+	Shipping bool `json:"shipping,omitempty"`
 }
+
+// shipFunc is Ship's push and pull request; tests replace it.
+var shipFunc = shipBuild
 
 func (qr *queueRunner) buildRecordPath(runID string) string {
 	if qr.r.opts.StateDir == "" {
@@ -151,9 +190,15 @@ func (qr *queueRunner) resumeBuilds(ctx context.Context) {
 	}
 }
 
+// removeBuildWorktree ends a build's folder: whatever still works in it (the
+// app's dev server, above all) is stopped, then the folder goes and the
+// branch stays.
 func (qr *queueRunner) removeBuildWorktree(rec *buildRecord) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if stopped := qr.r.opts.Worktrees.StopProcessesIn(ctx, rec.WorktreeDir, rec.StartedAt); len(stopped) > 0 {
+		qr.logf("build %s: stopped what still ran in its folder: %s", rec.RunID, strings.Join(stopped, "; "))
+	}
 	wt := &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: rec.RunID}
 	if err := qr.r.opts.Worktrees.Remove(ctx, wt); err != nil {
 		qr.logf("build %s: removing worktree %s: %v", rec.RunID, rec.WorktreeDir, err)
@@ -192,7 +237,10 @@ func buildSystemPrompt(wt *worktree.Worktree, camp string) string {
 		"belongs to, or offer to hand it to the Assistant, rather than doing it here.\n\n" +
 		"Work only inside this worktree; nothing outside it. Installs, network calls, pushes and deleting files " +
 		"that existed before the build are put to the person first; if one is declined, carry on without it and " +
-		"say so. Never push or open a pull request unless they ask.")
+		"say so. Never push or open a pull request yourself: the builder ships from Elk.\n\n" +
+		"Commit your work with a clear message when a piece of it is done: the builder ships what you committed.\n\n" +
+		"When there is something to see, keep the app's dev server running in the background from this folder, " +
+		"on localhost, and say so; the builder sees it in Preview.")
 	if camp = strings.TrimSpace(camp); camp != "" {
 		b.WriteString("\n\n## This camp\n\n" + camp)
 	}
@@ -284,7 +332,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			trouble("crashed", time.Time{})
 			return fmt.Errorf("worktree %s: %w", rec.WorktreeDir, err)
 		}
-		wt = &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: runID, BaseSHA: rec.BaseSHA}
+		wt = &worktree.Worktree{Dir: rec.WorktreeDir, Repo: rec.Repo, Branch: rec.Branch, RunID: runID,
+			BaseSHA: rec.BaseSHA, BaseRef: rec.BaseRef}
+		if rec.ActionID == "" {
+			rec.ActionID = elk.ActionIDIn(rec.FirstPrompt) // a record from before Ship
+		}
+		rec.Shipping = false // a ship cut short by a restart goes again, idempotently
 	} else {
 		repo, err := ResolveRepo(qr.r.opts.Config, qr.q, wo.Text)
 		if err == nil {
@@ -298,7 +351,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
-			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text}
+			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev,
+			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction, StartedAt: time.Now()}
+		// A goal set before a new build's first claim is taken from the
+		// inbox like any other. A build that already had a session (a
+		// Continue) keeps its old goal where it was, met or stopped: the
+		// claim cannot say which, and Keep going sets it again.
+		if wo.Build.Goal != "" && wo.Build.SessionID == "" && rec.GoalRev > 0 {
+			rec.GoalRev--
+		}
 	}
 	qr.saveBuild(rec)
 
@@ -336,7 +397,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer stopPoll()
 	var askStep atomic.Int64 // what the next poll passes as ask_step
-	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, &askStep, inbox)
+	var goalRev atomic.Int64 // and as goal_rev
+	goalRev.Store(int64(rec.GoalRev))
+	go qr.pollBuildInbox(pollCtx, runID, rec.Cursor, &askStep, &goalRev, inbox)
+	setGoalState := func(state string) {
+		if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, GoalState: state}); err != nil {
+			qr.logf("build %s: update_build goal_state: %v", runID, err)
+		}
+	}
 
 	var (
 		sess   adapter.Session
@@ -353,6 +421,21 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// autoResumed is whether a session that ended on its own has been
 		// resumed since the builder last wrote: once, never in a loop.
 		autoResumed bool
+		// pendingGoal is a goal that came while a turn ran: it starts when
+		// that turn ends.
+		pendingGoal string
+		// capSentence is the next turn end's body, once a cap has stopped
+		// the goal.
+		capSentence string
+		// goalBusy is the goal's turn time so far, on the awake clock.
+		goalBusy  time.Duration
+		lastAwake = buildClock.Awake()
+		// shipWanted is the builder's Ship as Elk last said it: it waits
+		// for the running turn to end, and a message or a new goal cancels
+		// it in Elk, whose next reply says so.
+		shipWanted bool
+		// lastShipStep is the last ship's line on the build.
+		lastShipStep string
 	)
 	// A turn holds a slot and keeps the Mac awake, except while it waits on
 	// the builder's answer to an ask: then it holds neither.
@@ -481,6 +564,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// the place of a session the agent lost.
 	startFresh := func(text string, replacing bool) {
 		prompt := orDefault(rec.FirstPrompt, text)
+		if prompt != "" && rec.BaseSHA != "" && commitsSince(ctx, wt, rec.BaseSHA) > 0 {
+			prompt += "\n\nThis build continues on its branch. Read `git log --oneline " + rec.BaseSHA +
+				"..HEAD` and `git diff " + rec.BaseSHA + "` first to see what was done."
+		}
 		if err := start(prompt, false); err != nil {
 			qr.logf("build %s: starting the session: %v", runID, err)
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
@@ -493,7 +580,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		if replacing {
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Started a new session; the earlier conversation is in the build."})
 		}
-		if text != "" && text != prompt {
+		if text != "" && text != orDefault(rec.FirstPrompt, text) {
 			if err := sess.Send(ctx, text); err != nil {
 				qr.logf("build %s: sending to the new session: %v", runID, err)
 			}
@@ -550,7 +637,107 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
 			rec.InTurn = false
 		}
+		if rec.Goal != "" {
+			// A goal across a restart is not measured: it stops, and Keep
+			// going sets it again. The resumed session may still hold it, so
+			// it is cleared there before anything else.
+			rec.Goal = ""
+			setGoalState("stopped")
+			if gs, ok := sess.(adapter.GoalSetter); ok {
+				if err := gs.ClearGoal(ctx); err != nil {
+					qr.logf("build %s: clearing the goal after the restart: %v", runID, err)
+				}
+			}
+		}
 		qr.saveBuild(rec)
+	}
+
+	// startGoal gives the session the goal, in a turn of its own.
+	startGoal := func(text string) {
+		gs, ok := sess.(adapter.GoalSetter)
+		switch {
+		case sess == nil:
+			post(elk.Progress{Kind: elk.ProgressStep, Body: "The session isn't running. Send a message, then set the goal again."})
+			setGoalState("stopped")
+		case !ok:
+			post(elk.Progress{Kind: elk.ProgressStep, Body: "Goals aren't available for this agent yet."})
+			setGoalState("stopped")
+		case beginTurn():
+			if err := gs.SetGoal(ctx, text); err != nil {
+				qr.logf("build %s: setting the goal: %v", runID, err)
+				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The goal couldn't be set."})
+				setGoalState("stopped")
+				endTurn()
+				return
+			}
+			rec.Goal, rec.GoalChecks, goalBusy = text, 0, 0
+			setGoalState("working")
+		}
+		qr.saveBuild(rec)
+	}
+	// clearGoal ends the goal in the session; a running turn stops with it.
+	clearGoal := func() {
+		if gs, ok := sess.(adapter.GoalSetter); ok {
+			if err := gs.ClearGoal(ctx); err != nil {
+				qr.logf("build %s: clearing the goal: %v", runID, err)
+			}
+		}
+	}
+	// capGoal stops a goal at a cap: the session's goal goes, and the turn's
+	// end says why.
+	capGoal := func(sentence string) {
+		rec.Goal = ""
+		qr.saveBuild(rec)
+		setGoalState("stopped")
+		capSentence = sentence
+		clearGoal()
+		if !turn {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: capSentence})
+			capSentence = ""
+		}
+	}
+	// ship pushes what the agent committed and opens the pull request, with
+	// no slot and no session: the tap and its confirm were the ask.
+	ship := func() {
+		shipWanted = false
+		rec.Shipping = true
+		qr.saveBuild(rec)
+		changes, err := buildChanges(ctx, wt, qr.redactString)
+		if err != nil {
+			qr.logf("build %s: reading its changes for the pull request: %v", runID, err)
+		}
+		title := orDefault(rec.Title, wt.Branch)
+		res := shipFunc(ctx, GitHubLanding{}, wt, title, title, rec.ActionID, changes, qr.redactString)
+		u := elk.BuildUpdate{RunID: runID, PRURL: res.PRURL, ShipDone: res.PRURL == ""}
+		if err := qr.elk.UpdateBuild(ctx, u); err != nil {
+			qr.logf("build %s: update_build after the ship: %v", runID, err)
+		}
+		step := res.Problem
+		if res.PRURL != "" {
+			step = "Opened a pull request: " + res.PRURL
+		}
+		if step != lastShipStep {
+			// A ship again (Continue, a restart) says nothing new for the
+			// same pull request.
+			post(elk.Progress{Kind: elk.ProgressStep, Body: step})
+			lastShipStep = step
+		}
+		rec.Shipping = false
+		qr.saveBuild(rec)
+	}
+	tick := time.NewTicker(buildTick)
+	defer tick.Stop()
+	// The Preview is looked for off the loop (lsof reads every process),
+	// one look at a time, at every turn end and every tick while a session
+	// runs; Elk hears only a change.
+	previews := make(chan preview, 1)
+	looking := false
+	lookForPreview := func() {
+		if looking {
+			return
+		}
+		looking = true
+		go func() { previews <- scanPreview(ctx, wt.Dir) }()
 	}
 
 	for !over {
@@ -564,6 +751,32 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		case <-ctx.Done():
 			// Shutting down: the build carries on at the next start.
 			return nil
+
+		case pv := <-previews:
+			looking = false
+			if pv.url != rec.PreviewURL {
+				qr.logf("build %s: Preview at %q (was %q)", runID, pv.url, rec.PreviewURL)
+				rec.PreviewPort, rec.PreviewURL = pv.port, pv.url
+				port := pv.port
+				qr.saveBuild(rec)
+				if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, PreviewPort: &port, PreviewURL: pv.url}); err != nil {
+					qr.logf("build %s: update_build preview_port: %v", runID, err)
+				}
+			}
+
+		case <-tick.C:
+			if sess != nil {
+				lookForPreview()
+			}
+			now := buildClock.Awake()
+			if rec.Goal != "" && turn && hold != nil {
+				// Turn time only: not while an ask waits on the builder.
+				if goalBusy += now - lastAwake; goalBusy >= GoalTimeCap {
+					capGoal("Stopped after 2 hours on the goal.")
+				}
+			}
+			lastAwake = now
+
 		case <-qr.r.upgradeStarted:
 			// A newer Rein takes over, and does not wait on a builder who
 			// may never answer: the ask is retracted and the turn stopped,
@@ -604,6 +817,23 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				closeAsk()
 			}
+			if g := in.Goal; g != nil && g.Rev > rec.GoalRev {
+				rec.GoalRev = g.Rev
+				goalRev.Store(int64(g.Rev))
+				switch {
+				case g.Text == "":
+					pendingGoal = ""
+					if rec.Goal != "" {
+						rec.Goal = ""
+						clearGoal()
+					}
+					qr.saveBuild(rec)
+				case turn:
+					pendingGoal = g.Text
+				default:
+					startGoal(g.Text)
+				}
+			}
 			if in.StopTurn && turn && sess != nil {
 				if s, ok := sess.(adapter.TurnStopper); ok {
 					if err := s.StopTurn(ctx); err != nil {
@@ -611,8 +841,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					}
 				}
 			}
+			shipWanted = in.Ship && in.Comments == "" && in.Goal == nil
 			if in.Comments != "" {
 				tell(in.Comments)
+			}
+			if shipWanted && !turn && !rec.Shipping {
+				ship()
 			}
 
 		case ev, ok := <-events:
@@ -649,6 +883,16 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					body = "Edited `" + p + "`"
 				}
 				post(elk.Progress{Kind: elk.ProgressTool, Body: body})
+			case adapter.EventGoalCheck:
+				if ev.GoalCheck == nil || rec.Goal == "" {
+					break // after a cap or a clear
+				}
+				rec.GoalChecks++
+				qr.saveBuild(rec)
+				post(elk.Progress{Kind: elk.ProgressGoalCheck, Body: clip(qr.redactString(ev.GoalCheck.Note), 500)})
+				if rec.GoalChecks >= GoalCheckCap {
+					capGoal(fmt.Sprintf("Stopped after %d checks on the goal.", GoalCheckCap))
+				}
 			case adapter.EventUsage:
 				if u := ev.Usage; u != nil {
 					pending.Add(elk.Usage{CostUSD: u.CostUSD, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
@@ -690,12 +934,35 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					// No resume until the builder says Try again.
 					body = "Your Claude Code limit resets at " + te.LimitUntil.Local().Format("3:04 PM") + "."
 				}
+				switch {
+				case capSentence != "":
+					body, capSentence = capSentence, ""
+				case rec.Goal != "" && te.Goal == "met":
+					body, rec.Goal = "Goal met", ""
+					setGoalState("met")
+				case rec.Goal != "":
+					// Still set (a Stop, a limit) or never taken: stopped in
+					// Elk, and cleared here so the next message does not
+					// quietly pick it up again.
+					rec.Goal = ""
+					setGoalState("stopped")
+					if te.Goal == "open" {
+						clearGoal()
+					}
+				}
 				qr.relayChanges(ctx, runID, wt)
+				lookForPreview()
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 				if !te.LimitUntil.IsZero() {
 					trouble("limit", te.LimitUntil)
 				}
 				endTurn()
+				if g := pendingGoal; g != "" {
+					pendingGoal = ""
+					startGoal(g)
+				} else if shipWanted && !rec.Shipping {
+					ship()
+				}
 			case adapter.EventDone, adapter.EventError:
 				sess, events = nil, nil
 				if askID != "" {
@@ -747,20 +1014,20 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 	// The run is over: its session ends and its record goes. The folder
-	// goes only when the builder dropped the build (the run was cancelled)
-	// and no other run on this Mac holds the same build, such as the run a
-	// re-issued build carries on in. When unsure, the folder stays. The
-	// branch always stays.
+	// goes only when the build is over, dropped (the run was cancelled) or
+	// its pull request merged (done), and no other run on this Mac holds the
+	// same build, such as the run a re-issued build carries on in. When
+	// unsure, the folder stays. The branch always stays.
 	stopSession()
 	endTurn()
 	qr.forgetBuild(runID)
 	switch {
-	case endStatus != "cancelled":
+	case endStatus != "cancelled" && endStatus != "done":
 		qr.logf("build %s: the run is %q, not dropped; keeping %s", runID, endStatus, rec.WorktreeDir)
 	case qr.buildHeldElsewhere(rec):
 		qr.logf("build %s: another run holds build %s; keeping %s", runID, rec.BuildID, rec.WorktreeDir)
 	default:
-		qr.logf("build %s: dropped; removing %s, keeping branch %s", runID, rec.WorktreeDir, rec.Branch)
+		qr.logf("build %s: %s; removing %s, keeping branch %s", runID, endStatus, rec.WorktreeDir, rec.Branch)
 		qr.removeBuildWorktree(rec)
 	}
 	return nil
@@ -797,11 +1064,13 @@ func sameFolder(a, b string) bool {
 // so the answer can wait up to one poll (about 25 seconds). Cancelling the
 // poll would risk a comment Elk hands out as it is cancelled; the fix is Elk
 // ending a poll when the run's holder posts an ask.
-func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep *atomic.Int64, news chan<- elk.Inbox) {
+func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor int, askStep, goalRev *atomic.Int64, news chan<- elk.Inbox) {
 	fails := 0
+	// shipSaid is the last Ship handed on: a reply that ends it is news too.
+	shipSaid := false
 	for ctx.Err() == nil {
 		start := time.Now()
-		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()))
+		in, err := qr.elk.RunInbox(ctx, runID, cursor, int(askStep.Load()), int(goalRev.Load()))
 		pause := time.Until(start.Add(buildInboxFloor))
 		if err != nil {
 			if ctx.Err() == nil && (fails == 0 || !elk.IsUnknownTool(err)) {
@@ -812,7 +1081,9 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor 
 		} else {
 			fails = 0
 			cursor = in.Cursor
-			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil {
+			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil ||
+				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) || in.Ship || shipSaid {
+				shipSaid = in.Ship
 				select {
 				case news <- *in:
 				case <-ctx.Done():
@@ -841,4 +1112,19 @@ func (qr *queueRunner) relayChanges(ctx context.Context, runID string, wt *workt
 	if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, Changes: changes}); err != nil {
 		qr.logf("build %s: update_build changes: %v", runID, err)
 	}
+}
+
+// commitsSince counts the commits on the build's branch beyond base, read
+// through the source repository as a ship reads them; 0 when git cannot say.
+func commitsSince(ctx context.Context, wt *worktree.Worktree, base string) int {
+	dir, env, ref, err := wt.PinnedGit(ctx, "git")
+	if err != nil {
+		return 0
+	}
+	out, err := GitHubLanding{}.runEnv(ctx, dir, env, "git", worktree.SafeGit("rev-list", "--count", base+".."+ref)...)
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(out))
+	return n
 }

@@ -503,6 +503,19 @@ type BuildOrder struct {
 	SessionID string
 	// CampInstructions is what the build's camp tells its agents, or "".
 	CampInstructions string
+	// Goal and GoalRev are the build's goal at the claim ("" for none) and
+	// its revision; run_inbox hands over a newer one (scout 0914).
+	Goal    string
+	GoalRev int
+}
+
+// ActionIDIn reads the List item id out of a work order's text, "" when it
+// names none.
+func ActionIDIn(text string) string {
+	if a := actionIDRE.FindStringSubmatch(text); a != nil {
+		return a[1]
+	}
+	return ""
 }
 
 // rehandRE is the sentence Elk puts before a work order it hands back to the
@@ -693,6 +706,8 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			Repository string  `json:"repository"`
 			SessionID  *string `json:"session_id"`
 			Camp       *string `json:"camp_instructions"`
+			Goal       *string `json:"goal"`
+			GoalRev    int     `json:"goal_rev"`
 		} `json:"build"`
 	}
 	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
@@ -703,6 +718,10 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 		if b.Build.Camp != nil {
 			wo.Build.CampInstructions = strings.TrimSpace(*b.Build.Camp)
 		}
+		if b.Build.Goal != nil {
+			wo.Build.Goal = strings.TrimSpace(*b.Build.Goal)
+		}
+		wo.Build.GoalRev = b.Build.GoalRev
 	}
 	return wo, nil
 }
@@ -798,12 +817,16 @@ const (
 	// ProgressRetract closes a build's open ask nobody can answer now. Elk
 	// refuses it, writing nothing, when no ask is open (Elk V2).
 	ProgressRetract ProgressKind = "retract"
+	// ProgressGoalCheck is one check of a build's goal by the runtime's
+	// evaluator, its note redacted (scout 0914).
+	ProgressGoalCheck ProgressKind = "goal_check"
 )
 
 // Valid reports whether k is one of Elk's kinds.
 func (k ProgressKind) Valid() bool {
 	switch k {
-	case ProgressStep, ProgressTool, ProgressQuestion, ProgressGate, ProgressSay, ProgressAsk, ProgressTurnEnd, ProgressRetract:
+	case ProgressStep, ProgressTool, ProgressQuestion, ProgressGate, ProgressSay, ProgressAsk, ProgressTurnEnd, ProgressRetract,
+		ProgressGoalCheck:
 		return true
 	}
 	return false
@@ -904,9 +927,21 @@ type Inbox struct {
 	// StopTurn is a build's Stop: true once per Stop, consumed by this
 	// answer.
 	StopTurn bool
+	// Ship is a build's Ship, true while the builder's request stands (not
+	// consumed; Elk sends it only to a poll that passes goal_rev).
+	Ship bool
 	// Answer is the first release of a build's ask after the ask_step the
 	// poll passed, or nil.
 	Answer *InboxAnswer
+	// Goal is a build's goal newer than the goal_rev the poll passed, or
+	// nil. Its Text is "" when the builder removed it.
+	Goal *InboxGoal
+}
+
+// InboxGoal is a build's goal as the builder last set it.
+type InboxGoal struct {
+	Rev  int
+	Text string
 }
 
 // InboxAnswer releases a build's ask: Kind `answer` with Body `allow` or
@@ -925,10 +960,17 @@ type InboxAnswer struct {
 // askStep, when above zero, is the step of a build's open ask (the step its
 // `ask` report landed on, [ReportedStep]): Elk answers with the first release
 // after it ([Inbox.Answer]) as soon as there is one. Zero is no ask open.
-func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep int) (*Inbox, error) {
+//
+// goalRev is the build's goal revision this Mac last took, 0 for none; Elk
+// hands a goal ([Inbox.Goal]) only to a poll that passes it, so a build always
+// does. Below zero (an ordinary run) it is not sent.
+func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, goalRev int) (*Inbox, error) {
 	args := map[string]any{"run_id": runID, "cursor": cursor}
 	if askStep > 0 {
 		args["ask_step"] = askStep
+	}
+	if goalRev >= 0 {
+		args["goal_rev"] = goalRev
 	}
 	res, err := c.call(ctx, ToolRunInbox, args)
 	if err != nil {
@@ -943,11 +985,16 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep int
 		Status   string  `json:"status"`
 		Model    *string `json:"model"`
 		StopTurn bool    `json:"stop_turn"`
+		Ship     bool    `json:"ship"`
 		Answer   *struct {
 			Step int    `json:"step"`
 			Kind string `json:"kind"`
 			Body string `json:"body"`
 		} `json:"answer"`
+		Goal *struct {
+			Rev  int    `json:"rev"`
+			Text string `json:"text"`
+		} `json:"goal"`
 	}
 	in := &Inbox{Cursor: cursor}
 	if len(res.Structured) == 0 || json.Unmarshal(res.Structured, &body) != nil {
@@ -960,9 +1007,12 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep int
 	if body.Model != nil {
 		in.Model = strings.TrimSpace(*body.Model)
 	}
-	in.StopTurn = body.StopTurn
+	in.StopTurn, in.Ship = body.StopTurn, body.Ship
 	if a := body.Answer; a != nil {
 		in.Answer = &InboxAnswer{Step: a.Step, Kind: strings.TrimSpace(a.Kind), Body: strings.TrimSpace(a.Body)}
+	}
+	if g := body.Goal; g != nil {
+		in.Goal = &InboxGoal{Rev: g.Rev, Text: strings.TrimSpace(g.Text)}
 	}
 	return in, nil
 }
@@ -984,6 +1034,16 @@ type BuildUpdate struct {
 	Changes      []BuildChange
 	Trouble      *string
 	TroubleUntil time.Time
+	// GoalState is the goal's state: `working`, `met` or `stopped`.
+	GoalState string
+	// PreviewPort, when not nil, is the Preview's port, and PreviewURL the
+	// exact loopback URL it answered at; 0 clears both.
+	PreviewPort *int
+	PreviewURL  string
+	// PRURL is the pull request a Ship opened or found: it ships the build
+	// and ends the request. ShipDone ends a refused request without one.
+	PRURL    string
+	ShipDone bool
 }
 
 // UpdateBuild records a build's session id, changes or trouble on the build
@@ -1011,6 +1071,23 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 	}
 	if !u.TroubleUntil.IsZero() {
 		args["trouble_until"] = u.TroubleUntil.UTC().Format(time.RFC3339)
+	}
+	putIf(args, "goal_state", u.GoalState)
+	putIf(args, "pr_url", u.PRURL)
+	if u.ShipDone {
+		args["ship_done"] = true
+	}
+	if u.PreviewPort != nil {
+		var port any
+		if *u.PreviewPort > 0 {
+			port = *u.PreviewPort
+		}
+		args["preview_port"] = port
+		var url any
+		if *u.PreviewPort > 0 && u.PreviewURL != "" {
+			url = u.PreviewURL
+		}
+		args["preview_url"] = url
 	}
 	res, err := c.call(ctx, ToolUpdateBuild, args)
 	if err != nil {

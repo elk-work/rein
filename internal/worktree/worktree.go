@@ -755,11 +755,12 @@ func (m *Manager) createBuild(ctx context.Context, repo string, req Request) (*W
 		return nil, fmt.Errorf("worktree: build id %q has nothing usable in it", req.BuildID)
 	}
 	dir := filepath.Join(m.Root, id)
-	base, note := m.resolveBase(ctx, repo, req.BaseRef)
+	ref, note := m.resolveBase(ctx, repo, req.BaseRef)
 	// The base as a commit, read in the source repository: "HEAD" there is
-	// not HEAD in the build's worktree.
-	base = orRef(strings.TrimSpace(m.output(ctx, repo, "rev-parse", "--verify", "--quiet", base+"^{commit}")), base)
-	wt := &Worktree{Dir: dir, Repo: repo, Branch: req.Branch, RunID: req.RunID, BaseRef: base, BaseNote: note}
+	// not HEAD in the build's worktree. BaseRef keeps the name, which a
+	// pull request is opened against.
+	base := orRef(strings.TrimSpace(m.output(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")), ref)
+	wt := &Worktree{Dir: dir, Repo: repo, Branch: req.Branch, RunID: req.RunID, BaseRef: ref, BaseNote: note}
 
 	if _, err := os.Stat(dir); err == nil {
 		top := strings.TrimSpace(m.output(ctx, dir, "rev-parse", "--show-toplevel"))

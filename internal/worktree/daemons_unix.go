@@ -36,6 +36,24 @@ func processOwnerAndCommand(pid int) (mine bool, commandLine string, err error) 
 	return uid == os.Getuid(), commandLine, nil
 }
 
+// processTTYAndStart reports whether pid has a controlling terminal, and
+// when it started (to the second), from ps.
+func processTTYAndStart(pid int) (tty bool, started time.Time, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "tty=,lstart=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 6 {
+		return false, time.Time{}, fmt.Errorf("ps: unreadable tty or start for pid %d", pid)
+	}
+	started, err = time.ParseInLocation("Mon Jan 2 15:04:05 2006", strings.Join(fields[1:6], " "), time.Local)
+	tty = fields[0] != "??" && fields[0] != "?" && fields[0] != "-"
+	return tty, started, err
+}
+
 // stopProcess asks pid to exit and waits up to grace for it to go, then kills
 // it. A process that is already gone is a success.
 func stopProcess(pid int, grace time.Duration) error {

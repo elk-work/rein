@@ -562,7 +562,8 @@ func (d *decoder) decodeAssistant(sl streamLine, raw json.RawMessage) []adapter.
 	if err := json.Unmarshal(sl.Message, &msg); err != nil {
 		return []adapter.Event{{Kind: adapter.EventProgress, Text: "assistant message", Raw: raw}}
 	}
-	if msg.Model != "" {
+	if msg.Model != "" && msg.Model != syntheticModel {
+		// A local command's reply is no model's (`/goal`, goal.go).
 		d.model = msg.Model
 	}
 

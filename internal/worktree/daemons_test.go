@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -38,6 +39,7 @@ func standIn(t *testing.T, dir, marker string) (pid int, done <-chan struct{}) {
 	cmd := exec.Command(os.Args[0], "--", marker)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), standInEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no controlling terminal, as an agent's server
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -118,5 +120,38 @@ func TestReapStopsNothingButBuildDaemons(t *testing.T) {
 	}
 	if _, err := os.Stat(wt.Dir); err != nil {
 		t.Fatalf("the worktree was removed under a working process: %v", err)
+	}
+}
+
+// A build that ends stops everything still working in its folder, a dev
+// server included, so its worktree can go. Rein itself, also listed when its
+// own working directory is there, is never signalled.
+func TestStopProcessesInSparesRein(t *testing.T) {
+	dir := t.TempDir()
+	// The person's own, there before the build began: never stopped.
+	theirs, _ := standIn(t, dir, "the-persons-editor")
+	old := *worktree.StartSlack
+	*worktree.StartSlack = 0
+	t.Cleanup(func() { *worktree.StartSlack = old })
+	// The build began a second after the person's process, on ps's own clock
+	// (Linux's drifts from the wall clock), and its server a second later.
+	since := worktree.ProcessStart(theirs).Add(time.Second)
+	time.Sleep(2100 * time.Millisecond)
+	server, serverGone := standIn(t, dir, "a-dev-server")
+	self := os.Getpid()
+	m := &worktree.Manager{Root: t.TempDir(), LiveProcesses: func(string) ([]string, error) {
+		return []string{strconv.Itoa(self) + " rein", strconv.Itoa(theirs) + " editor", strconv.Itoa(server) + " node"}, nil
+	}}
+	stopped := m.StopProcessesIn(context.Background(), dir, since)
+	select {
+	case <-serverGone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the server (pid %d) was not stopped", server)
+	}
+	if len(stopped) != 1 || !strings.Contains(stopped[0], strconv.Itoa(server)) {
+		t.Errorf("stopped = %q, want the server alone", stopped)
+	}
+	if !alive(theirs) {
+		t.Error("a process there before the build was stopped")
 	}
 }

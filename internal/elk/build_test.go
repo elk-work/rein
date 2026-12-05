@@ -41,7 +41,7 @@ func TestRunInboxStopAndAnswer(t *testing.T) {
 		"answer": map[string]any{"step": 9, "kind": "answer", "body": "allow"},
 	}})
 	c := newClient(t, s)
-	in, err := c.RunInbox(context.Background(), "run-1", 2, 7)
+	in, err := c.RunInbox(context.Background(), "run-1", 2, 7, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestRunInboxStopAndAnswer(t *testing.T) {
 	if got := s.CallsTo("run_inbox")[0].Args["ask_step"]; got != float64(7) {
 		t.Errorf("ask_step = %v, want 7", got)
 	}
-	_, _ = c.RunInbox(context.Background(), "run-1", 2, 0)
+	_, _ = c.RunInbox(context.Background(), "run-1", 2, 0, -1)
 	if _, sent := s.CallsTo("run_inbox")[1].Args["ask_step"]; sent {
 		t.Error("ask_step sent with no ask open")
 	}
@@ -110,5 +110,80 @@ func TestReportedStep(t *testing.T) {
 	}
 	if elk.ReportedStep(nil) != 0 {
 		t.Error("no reply has a step")
+	}
+}
+
+// Sprint 1b: a build's goal (scout 0914).
+func TestBuildGoalWire(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("claim_run", elktest.Reply{Text: workOrder, Structured: map[string]any{"run_id": "run-77",
+		"build": map[string]any{"id": "bld-1", "branch": "elk/x", "repository": "dummy", "session_id": nil,
+			"goal": "Tests pass", "goal_rev": 2}}})
+	c := newClient(t, s)
+	wo, err := c.ClaimRun(context.Background(), elk.ClaimRequest{Queue: "q"})
+	if err != nil || wo.Build.Goal != "Tests pass" || wo.Build.GoalRev != 2 {
+		t.Fatalf("build = %+v, %v", wo.Build, err)
+	}
+
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{
+		"comments": "", "cursor": 3, "status": "running", "goal": map[string]any{"rev": 3, "text": ""}}})
+	in, err := c.RunInbox(context.Background(), "run-1", 2, 0, 0)
+	if err != nil || in.Goal == nil || *in.Goal != (elk.InboxGoal{Rev: 3, Text: ""}) {
+		t.Fatalf("inbox = %+v goal %+v, %v", in, in.Goal, err)
+	}
+	if got, sent := s.CallsTo("run_inbox")[0].Args["goal_rev"]; !sent || got != float64(0) {
+		t.Errorf("goal_rev = %v (sent %v), want 0 sent: Elk hands goals only to a poll that passes it", got, sent)
+	}
+	_, _ = c.RunInbox(context.Background(), "run-1", 2, 0, -1)
+	if _, sent := s.CallsTo("run_inbox")[1].Args["goal_rev"]; sent {
+		t.Error("goal_rev sent on an ordinary run's poll")
+	}
+
+	if !elk.ProgressGoalCheck.Valid() {
+		t.Error("goal_check is not a valid kind")
+	}
+	s.Text("update_build", "Build updated.")
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", GoalState: "met"})
+	if got := s.CallsTo("update_build")[0].Args["goal_state"]; got != "met" {
+		t.Errorf("goal_state = %v", got)
+	}
+}
+
+// Sprint 1b: Ship (scout 0914).
+func TestBuildShipWire(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{"cursor": 1, "status": "running", "ship": true}})
+	c := newClient(t, s)
+	if in, err := c.RunInbox(context.Background(), "run-1", 0, 0, 0); err != nil || !in.Ship {
+		t.Fatalf("inbox = %+v, %v", in, err)
+	}
+	s.Text("update_build", "Build updated.")
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", PRURL: "https://github.com/o/r/pull/1"})
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", ShipDone: true})
+	calls := s.CallsTo("update_build")
+	if calls[0].Arg("pr_url") != "https://github.com/o/r/pull/1" || calls[0].Args["ship_done"] != nil {
+		t.Errorf("pr_url call = %v", calls[0].Args)
+	}
+	if calls[1].Args["ship_done"] != true || calls[1].Args["pr_url"] != nil {
+		t.Errorf("ship_done call = %v", calls[1].Args)
+	}
+	if got := elk.ActionIDIn("Claimed Elk run `r` (contract v2).\n\n**Action id:** `act-9`\n"); got != "act-9" {
+		t.Errorf("action id = %q", got)
+	}
+}
+
+func TestUpdateBuildPreview(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Text("update_build", "Build updated.")
+	c := newClient(t, s)
+	port, none := 5173, 0
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", PreviewPort: &port, PreviewURL: "http://127.0.0.1:5173/"})
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", PreviewPort: &none})
+	calls := s.CallsTo("update_build")
+	if calls[0].Args["preview_port"] != float64(5173) || calls[0].Arg("preview_url") != "http://127.0.0.1:5173/" {
+		t.Errorf("preview = %v", calls[0].Args)
+	}
+	if v, ok := calls[1].Args["preview_url"]; !ok || v != nil || calls[1].Args["preview_port"] != nil {
+		t.Errorf("cleared preview = %v, want both null", calls[1].Args)
 	}
 }

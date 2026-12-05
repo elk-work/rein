@@ -18,7 +18,7 @@ func TestRunInboxReadsTheStructuredReply(t *testing.T) {
 		},
 	})
 	c := newClient(t, s)
-	in, err := c.RunInbox(context.Background(), "run-1", 7, 0)
+	in, err := c.RunInbox(context.Background(), "run-1", 7, 0, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,18 +36,18 @@ func TestRunInboxWithANullModelAndNoStructuredContent(t *testing.T) {
 	s.Reply("run_inbox", elktest.Reply{Structured: map[string]any{
 		"comments": "", "cursor": 3, "status": "cancelled", "model": nil}})
 	c := newClient(t, s)
-	in, err := c.RunInbox(context.Background(), "run-1", 3, 0)
+	in, err := c.RunInbox(context.Background(), "run-1", 3, 0, -1)
 	if err != nil || in.Model != "" || in.Status != "cancelled" {
 		t.Fatalf("inbox = %#v, %v", in, err)
 	}
 
 	s.Text("run_inbox", "")
-	if in, err = c.RunInbox(context.Background(), "run-1", 5, 0); err != nil || in.Cursor != 5 || in.Status != "" {
+	if in, err = c.RunInbox(context.Background(), "run-1", 5, 0, -1); err != nil || in.Cursor != 5 || in.Status != "" {
 		t.Errorf("a reply without structured content = %#v, %v; want the cursor kept and nothing else", in, err)
 	}
 
 	s.Reply("run_inbox", elktest.UnknownTool("run_inbox"))
-	if _, err = c.RunInbox(context.Background(), "run-1", 5, 0); !elk.IsUnknownTool(err) {
+	if _, err = c.RunInbox(context.Background(), "run-1", 5, 0, -1); !elk.IsUnknownTool(err) {
 		t.Errorf("an Elk without run_inbox: %v", err)
 	}
 }

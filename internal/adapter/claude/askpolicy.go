@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
@@ -112,10 +113,17 @@ func (p *askPolicy) write(cwd, f string) string {
 		return askOutside
 	}
 	rel, in := p.inside(cwd, f)
-	if !in || isClaudeSettings(rel) {
+	if !in || guarded(rel) {
 		return askOutside
 	}
 	return ""
+}
+
+// guarded are the worktree's own files that decide what runs unasked:
+// Claude Code's settings, and git's records (hooks, config).
+func guarded(rel string) bool {
+	r := foldCase(rel)
+	return isClaudeSettings(rel) || r == ".git" || strings.HasPrefix(r, ".git/")
 }
 
 func isClaudeSettings(rel string) bool {
@@ -188,14 +196,12 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 	if strings.ContainsAny(cmd, "`\n(){}") || strings.Contains(cmd, "$(") {
 		return askNetwork, cwd
 	}
-	// Redirects that go nowhere are harmless; anything else writes or reads
-	// a file the policy cannot place.
-	for _, ok := range []string{"2>&1", ">/dev/null", "> /dev/null", "2>/dev/null", "2> /dev/null"} {
-		cmd = strings.ReplaceAll(cmd, ok, " ")
+	// A stream sent to another stream writes no file. `&>` (both streams
+	// to a file) is one write, read as `>`, before & splits the command.
+	for _, dup := range []string{"2>&1", "1>&2", ">&2", ">&1"} {
+		cmd = strings.ReplaceAll(cmd, dup, " ")
 	}
-	if strings.ContainsAny(cmd, "<>") {
-		return askOutside, cwd
-	}
+	cmd = strings.ReplaceAll(strings.ReplaceAll(cmd, "&>", " >"), ">|", ">")
 	best := ""
 	for _, part := range splitCommand(cmd) {
 		segCwd := cwd
@@ -321,8 +327,62 @@ func flagValue(args []string, names ...string) (string, bool) {
 	return "", false
 }
 
+// redirectWord is a word that redirects: its stream, operator, and target
+// when written as one word (`>out.txt`).
+var redirectWord = regexp.MustCompile(`^(\d*)(>>|>|<<<|<<|<)(.*)$`)
+
+// nullDevices take writes and keep nothing.
+var nullDevices = map[string]bool{"/dev/null": true, "/dev/stdout": true, "/dev/stderr": true}
+
+// redirects takes a segment's redirects out of its words. A write's target
+// is a file like any other the command writes, resolved from cwd: inside the
+// worktree it is free. Reads (`<`, here-strings, heredocs) are free. A `<` or
+// `>` the policy cannot place asks.
+func (p *askPolicy) redirects(words []string, cwd string) (rest []string, kind string) {
+	for i := 0; i < len(words); i++ {
+		m := redirectWord.FindStringSubmatch(words[i])
+		if m == nil {
+			if strings.ContainsAny(words[i], "<>") {
+				kind = rankier(kind, askOutside)
+			}
+			rest = append(rest, words[i])
+			continue
+		}
+		target := m[3]
+		if target == "" {
+			if i+1 == len(words) {
+				return rest, rankier(kind, askOutside)
+			}
+			i++
+			target = words[i]
+		}
+		if strings.ContainsAny(target, "<>&|") {
+			// Chained redirects in one word (`>ok>/Users/x/.zshrc`): which
+			// file each writes is not read here, so it asks.
+			kind = rankier(kind, askOutside)
+			continue
+		}
+		if m[2][0] == '<' || nullDevices[target] {
+			continue
+		}
+		kind = rankier(kind, p.write(cwd, target))
+	}
+	return rest, kind
+}
+
+func rankier(a, b string) string {
+	if askRank[b] > askRank[a] {
+		return b
+	}
+	return a
+}
+
 func (p *askPolicy) segment(seg string, cwd *string) string {
-	words := strings.Fields(seg)
+	words, redirected := p.redirects(strings.Fields(seg), *cwd)
+	return rankier(p.words(words, cwd), redirected)
+}
+
+func (p *askPolicy) words(words []string, cwd *string) string {
 	if len(words) > 0 && words[0] == "!" {
 		words = words[1:]
 	}
@@ -452,6 +512,8 @@ func (p *askPolicy) segment(seg string, cwd *string) string {
 			return p.write(*cwd, out)
 		}
 		return ""
+	case name == "tee":
+		return p.allInside(args, *cwd)
 	case name == "mkdir" || name == "touch" || name == "cp" || name == "mv":
 		if out, ok := flagValue(args, "--target-directory"); ok {
 			if k := p.write(*cwd, out); k != "" {
@@ -496,7 +558,7 @@ func (p *askPolicy) allInside(args []string, cwd string) string {
 		if !ok || strings.ContainsAny(a, "*?[{~$") {
 			return askOutside
 		}
-		if rel, in := p.inside(cwd, a); !in || isClaudeSettings(rel) {
+		if rel, in := p.inside(cwd, a); !in || guarded(rel) {
 			return askOutside
 		}
 	}
