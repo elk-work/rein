@@ -52,12 +52,16 @@ func takeSnapshot(ctx context.Context, chrome browser.Chrome, page, out string) 
 		return err
 	}
 	defer os.RemoveAll(profile)
-	args, err := snapshotArgs(chrome.Path, page, out, profile)
+	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
+	defer cancel()
+	proxy, err := startPublicProxy(ctx, snapshotDial)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
-	defer cancel()
+	args, err := snapshotArgs(chrome.Path, page, out, profile, proxy)
+	if err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, chrome.Path, args...)
 	var dom, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &dom, &stderr
@@ -74,13 +78,15 @@ func takeSnapshot(ctx context.Context, chrome browser.Chrome, page, out string) 
 	return nil
 }
 
+// snapshotDial is how a snapshot's proxy reaches the internet.
+var snapshotDial = publicDialer(snapshotAddr)
+
 // snapshotArgs is chrome's argv for one snapshot of the Preview at page. The
-// page is an agent's and runs JavaScript with the network open, so it is held
-// to the Preview's own host and port: every other name fails to resolve, and
-// every request not to that host and port goes to a proxy that cannot be
-// reached (host rules alone let other loopback ports through). Checked by
-// hand against Chrome 158, 2026-12-04.
-func snapshotArgs(chrome, page, out, profile string) ([]string, error) {
+// page is an agent's and runs JavaScript, so everything but the Preview's own
+// host and port goes through proxy, which reaches public addresses only:
+// loopback included, so the page cannot read this Mac's other services.
+// Checked by hand against Chrome 158, 2026-12-04.
+func snapshotArgs(chrome, page, out, profile, proxy string) ([]string, error) {
 	args, err := capture.PlanSite(chrome, page, out, profile)
 	if err != nil {
 		return nil, err
@@ -95,10 +101,11 @@ func snapshotArgs(chrome, page, out, profile string) ([]string, error) {
 	}
 	// ponytail: one desktop size; a phone-width snapshot when teammates ask for one
 	return slices.Insert(args, len(args)-1, "--hide-scrollbars", "--window-size=1280,800",
-		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE "+host,
-		"--proxy-server=http://blocked.invalid:1",
+		"--proxy-server=http://"+proxy,
+		// <-loopback> sends loopback through the proxy too, which refuses it.
 		"--proxy-bypass-list=<-loopback>;"+hostPort,
-		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+		// UDP does not go through the proxy: WebRTC, and QUIC (WebTransport).
+		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic",
 		"--dump-dom"), nil
 }
 
@@ -107,11 +114,12 @@ func snapshotArgs(chrome, page, out, profile string) ([]string, error) {
 var emptyBody = regexp.MustCompile(`(?s)<body[^>]*>\s*</body>\s*</html>\s*$`)
 
 // previewLeft reports whether chrome's dumped DOM is not the Preview's page:
-// none, Chrome's error page (a redirect off the Preview is refused, so it
-// lands there), or a blank one.
-// ponytail: chrome reads the DOM just before the shot, so a page that leaves
-// between the two still yields a picture, of Chrome's error page and never of
-// another host; driving Chrome over DevTools closes it if it matters.
+// none, Chrome's error page (where a redirect the proxy refuses lands), or a
+// blank one.
+// ponytail: a page that redirects to a public site is shot as that site, and
+// one that leaves between the DOM read and the shot is shot as Chrome's error
+// page; neither shows this Mac's network. Reading the final URL over DevTools
+// closes both if it matters.
 func previewLeft(dom string) bool {
 	return strings.TrimSpace(dom) == "" || strings.Contains(dom, `id="main-frame-error"`) || emptyBody.MatchString(dom)
 }

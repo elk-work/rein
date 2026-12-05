@@ -34,20 +34,20 @@ func TestPutSnapshotErrorsCarryNoToken(t *testing.T) {
 }
 
 func TestSnapshotArgsHoldThePageToItsOrigin(t *testing.T) {
-	for _, tc := range []struct{ page, host, hostPort string }{
-		{"http://127.0.0.1:5173/", "127.0.0.1", "127.0.0.1:5173"},
-		{"http://[::1]:5173/", "::1", "[::1]:5173"},
-		{"http://localhost/", "localhost", "localhost:80"},
+	for _, tc := range []struct{ page, hostPort string }{
+		{"http://127.0.0.1:5173/", "127.0.0.1:5173"},
+		{"http://[::1]:5173/", "[::1]:5173"},
+		{"http://localhost/", "localhost:80"},
 	} {
-		args, err := snapshotArgs("chrome", tc.page, "/out.png", "/profile")
+		args, err := snapshotArgs("chrome", tc.page, "/out.png", "/profile", "127.0.0.1:4000")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, want := range []string{
-			"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE " + tc.host,
-			"--proxy-server=http://blocked.invalid:1",
+			"--proxy-server=http://127.0.0.1:4000",
 			"--proxy-bypass-list=<-loopback>;" + tc.hostPort,
 			"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+			"--disable-quic",
 			"--dump-dom",
 		} {
 			if !slices.Contains(args, want) {
@@ -59,7 +59,7 @@ func TestSnapshotArgsHoldThePageToItsOrigin(t *testing.T) {
 		}
 	}
 	for _, page := range []string{"http://a,b/", "http://*/", "http://example.com/"} {
-		if _, err := snapshotArgs("chrome", page, "/out.png", "/profile"); err == nil {
+		if _, err := snapshotArgs("chrome", page, "/out.png", "/profile", "127.0.0.1:4000"); err == nil {
 			t.Errorf("%s: a host other than loopback was taken", page)
 		}
 	}
