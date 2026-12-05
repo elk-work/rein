@@ -1152,7 +1152,8 @@ func (c *Client) CreateSnapshotUpload(ctx context.Context, runID string) (path, 
 		UploadURL string `json:"upload_url"`
 	}
 	if json.Unmarshal(res.Structured, &body) != nil || body.Path == "" || body.UploadURL == "" {
-		return "", "", fmt.Errorf("elk: create_image_upload gave no path and upload URL: %s", strings.TrimSpace(res.Text))
+		// Not res.Text: it carries the signed upload URL.
+		return "", "", errors.New("elk: create_image_upload gave no path and upload URL")
 	}
 	return body.Path, body.UploadURL, nil
 }

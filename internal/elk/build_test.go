@@ -244,9 +244,12 @@ func TestCreateSnapshotUpload(t *testing.T) {
 	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77"); err == nil || !strings.Contains(err.Error(), "Snapshots are off") {
 		t.Errorf("a refusal = %v", err)
 	}
-	s.Text("create_image_upload", "Upload URL: https://x/y")
+	// The reply's text carries the signed URL: the error never repeats it.
+	s.Text("create_image_upload", "Upload URL: https://x/y?token=secret-sig")
 	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77"); err == nil {
 		t.Error("a reply with no structured path was taken")
+	} else if strings.Contains(err.Error(), "secret-sig") {
+		t.Errorf("the error carries the upload token: %v", err)
 	}
 }
 

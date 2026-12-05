@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -141,7 +142,17 @@ func previewTarget(ctx context.Context, ls []listener, get func(url string) (con
 	return 0, ""
 }
 
-var previewClient = &http.Client{Timeout: previewGetTimeout}
+// previewClient follows a redirect only within the page's own origin: a
+// server that sends Rein elsewhere is no Preview, and no snapshot is taken of it.
+var previewClient = &http.Client{Timeout: previewGetTimeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host {
+		return fmt.Errorf("it redirects off the Preview, to %s", req.URL.Host)
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}}
 
 // getContentType is a page's content type; a server error is no page.
 func getContentType(url string) (string, error) {

@@ -25,9 +25,9 @@ import (
 
 const snapPreview = "http://127.0.0.1:5173/"
 
-// fakeChrome is a chrome that logs each argv, one line per launch, and
-// writes a PNG to its --screenshot: the same bytes each time, or bytes that
-// change with every launch.
+// fakeChrome is a chrome that logs each argv, one line per launch, writes a
+// PNG to its --screenshot (the same bytes each time, or bytes that change with
+// every launch) and prints the page's DOM, as --dump-dom does.
 func fakeChrome(t *testing.T, changing bool) (c *browser.Chrome, launches func() []string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -39,7 +39,8 @@ func fakeChrome(t *testing.T, changing bool) (c *browser.Chrome, launches func()
 	script := "#!/bin/sh\n" +
 		`echo "$*" >> "` + log + `"` + "\n" +
 		`for a in "$@"; do case "$a" in --screenshot=*) out="${a#--screenshot=}";; esac; done` + "\n" +
-		`printf '\211PNG fixed' > "$out"` + "\n" + extra + "\n"
+		`printf '\211PNG fixed' > "$out"` + "\n" + extra + "\n" +
+		`echo '<html><head></head><body><p>hi</p></body></html>'` + "\n"
 	path := filepath.Join(dir, "chrome")
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -166,6 +167,16 @@ func TestSnapshotArgvUsesSafetyFlagsAndAFreshProfile(t *testing.T) {
 	_ = os.WriteFile(silent, []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	if err := runner.TakeSnapshot(context.Background(), browser.Chrome{Path: silent}, snapPreview, filepath.Join(t.TempDir(), "none.png")); err == nil {
 		t.Error("a chrome that wrote no file was taken as a snapshot")
+	}
+
+	// A page that left the Preview lands on Chrome's error page: no snapshot.
+	away := filepath.Join(t.TempDir(), "chrome")
+	_ = os.WriteFile(away, []byte("#!/bin/sh\n"+
+		`for a in "$@"; do case "$a" in --screenshot=*) out="${a#--screenshot=}";; esac; done`+"\n"+
+		`printf '\211PNG err' > "$out"`+"\n"+
+		`echo '<html><body class="neterror"><div id="main-frame-error">ERR_PROXY_CONNECTION_FAILED</div></body></html>'`+"\n"), 0o755)
+	if err := runner.TakeSnapshot(context.Background(), browser.Chrome{Path: away}, snapPreview, filepath.Join(t.TempDir(), "away.png")); err == nil {
+		t.Error("Chrome's error page was taken as a snapshot")
 	}
 }
 
