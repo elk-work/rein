@@ -763,9 +763,20 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 			unattended = claude.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
 		}
 	case "fetch":
-		kind = "network"
+		// A read-only GET: unasked on auto when its URL is plain http(s).
+		var in struct{ URL string }
+		_ = json.Unmarshal(tc.RawInput, &in)
+		kind, unattended = "network", claude.PlainURL(in.URL)
 	case "edit":
 		kind = "outside"
+	}
+	if name := orString(tc.Name, tc.Title); tc.Kind != "execute" && tc.Kind != "edit" &&
+		(name == "websearch" || name == "webfetch") {
+		// OpenCode's web tools, by name: a search is read-only; a fetch
+		// only with a plain http(s) URL.
+		var in struct{ URL string }
+		_ = json.Unmarshal(tc.RawInput, &in)
+		kind, unattended = "network", name == "websearch" || claude.PlainURL(in.URL)
 	}
 	if kind == "" {
 		s.answer(id, p.Options, true)

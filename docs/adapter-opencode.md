@@ -229,7 +229,11 @@ closed:
 
 `cargo fetch/build/test` and `go mod download/tidy` are not install or
 network kinds today, so they always ask; the list does not name them.
-Claude's WebFetch and WebSearch, and OpenCode's webfetch, always ask.
+Claude's WebFetch and WebSearch, and OpenCode's webfetch and websearch, are
+network asks answered unasked on auto: a search always, a fetch only when its
+URL is http(s) with a host and no user or password. Any other scheme
+(`file://`, `ftp://`), or a URL that cannot be read, asks. They are
+read-only GETs, the same accepted limit as curl's.
 
 **It guards against accidents, not against a steered agent.** "Uploads
 always ask" stops an agent sending this Mac's files by mistake (`curl -d`,

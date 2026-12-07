@@ -2,6 +2,7 @@ package claude
 
 import (
 	"encoding/json"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -112,14 +113,29 @@ func insideFile(p *askPolicy, cwd, v string) bool { return p.insideFile(cwd, v) 
 // on autonomy auto: only a Bash command the allowlist reads, run from the
 // policy's current directory.
 func (p *askPolicy) unattended(toolName string, input json.RawMessage) bool {
-	if toolName != "Bash" {
-		return false
-	}
 	var in struct {
 		Command string `json:"command"`
+		URL     string `json:"url"`
 	}
 	_ = json.Unmarshal(input, &in)
-	return p.unattendedCommand(p.cwd, in.Command)
+	switch toolName {
+	case "Bash":
+		return p.unattendedCommand(p.cwd, in.Command)
+	case "WebFetch":
+		return PlainURL(in.URL)
+	case "WebSearch":
+		return true // a search: read-only, like a GET
+	}
+	return false
+}
+
+// PlainURL is a read-only fetch's URL a build on auto may open unasked: http
+// or https, a host, and no user or password in it. A GET can carry data in
+// its path; that is the accepted limit curl's GETs share.
+func PlainURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil &&
+		!strings.ContainsAny(raw, " \t\n")
 }
 
 func (p *askPolicy) unattendedCommand(cwd, cmd string) bool {

@@ -887,3 +887,41 @@ func TestPlanThatAsksWaitsForTheAnswer(t *testing.T) {
 	}
 	closeSession(t, s)
 }
+
+// OpenCode's web tools are network asks the run loop may answer on auto: a
+// search always, a fetch only with a plain http(s) URL.
+func TestWebToolsAreUnattended(t *testing.T) {
+	for _, c := range []struct {
+		name, kind, input string
+		want              bool
+	}{
+		{"webfetch", "fetch", `{"url":"https://example.com/docs"}`, true},
+		{"webfetch", "fetch", `{"url":"http://localhost:3000/"}`, true},
+		{"webfetch", "fetch", `{"url":"https://user:pw@example.com/"}`, false},
+		{"webfetch", "fetch", `{"url":"file:///etc/passwd"}`, false},
+		{"webfetch", "fetch", `{"url":"ftp://example.com/x"}`, false},
+		{"webfetch", "other", `{}`, false},
+		{"websearch", "other", `{"query":"go generics"}`, true},
+		{"websearch", "fetch", `{"query":"go generics"}`, true},
+	} {
+		t.Run(c.name+" "+c.input, func(t *testing.T) {
+			edit := func(l string) string {
+				return strings.ReplaceAll(l, `"name":"shell","title":"npm install left-pad","kind":"execute","status":"pending","locations":[{"path":"<SCRATCH>/repo"}],"rawInput":{"command":"npm install left-pad","workdir":"<SCRATCH>/repo"}}`,
+					`"name":"`+c.name+`","title":"`+c.name+`","kind":"`+c.kind+`","status":"pending","rawInput":`+c.input+`}`)
+			}
+			a, _ := replayAdapter(t, loadRecording(t, "install-asks", edit)...)
+			spec := liveSpec(t)
+			spec.PlanModel = ""
+			s, err := a.Start(t.Context(), spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			evs := until(t, s, adapter.EventPermissionRequest)
+			p := evs[len(evs)-1].Permission
+			if p.Kind != "network" && c.want || p.Unattended != c.want {
+				t.Errorf("ask = kind %q unattended %v, want unattended %v", p.Kind, p.Unattended, c.want)
+			}
+			closeSession(t, s)
+		})
+	}
+}

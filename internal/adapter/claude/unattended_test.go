@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,5 +141,35 @@ func TestShellAskOutsideDirectory(t *testing.T) {
 	}
 	if got := ShellAsk(wt, "", "", "npm install"); got != "install" {
 		t.Errorf("ShellAsk in the worktree = %q, want install", got)
+	}
+}
+
+// Claude's WebFetch and WebSearch are read-only GETs: unattended on auto,
+// a fetch only with a plain http(s) URL.
+func TestWebToolsUnattended(t *testing.T) {
+	p := newAskPolicy(policyWorktree(t), func(string) bool { return false })
+	for _, c := range []struct {
+		tool, input string
+		want        bool
+	}{
+		{"WebFetch", `{"url":"https://example.com/docs","prompt":"x"}`, true},
+		{"WebFetch", `{"url":"http://example.com"}`, true},
+		{"WebFetch", `{"url":"https://user@example.com/"}`, false},
+		{"WebFetch", `{"url":"https://user:pw@example.com/"}`, false},
+		{"WebFetch", `{"url":"file:///etc/passwd"}`, false},
+		{"WebFetch", `{"url":"ftp://example.com"}`, false},
+		{"WebFetch", `{"url":"example.com"}`, false},
+		{"WebFetch", `{"url":"https://"}`, false},
+		{"WebFetch", `{}`, false},
+		{"WebFetch", `not json`, false},
+		{"WebSearch", `{"query":"x"}`, true},
+		{"mcp__x__fetch", `{"url":"https://example.com"}`, false},
+	} {
+		if got := p.unattended(c.tool, json.RawMessage(c.input)); got != c.want {
+			t.Errorf("unattended(%s %s) = %v, want %v", c.tool, c.input, got, c.want)
+		}
+		if kind, _ := classify(c.tool, json.RawMessage(c.input), p.worktree, p.atBase); c.want && kind != "network" {
+			t.Errorf("%s asks as %q, want network", c.tool, kind)
+		}
 	}
 }
