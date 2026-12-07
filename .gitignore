@@ -1,3 +1,5 @@
 .ark
 /rein
 /dist/
+.sandbox-test-*/
+.sandbox-it-*/
