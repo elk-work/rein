@@ -3,6 +3,7 @@ package claude
 import (
 	"encoding/json"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -225,6 +226,14 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 	for _, part := range splitCommand(cmd) {
 		segCwd := cwd
 		k := p.segment(part.text, &segCwd)
+		if part.sep == ";" && segCwd != cwd {
+			// A cd into a folder that is not there fails, and what follows
+			// a `;` runs where the shell was, not where the policy would
+			// place it (`cd ghost ; rm -rf src`).
+			if fi, err := os.Stat(segCwd); err != nil || !fi.IsDir() {
+				k = askUnknown
+			}
+		}
 		if part.sep == "" || part.sep == "&&" || part.sep == ";" {
 			cwd = segCwd
 		}
@@ -267,6 +276,24 @@ func unquote(w string) (string, bool) {
 		w = w[1 : len(w)-1]
 	}
 	return w, !strings.ContainsAny(w, `"'\`)
+}
+
+var quoteStripper = strings.NewReplacer(`"`, "", "'", "", `\`, "")
+
+// clustered reports a short-option cluster that holds one of letters past
+// its first (`sort -uo x`, `uniq -cf 1`): a value-taking option the policy
+// cannot place.
+func clustered(args []string, letters string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if len(a) > 2 && a[0] == '-' && a[1] != '-' && !strings.ContainsRune(letters, rune(a[1])) &&
+			strings.ContainsAny(a[2:], letters) {
+			return true
+		}
+	}
+	return false
 }
 
 // systemDirs are where a program named by full path is still the program its
@@ -370,10 +397,15 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 			case f.out[flag]:
 				kind, wrote = rankier(kind, p.fetchWrite(cwd, val)), true
 			case f.dir[flag]:
-				cwd = filepath.Join(cwd, val)
+				if filepath.IsAbs(val) {
+					cwd = val
+				} else {
+					cwd = filepath.Join(cwd, val)
+				}
 			}
-			// A header read from a file (`-H @file`, `-H @-`) sends it.
-			sends = sends || f.send[flag] || (flag == "-H" || flag == "--header") && strings.HasPrefix(val, "@")
+			// A header read from a file (`-H @file`, `-H "@-"`) sends it.
+			sends = sends || f.send[flag] ||
+				(flag == "-H" || flag == "--header") && strings.HasPrefix(quoteStripper.Replace(val), "@")
 		case f.long[a]:
 		case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.Trim(a[1:], f.bare) == "":
 		case strings.HasPrefix(a, "-"):
@@ -483,7 +515,7 @@ func flagValues(args []string, names ...string) []string {
 			var hit bool
 			switch {
 			case strings.HasPrefix(n, "--"):
-				hit = name == n || len(name) > 3 && strings.HasPrefix(n, name)
+				hit = name == n || len(name) > 2 && strings.HasPrefix(n, name)
 			case len(n) == 2:
 				hit = strings.HasPrefix(a, n) && !strings.HasPrefix(a, "--")
 				if hit && len(a) > 2 {
@@ -587,6 +619,13 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		return askUnknown
 	}
 	name, args := commandName(words[0]), words[1:]
+	// A flag hidden in quotes or escapes (`sort '-o' x`, `curl "-d@f"`,
+	// `git fetch --up""load-pack=x`) is not read as the flag it is.
+	for _, a := range args {
+		if strings.ContainsAny(a, `"'\`) && strings.HasPrefix(quoteStripper.Replace(a), "-") {
+			return askUnknown
+		}
+	}
 	sub := ""
 	if len(args) > 0 {
 		sub = args[0]
@@ -604,17 +643,23 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		}
 		return ""
 	case name == "sort" || name == "tree":
+		if clustered(args, "o") {
+			return askUnknown
+		}
 		if k, ok := p.writes(*cwd, args, "-o", "--output"); ok {
 			return k
 		}
 		return ""
+	case name == "uniq" && clustered(args, "fsw"):
+		return askUnknown
 	case name == "uniq":
 		// Operands, past the values of -f, -s and -w (`uniq -f 1 in out`).
 		var operands []string
 		for i := 0; i < len(args); i++ {
 			a := args[i]
 			switch {
-			case a == "-f" || a == "-s" || a == "-w" || a == "--skip-fields" || a == "--skip-chars" || a == "--check-chars":
+			case a == "-f" || a == "-s" || a == "-w" || len(a) > 2 && !strings.Contains(a, "=") &&
+				(strings.HasPrefix("--skip-fields", a) || strings.HasPrefix("--skip-chars", a) || strings.HasPrefix("--check-chars", a)):
 				i++
 			case !strings.HasPrefix(a, "-") || a == "-":
 				operands = append(operands, a)
@@ -653,7 +698,7 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 			return ""
 		}
 	case name == "go":
-		if sub == "build" {
+		if sub == "build" || sub == "test" {
 			if k, ok := p.writes(*cwd, args, "-o", "--o"); ok {
 				return k
 			}
@@ -817,7 +862,7 @@ func classifyGit(args []string) string {
 		// -O opens each match in a program it names.
 		for _, a := range args[1:] {
 			name, _, _ := strings.Cut(a, "=")
-			if long := strings.HasPrefix(a, "--"); long && len(name) > 3 && strings.HasPrefix("--open-files-in-pager", name) ||
+			if long := strings.HasPrefix(a, "--"); long && len(name) > 2 && strings.HasPrefix("--open-files-in-pager", name) ||
 				!long && strings.HasPrefix(a, "-") && strings.Contains(a, "O") {
 				return askUnknown
 			}
@@ -862,15 +907,22 @@ func classifyGit(args []string) string {
 	case "fetch", "pull", "ls-remote":
 		// --upload-pack, -u and --exec run a program of the caller's choosing
 		// (`git fetch --upload-pack='touch x' .`), in any spelling.
+		kind := askNetwork
 		for _, a := range args[1:] {
 			name, _, _ := strings.Cut(a, "=")
-			if strings.HasPrefix(a, "--") && len(name) > 3 &&
-				(strings.HasPrefix("--upload-pack", name) || strings.HasPrefix("--exec", name)) ||
-				strings.HasPrefix(a, "-u") {
+			long := strings.HasPrefix(a, "--")
+			switch {
+			case long && len(name) > 2 && (strings.HasPrefix("--upload-pack", name) || strings.HasPrefix("--exec", name)),
+				!long && strings.HasPrefix(a, "-") && strings.Contains(a, "u"), // -u, -tu, -qu./p
+				strings.Contains(a, "::"):                                      // a transport that runs a program (ext::)
 				return askUnknown
+			case a == "-f" || long && len(name) > 2 && (strings.HasPrefix("--force", name) || strings.HasPrefix("--update-head-ok", name)),
+				strings.HasPrefix(a, "+"):
+				// A forced ref update loses work as surely as deleting a file.
+				kind = askDelete
 			}
 		}
-		return askNetwork
+		return kind
 	case "clean", "rm", "restore":
 		return askDelete
 	}

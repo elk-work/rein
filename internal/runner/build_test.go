@@ -1555,7 +1555,7 @@ func TestAutonomyAutoAllowsInstallsAndNetwork(t *testing.T) {
 	b.autonomy = ""
 	ask := func(id, kind string) adapter.Event {
 		return adapter.Event{Kind: adapter.EventPermissionRequest, Permission: &adapter.PermissionRequest{
-			ID: id, Tool: "Bash", Kind: kind, Summary: kind + " " + id}}
+			ID: id, Tool: "Bash", Kind: kind, Summary: kind + " " + id, Unattended: kind != "delete"}}
 	}
 	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{ask("p1", "install")} }
 	h.startLoop(runner.Options{})

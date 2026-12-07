@@ -200,28 +200,60 @@ key from every relayed event before it leaves the Mac (Task 2,
 
 ## The ask policy on autonomy auto: what it guards, and its limits
 
-On autonomy auto a build's installs and network calls run unasked; deletes
-of files that were there before the build, writes outside its folder (and
-into its `.claude` and `.git` folders), pushes, uploads and anything the
-policy cannot read still ask. The policy is shared with Claude builds
-(`internal/adapter/claude/askpolicy.go`).
+Two separate readings decide an ask. The ask policy
+(`internal/adapter/claude/askpolicy.go`, shared with Claude builds) says why
+a call asks: install, network, upload, delete, outside, push or unknown. On
+autonomy auto a call runs unasked only when its kind is install or network
+**and** a strict allowlist (`internal/adapter/claude/unattended.go`) reads
+it as plain; anything else keeps its kind and asks. The allowlist fails
+closed:
+
+- every word matches `^[A-Za-z0-9@._:/=+,%~^-]+$`: no quote, backslash,
+  `$`, glob, redirect, pipe or `;`;
+- one command, or an `&&` chain whose every part qualifies;
+- the shell's directory is inside the worktree and not in its `.git` or
+  `.claude` folder;
+- the program, subcommand and every flag are on the list:
+
+| command | flags | operands |
+|---|---|---|
+| `npm install`/`i`/`add`/`ci`, `pnpm install`/`i`/`add`, `yarn add`/`install`, `bun install`/`add` | `--save-dev -D --save -S --no-audit --no-fund --legacy-peer-deps --silent --dev` | package names (`left-pad`, `left-pad@1`, `@scope/name`); never a path, URL, `git:`/`github:` spec or `user/repo` |
+| bare `yarn` | the same | none |
+| `pip install`, `pip3 install`, `python -m pip install`, `python3 -m pip install` | `-U --upgrade -q --quiet`, `-r <file inside the worktree>` | package names |
+| `cargo add` | `--dev` | crate names |
+| `go get` | `-u -t` | module paths (`example.com/x@v1`) |
+| `gem install`, `brew install` | none | names, never a path, tap or `.rb` |
+| `curl` | `-s -S -L -f -I -O -sS -sSL -fsSL -fsS --silent --show-error --location --fail --head --compressed`, `-m`/`--max-time N`, `--retry N`, `-H`/`--header` (not `@`), `-o`/`--output` (a file inside the worktree, not `.git`/`.claude`) | http(s) URLs (no `?`) |
+| `wget` | `-q --quiet`, `-O`/`--output-document` (a file inside) | http(s) URLs |
+| `git fetch`, `git pull`, `git ls-remote` | `--all --prune --tags -q` | remote and branch names: no `:`, `+`, path or URL |
+
+`cargo fetch/build/test` and `go mod download/tidy` are not install or
+network kinds today, so they always ask; the list does not name them.
+Claude's WebFetch and WebSearch, and OpenCode's webfetch, always ask.
 
 **It guards against accidents, not against a steered agent.** "Uploads
 always ask" stops an agent sending this Mac's files by mistake (`curl -d`,
 `-F`, `-T`, `--json`, `-H @file`, `wget --post-*`). It does not stop an agent
-that means to: a GET's query string, a path, a header or a DNS name can all
-carry data, and those are plain network calls.
+that means to: a GET's path, a header or a DNS name can carry data, and
+those are plain network calls.
 
-Known limits (2026-12-07 security review of rein#128):
+Known limits (2026-12-07 security reviews of rein#128):
 
 - **Installs run the project's lifecycle scripts.** `npm install`, `pnpm i`,
-  `yarn` and the rest are installs, unasked on auto, and run whatever
-  `package.json` (or its dependencies) says to run on install, which the
-  agent can edit first. Package runners (`npx`, `pnpx`, `bunx`, `npm exec`,
-  `yarn dlx`, `pnpm dlx`) run any command and always ask.
+  `yarn` and the rest run whatever `package.json` (or a dependency) says to
+  run on install, which the agent can edit first.
 - **Build and test scripts are the agent's own.** `npm test`, `make test`
   and `go test` run free, and the agent can edit what they run. The policy
   reads commands, not the scripts behind them.
 - **Each command is read on its own.** `mv x tmp && rm tmp` deletes a file
-  that was there before the build without a delete ask: the move is inside
-  the folder and the remove is of a file the build made.
+  that was there before the build without a delete ask.
+- **Still free in both modes, predating rein#128, for a follow-up** (each a
+  regression case in `internal/adapter/claude/unattended_test.go`):
+  `sort --compress-program=<prog>`; `go build -C <dir>`,
+  `go test -coverprofile=<outside path>`, `go test -exec`,
+  `go build -toolexec`, `go vet -vettool`; `rg --hostname-bin`;
+  `git branch -dr`, `git branch --del` and `git reset --har` (abbreviated or
+  clustered deleting flags); `cp x .claude/` and `mv x .claude` (a folder
+  target that lands a file in `.claude`). A `cd` across `||`, or one inside
+  quotes, can leave the shell somewhere other than where the policy places
+  it.

@@ -1,0 +1,207 @@
+package claude
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// What a build on autonomy auto answers without the person (Nathanael and
+// the security review of rein#128, 2026-12-07). The ask policy's kinds say
+// why a call asks; this says, separately and failing closed, whether an
+// install or a network call is plain enough to run unasked. A command is
+// unattended only if every one of these holds:
+//
+//   - every word matches safeWord: no quote, backslash, `$`, glob, redirect,
+//     subshell or separator other than `&&`;
+//   - it is one command, or an `&&` chain of commands that each qualify;
+//   - the program and subcommand are on the list below, and every flag is on
+//     that tool's list of harmless flags, with its value checked;
+//   - the shell's directory is inside the worktree, and not in its .git or
+//     .claude folder.
+//
+// Anything else keeps its kind and asks.
+var safeWord = regexp.MustCompile(`^[A-Za-z0-9@._:/=+,%~^-]+$`)
+
+// tool is one program's unattended form: its subcommands (nil for none),
+// its bare flags, and its flags that take a value, with the check on it.
+type tool struct {
+	subs  map[string]bool
+	bare  map[string]bool
+	value map[string]func(p *askPolicy, cwd, v string) bool
+	// arg checks each operand: a package, a URL, a remote.
+	arg func(p *askPolicy, cwd, v string) bool
+	// writesCwd: with no output flag, it writes a file in its directory.
+	writesCwd bool
+}
+
+var pkgFlags = set("--save-dev", "-D", "--save", "-S", "--no-audit", "--no-fund", "--legacy-peer-deps", "--silent", "--dev")
+
+// unattendedTools are the programs and subcommands, by "<program> <sub>",
+// "<program>" for one with no subcommand.
+var unattendedTools = map[string]tool{
+	"npm install": {bare: pkgFlags, arg: pkgName}, "npm i": {bare: pkgFlags, arg: pkgName},
+	"npm add": {bare: pkgFlags, arg: pkgName}, "npm ci": {bare: pkgFlags, arg: pkgName},
+	"pnpm install": {bare: pkgFlags, arg: pkgName}, "pnpm i": {bare: pkgFlags, arg: pkgName},
+	"pnpm add": {bare: pkgFlags, arg: pkgName},
+	// Bare yarn installs the project's own packages: it takes no operand.
+	"yarn":         {bare: pkgFlags},
+	"yarn add":     {bare: pkgFlags, arg: pkgName},
+	"yarn install": {bare: pkgFlags, arg: pkgName},
+	"bun install":  {bare: pkgFlags, arg: pkgName}, "bun add": {bare: pkgFlags, arg: pkgName},
+	"pip install": pipTool, "pip3 install": pipTool,
+	"cargo add":    {bare: set("--dev"), arg: pkgName},
+	"go get":       {bare: set("-u", "-t"), arg: goModule},
+	"gem install":  {arg: pkgName},
+	"brew install": {arg: pkgName},
+	"curl": {bare: set("-s", "-S", "-L", "-f", "-I", "-sS", "-sSL", "-fsSL", "-fsS", "-O", "--silent", "--show-error",
+		"--location", "--fail", "--head", "--compressed"),
+		value: map[string]func(*askPolicy, string, string) bool{
+			"--max-time": number, "-m": number, "--retry": number, "-H": header, "--header": header,
+			"-o": insideFile, "--output": insideFile},
+		arg: httpURL},
+	"wget": {bare: set("-q", "--quiet"),
+		value: map[string]func(*askPolicy, string, string) bool{"-O": insideFile, "--output-document": insideFile},
+		arg:   httpURL, writesCwd: true},
+	"git fetch": gitTool, "git pull": gitTool, "git ls-remote": gitTool,
+}
+
+var pipTool = tool{bare: set("-U", "--upgrade", "-q", "--quiet"),
+	value: map[string]func(*askPolicy, string, string) bool{"-r": insideFile}, arg: pkgName}
+
+var gitTool = tool{bare: set("--all", "--prune", "--tags", "-q"), arg: gitRef}
+
+// pkgName is a package by name: never a path, a URL, a git spec or a tap
+// (`./x`, `/x`, `github:a/b`, `user/repo`), only `@scope/name` with a slash.
+func pkgName(_ *askPolicy, _, v string) bool {
+	if strings.ContainsAny(v[:1], "-./~") || strings.Contains(v, ":") || strings.HasSuffix(v, ".rb") {
+		return false
+	}
+	if n := strings.Count(v, "/"); n > 0 {
+		return n == 1 && v[0] == '@'
+	}
+	return true
+}
+
+// goModule is a module path (example.com/x@v1): no scheme, never relative.
+func goModule(_ *askPolicy, _, v string) bool {
+	return !strings.ContainsAny(v[:1], "-./~") && !strings.Contains(v, ":")
+}
+
+// gitRef is a remote or branch by name: no refspec (`a:b`, `+a`), no URL or
+// transport (`ext::`), no path.
+func gitRef(_ *askPolicy, _, v string) bool {
+	return !strings.ContainsAny(v[:1], "-./~+") && !strings.ContainsAny(v, ":+")
+}
+
+func number(_ *askPolicy, _, v string) bool { _, err := strconv.Atoi(v); return err == nil }
+
+func header(_ *askPolicy, _, v string) bool { return !strings.HasPrefix(v, "@") }
+
+func httpURL(_ *askPolicy, _, v string) bool { _, ok := urlHost(v); return ok }
+
+// insideFile is a file inside the worktree, and not in its .git or .claude
+// folder: what a download may write or a requirements file be.
+func (p *askPolicy) insideFile(cwd, v string) bool { return p.fetchWrite(cwd, v) == "" }
+
+func insideFile(p *askPolicy, cwd, v string) bool { return p.insideFile(cwd, v) }
+
+// unattended reports whether a tool call may be answered without the person
+// on autonomy auto: only a Bash command the allowlist reads, run from the
+// policy's current directory.
+func (p *askPolicy) unattended(toolName string, input json.RawMessage) bool {
+	if toolName != "Bash" {
+		return false
+	}
+	var in struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(input, &in)
+	return p.unattendedCommand(p.cwd, in.Command)
+}
+
+func (p *askPolicy) unattendedCommand(cwd, cmd string) bool {
+	if _, in := p.inside(cwd, "."); !in || p.fetchWrite(cwd, "x") != "" {
+		return false
+	}
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return false
+	}
+	for _, part := range strings.Split(cmd, "&&") {
+		words := strings.Fields(part)
+		if len(words) == 0 {
+			return false
+		}
+		for _, w := range words {
+			if !safeWord.MatchString(w) {
+				return false
+			}
+		}
+		if !p.unattendedWords(cwd, words) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *askPolicy) unattendedWords(cwd string, words []string) bool {
+	name, args := words[0], words[1:]
+	if (name == "python" || name == "python3") && len(args) >= 2 && args[0] == "-m" && args[1] == "pip" {
+		name, args = "pip", args[2:]
+	}
+	t, ok := tool{}, false
+	if len(args) > 0 {
+		t, ok = unattendedTools[name+" "+args[0]]
+		if ok {
+			args = args[1:]
+		}
+	}
+	if !ok {
+		if t, ok = unattendedTools[name]; !ok {
+			return false
+		}
+	}
+	wrote := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case t.bare[a]:
+			if name == "curl" && a == "-O" {
+				wrote = true // the URL's own name, in the directory checked above
+			}
+		case t.value[a] != nil:
+			if i+1 == len(args) || !t.value[a](p, cwd, args[i+1]) {
+				return false
+			}
+			wrote = wrote || a == "-o" || a == "--output" || a == "-O" || a == "--output-document"
+			i++
+		case strings.HasPrefix(a, "-"):
+			return false
+		default:
+			if t.arg == nil || !t.arg(p, cwd, a) {
+				return false
+			}
+		}
+	}
+	if t.writesCwd && !wrote && !p.insideFile(cwd, "index.html") {
+		return false
+	}
+	return true
+}
+
+// cwdInside is the shell directory a caller names, made absolute against the
+// worktree, and whether it is inside it.
+func (p *askPolicy) cwdInside(dir string) (string, bool) {
+	if dir == "" {
+		return p.cwd, true
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(p.worktree, dir)
+	}
+	dir = resolvePath(filepath.Clean(dir))
+	_, in := p.inside(dir, ".")
+	return dir, in
+}

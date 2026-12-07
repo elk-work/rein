@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/elk-work/rein/internal/adapter"
@@ -53,6 +52,7 @@ func (s *Session) handleControl(raw []byte) bool {
 		if s.policy == nil {
 			s.policy = newAskPolicy(s.spec.WorktreeDir, s.trackedAtBase())
 		}
+		unattended := s.policy.unattended(c.Request.ToolName, c.Request.Input)
 		kind, ask, after := s.policy.classify(c.Request.ToolName, c.Request.Input)
 		s.askMu.Unlock()
 		if !ask {
@@ -66,7 +66,8 @@ func (s *Session) handleControl(raw []byte) bool {
 		s.askOpen.Store(true)
 		s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: askSummary(c.Request.ToolName, c.Request.Input),
 			Permission: &adapter.PermissionRequest{ID: c.RequestID, Tool: c.Request.ToolName, Kind: kind,
-				Summary: askSummary(c.Request.ToolName, c.Request.Input), Input: c.Request.Input}})
+				Summary: askSummary(c.Request.ToolName, c.Request.Input), Input: c.Request.Input,
+				Unattended: unattended}})
 		return true
 	case "control_cancel_request":
 		s.askMu.Lock()
@@ -181,16 +182,26 @@ func trackedAt(worktree, base string) func(string) bool {
 // ask kind (install, network, push, delete, outside), or "" when it runs free.
 // dir is the command's working directory, relative to the worktree or
 // absolute; empty is the worktree.
+//
+// A directory outside the worktree is an outside ask, whatever the command.
 func ShellAsk(worktree, baseSHA, dir, command string) string {
 	p := newAskPolicy(worktree, trackedAt(worktree, baseSHA))
-	if dir != "" {
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(p.worktree, dir)
-		}
-		p.cwd = resolvePath(filepath.Clean(dir))
+	cwd, in := p.cwdInside(dir)
+	if !in {
+		return askOutside
 	}
+	p.cwd = cwd
 	kind, _ := p.command(command)
 	return kind
+}
+
+// ShellUnattended reports whether a shell command ShellAsk asks about may be
+// answered without the person on autonomy auto: the strict allowlist
+// (unattended.go), never the ask kind alone.
+func ShellUnattended(worktree, dir, command string) bool {
+	p := newAskPolicy(worktree, func(string) bool { return true })
+	cwd, in := p.cwdInside(dir)
+	return in && p.unattendedCommand(cwd, command)
 }
 
 // askSummary is the one line a person reads on the ask.

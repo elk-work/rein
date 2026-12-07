@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/worktree"
 )
 
@@ -109,14 +110,18 @@ func TestBuildPromptFollowsAutonomy(t *testing.T) {
 func TestAutoAllowed(t *testing.T) {
 	for _, c := range []struct {
 		autonomy, kind string
+		unattended     bool
 		want           bool
 	}{
-		{"", "install", true}, {"auto", "network", true}, {"auto", "delete", false}, {"auto", "outside", false},
-		{"auto", "push", false}, {"auto", "unknown", false}, {"ask", "install", false}, {"ask", "network", false},
-		{"manual", "install", false}, {"auto", "upload", false}, {"", "upload", false},
+		{"", "install", true, true}, {"auto", "network", true, true},
+		{"auto", "install", false, false}, {"auto", "network", false, false},
+		{"auto", "delete", true, false}, {"auto", "outside", true, false}, {"auto", "push", true, false},
+		{"auto", "unknown", true, false}, {"auto", "upload", true, false}, {"", "upload", true, false},
+		{"ask", "install", true, false}, {"ask", "network", true, false}, {"manual", "install", true, false},
 	} {
-		if got := autoAllowed(c.autonomy, c.kind); got != c.want {
-			t.Errorf("autoAllowed(%q, %q) = %v, want %v", c.autonomy, c.kind, got, c.want)
+		p := &adapter.PermissionRequest{Kind: c.kind, Unattended: c.unattended}
+		if got := autoAllowed(c.autonomy, p); got != c.want {
+			t.Errorf("autoAllowed(%q, %+v) = %v, want %v", c.autonomy, *p, got, c.want)
 		}
 	}
 }

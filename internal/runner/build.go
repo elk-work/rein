@@ -126,12 +126,12 @@ type buildRecord struct {
 	Autonomy string `json:"autonomy,omitempty"`
 }
 
-// autoAllowed is whether an ask of kind runs without reaching the person: on
-// autonomy auto, an install or a network call the ask policy read as one.
-// Deleting what was there before, working outside the folder, pushing, and
-// anything the policy cannot read still ask (Nathanael, 2026-12-07).
-func autoAllowed(autonomy, kind string) bool {
-	return onAuto(autonomy) && (kind == "install" || kind == "network")
+// autoAllowed is whether an ask runs without reaching the person: on autonomy
+// auto, an install or a network call the adapter's strict allowlist marked
+// unattended (internal/adapter/claude/unattended.go). Everything else asks
+// (Nathanael and the security review of rein#128, 2026-12-07).
+func autoAllowed(autonomy string, p *adapter.PermissionRequest) bool {
+	return onAuto(autonomy) && p.Unattended && (p.Kind == "install" || p.Kind == "network")
 }
 
 // onAuto is whether a build's autonomy is auto: "" (an Elk that does not say)
@@ -1228,7 +1228,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					}
 					break
 				}
-				if autoAllowed(rec.Autonomy, p.Kind) && sess != nil {
+				if autoAllowed(rec.Autonomy, p) && sess != nil {
 					if err := sess.Respond(ctx, adapter.PermissionResponse{ID: p.ID, Allow: true}); err != nil {
 						qr.logf("build %s: allowing %s: %v", runID, p.Kind, err)
 					}

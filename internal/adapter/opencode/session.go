@@ -752,13 +752,15 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	// network; an edit asks only when OpenCode thinks it leaves the folder;
 	// anything else, or a command it does not show (a goal's first step's
 	// asks come with no input), asks as unknown.
-	kind := "unknown"
+	kind, unattended := "unknown", false
 	switch tc.Kind {
 	case "execute":
 		var in struct{ Command, Workdir, Cwd string }
 		_ = json.Unmarshal(tc.RawInput, &in)
 		if in.Command != "" {
-			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, orString(in.Workdir, in.Cwd), in.Command)
+			dir := orString(in.Workdir, in.Cwd)
+			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
+			unattended = claude.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
 		}
 	case "fetch":
 		kind = "network"
@@ -776,7 +778,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	summary := orString(tc.Title, tc.Name)
 	s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: summary, Raw: params,
 		Permission: &adapter.PermissionRequest{ID: string(id), Tool: orString(tc.Name, tc.Kind), Kind: kind,
-			Summary: summary, Input: tc.RawInput}})
+			Summary: summary, Input: tc.RawInput, Unattended: unattended}})
 }
 
 // answer picks the once option of the kind wanted; with none, cancelled,
