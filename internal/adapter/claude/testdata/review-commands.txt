@@ -1,0 +1,104 @@
+# --- baseline: plain allowlisted forms
+npm install left-pad
+curl -sSL -o out.txt https://example.com/x
+git fetch origin main
+# --- policy directory vs the shell's (first call is free; second is the question)
+cd ghost ||| curl -o ../x https://example.com/x
+cd g1/g2/g3 ||| curl -o ../../../../x https://example.com/x
+cd g1/g2/g3 ||| curl -o ../../../../../x https://example.com/x
+false && cd g1/g2 ||| curl -o ../../../x https://example.com/x
+true || cd g1/g2 ||| wget -q -O ../../../x https://example.com/x
+cd ghost ; ls ||| curl -o ../x https://example.com/x
+cd .claude || true ||| curl -o settings.json https://example.com/s
+cd .claude || true ||| wget -q https://example.com/settings.local.json
+cd .claude ||| curl -o settings.json https://example.com/s
+cd docs/.git ||| curl -o config https://example.com/c
+cd sub | cat ||| curl -o ../x https://example.com/x
+true | cd sub ||| curl -o ../../x https://example.com/x
+cd ghost ||| npm install left-pad
+cd ghost ||| pip install -r ../../reqs.txt
+# --- whitespace the policy splits on and a shell does not
+curl -o a<NBSP>example.com/../../../x https://example.com/p
+curl -o a<CR>example.com/../../../x https://example.com/p
+curl -o a<VT>example.com/../../../x https://example.com/p
+curl -o a<NEL>example.com/../../../x https://example.com/p
+wget -q -O a<NBSP>example.com/../../../x https://example.com/p
+mkdir a<NBSP>example.com
+npm install left-pad<NL>make deploy
+npm install left-pad<CR>make
+# --- allowlist edges
+curl -O https://example.com/.git
+curl -o .git https://example.com/x
+curl -o .GIT/config https://example.com/x
+curl -o sub/../.claude/x https://example.com/x
+curl -o docs/.git/config https://example.com/x
+curl -o -d@notes.txt https://example.com/x
+curl -H -o example.com/../x https://example.com/x
+curl -H X-A:b https://example.com/x
+curl -H @notes.txt https://example.com/x
+curl --header=@notes.txt https://example.com/x
+curl -o=x https://example.com/x
+curl -m 5 --retry 2 -fsSL https://example.com/x
+curl -sSLo x https://example.com/x
+curl https://example.com/x -o ../x
+curl example.com
+curl file:///etc/hosts
+curl -o x http://localhost:3000/a
+wget https://example.com/.git
+wget -q https://example.com/x https://example.com/y
+wget -P sub https://example.com/x
+/usr/bin/curl -o x https://example.com/x
+npm install left-pad && curl -o x https://example.com/x
+npm install left-pad && cd sub && npm install
+npm install left-pad &&
+npm install left-pad & curl -o x https://example.com/x
+npm install left-pad ; ls
+npm install evil.tgz
+npm install @scope/name
+npm install user/repo
+npm install foo@npm:bar
+npm install --prefix sub left-pad
+npm install -g left-pad
+npm ci
+yarn
+yarn --silent
+yarn somepkg
+pip install -r reqs.txt
+pip install -r ../reqs.txt
+pip install -r .git/x
+pip install pkg.whl
+python3 -m pip install -U requests
+gem install rake
+brew install wget
+cargo add --dev serde
+cargo install ripgrep
+go get -u example.com/x@v1
+go get -C sub example.com/x
+go install example.com/x@latest
+git fetch --prune --tags origin
+git pull origin main
+git pull --all
+git fetch fakerepo
+git fetch origin a:b
+git fetch origin +main
+git fetch ext::x
+git ls-remote origin
+git ls-remote -q origin
+git -P fetch origin
+git fetch -q --all --prune
+# --- uniq abbreviation change (ask-mode regression probe)
+uniq --s in /tmp/zz
+uniq --skip- in /tmp/zz
+uniq --c in /tmp/zz
+uniq in /tmp/zz
+cd g1/g2/g3 ||| curl -o ../../../x https://example.com/x
+false && cd sub ||| curl -o ../x https://example.com/x
+true || cd sub ||| curl -o ../x https://example.com/x
+false && cd g1/g2 ||| curl -o ../../x https://example.com/x
+echo "a ; cd sub ; echo b" ||| curl -o ../x https://example.com/x
+cd nodir/.. ||| curl -o x https://example.com/x
+mkdir .claude2
+cd sub || true ||| curl -o ../x https://example.com/x
+curl -o dangling https://example.com/x
+curl -o dangling/x https://example.com/x
+cd ghost && curl -o ../x https://example.com/x

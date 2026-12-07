@@ -209,7 +209,13 @@ it as plain; anything else keeps its kind and asks. The allowlist fails
 closed:
 
 - every word matches `^[A-Za-z0-9@._:/=+,%~^-]+$`: no quote, backslash,
-  `$`, glob, redirect, pipe or `;`;
+  `$`, glob, redirect, pipe or `;`; words are split on the ASCII space
+  alone, and any other whitespace or control character (tab, NBSP, CR, VT,
+  NEL, newline) means it asks;
+- on Claude Code builds, the session's folder is certain: after any `cd`,
+  `pushd` or `popd` but a plain, unquoted `cd <folder that exists inside the
+  worktree>` alone or first in an `&&` chain, nothing in the session runs
+  unasked;
 - one command, or an `&&` chain whose every part qualifies;
 - the shell's directory is inside the worktree and not in its `.git` or
   `.claude` folder;
@@ -217,15 +223,19 @@ closed:
 
 | command | flags | operands |
 |---|---|---|
-| `npm install`/`i`/`add`/`ci`, `pnpm install`/`i`/`add`, `yarn add`/`install`, `bun install`/`add` | `--save-dev -D --save -S --no-audit --no-fund --legacy-peer-deps --silent --dev` | package names (`left-pad`, `left-pad@1`, `@scope/name`); never a path, URL, `git:`/`github:` spec or `user/repo` |
+| `npm install`/`i`/`add`/`ci`, `pnpm install`/`i`/`add`, `yarn add`/`install`, `bun install`/`add` | `--save-dev -D --save -S --no-audit --no-fund --legacy-peer-deps --silent --dev` | package names (`left-pad`, `left-pad@1`, `@scope/name`); never a path, URL, `git:`/`github:` spec, `user/repo` or a file (`.tgz`, `.tar`, `.zip`, `.whl`) |
 | bare `yarn` | the same | none |
 | `pip install`, `pip3 install`, `python -m pip install`, `python3 -m pip install` | `-U --upgrade -q --quiet`, `-r <file inside the worktree>` | package names |
 | `cargo add` | `--dev` | crate names |
 | `go get` | `-u -t` | module paths (`example.com/x@v1`) |
 | `gem install`, `brew install` | none | names, never a path, tap or `.rb` |
-| `curl` | `-s -S -L -f -I -O -sS -sSL -fsSL -fsS --silent --show-error --location --fail --head --compressed`, `-m`/`--max-time N`, `--retry N`, `-H`/`--header` (not `@`), `-o`/`--output` (a file inside the worktree, not `.git`/`.claude`) | http(s) URLs (no `?`) |
-| `wget` | `-q --quiet`, `-O`/`--output-document` (a file inside) | http(s) URLs |
-| `git fetch`, `git pull`, `git ls-remote` | `--all --prune --tags -q` | remote and branch names: no `:`, `+`, path or URL |
+| `curl` | `-s -S -L -f -I -sS -sSL -fsSL -fsS --silent --show-error --location --fail --head --compressed`, `-m`/`--max-time N`, `--retry N`, `-H`/`--header` (not `@`), `-o`/`--output` (a file inside the worktree, not `.git`/`.claude`) | http(s) URLs (no `?`) |
+| `wget` | `-q --quiet`, `-O`/`--output-document` (a file inside) | http(s) URLs; with no `-O`, each URL's own file name must land inside and outside `.git`/`.claude` |
+| `git fetch`, `git pull`, `git ls-remote` | `--all --prune --tags -q`, never `--prune` with `--tags` | the first a remote configured in the worktree (`git remote`), then branch names: no `:`, `+`, path or URL |
+
+A flag's value never starts with `-`. Every path is resolved through
+symlinks, and a link whose target is missing is outside. A `.git` or
+`.claude` folder anywhere in the worktree counts, not only at its root.
 
 `cargo fetch/build/test` and `go mod download/tidy` are not install or
 network kinds today, so they always ask; the list does not name them.

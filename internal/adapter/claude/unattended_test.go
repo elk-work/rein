@@ -5,6 +5,7 @@ package claude
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -83,6 +84,11 @@ func TestUnattendedAllowlist(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt, "requirements.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	for _, args := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "https://example.com/r.git"}} {
+		if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
 	p := newAskPolicy(wt, func(string) bool { return false })
 	for _, c := range []struct {
 		cmd  string
@@ -95,9 +101,11 @@ func TestUnattendedAllowlist(t *testing.T) {
 		{"cargo add serde --dev", true}, {"go get example.com/x@v1.2.3", true}, {"gem install rake", true},
 		{"brew install python@3.12", true}, {"curl -fsSL https://example.com/x.json", true},
 		{"curl -sS -m 10 -H Accept:application/json https://example.com", true},
-		{"curl -o out.json https://example.com/x", true}, {"curl -O https://example.com/x", true},
+		{"curl -o out.json https://example.com/x", true}, {"curl -O https://example.com/x", false},
 		{"wget -q https://example.com/x", true}, {"wget -O out.html https://example.com", true},
-		{"git fetch origin", true}, {"git pull origin main", true}, {"git fetch --all --prune --tags -q", true},
+		{"git fetch origin", true}, {"git pull origin main", true}, {"git fetch --all --prune -q", true},
+		{"git fetch --all --tags -q", true}, {"git fetch --prune --tags", false}, {"git fetch fakerepo", false},
+		{"git pull upstream main", false},
 		{"git ls-remote origin", true}, {"npm install && npm install left-pad", true},
 
 		{"yarn dlx x", false}, {"yarn x", false}, {"npm install ./local", false}, {"npm install github:a/b", false},
@@ -172,6 +180,115 @@ func TestWebToolsUnattended(t *testing.T) {
 		}
 		if kind, _ := classify(c.tool, json.RawMessage(c.input), p.worktree, p.atBase); c.want && kind != "network" {
 			t.Errorf("%s asks as %q, want network", c.tool, kind)
+		}
+	}
+}
+
+// reviewAuto are the only review cases answered without the person: plain
+// installs and fetches from a folder the policy is sure of.
+var reviewAuto = map[string]bool{
+	"npm install left-pad":                                    true,
+	"curl -sSL -o out.txt https://example.com/x":              true,
+	"curl -H X-A:b https://example.com/x":                     true,
+	"curl -m 5 --retry 2 -fsSL https://example.com/x":         true,
+	"curl example.com":                                        true,
+	"wget -q https://example.com/x https://example.com/y":     true,
+	"npm install left-pad && curl -o x https://example.com/x": true,
+	"npm install @scope/name":                                 true,
+	"npm ci":                                                  true,
+	"yarn":                                                    true,
+	"pip install -r reqs.txt":                                 true,
+	"python3 -m pip install -U requests":                      true,
+	"gem install rake":                                        true,
+	"brew install wget":                                       true,
+	"cargo add --dev serde":                                   true,
+	"go get -u example.com/x@v1":                              true,
+	"git pull --all":                                          true,
+	"git fetch -q --all --prune":                              true,
+}
+
+// The second review of rein#128 (testdata/review-commands.txt), through
+// unattended and classify exactly as handleControl calls them: after a cd
+// the policy cannot follow, nothing runs unasked; odd whitespace, nested
+// .git/.claude folders, dangling links, wget's own file names, tarballs and
+// unknown remotes all ask.
+func TestReviewCommands(t *testing.T) {
+	wt := policyWorktree(t)
+	for _, d := range []string{"src", "sub", ".claude", "docs/.git"} {
+		if err := os.MkdirAll(filepath.Join(wt, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(wt, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	atBase := func(p string) bool { return strings.HasPrefix(strings.ToLower(p), "src") }
+	data, err := os.ReadFile("testdata/review-commands.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := strings.NewReplacer("<NBSP>", " ", "<CR>", "\r", "<VT>", "\v", "<FF>", "\f", "<NEL>", "\u0085",
+		"<TAB>", "\t", "<NL>", "\n")
+	n := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		n++
+		p := newAskPolicy(wt, atBase)
+		for _, c := range strings.Split(line, "|||") {
+			c = rep.Replace(strings.TrimSpace(c))
+			in, _ := json.Marshal(map[string]string{"command": c})
+			un := p.unattended("Bash", in)
+			kind, ask, after := p.classify("Bash", in)
+			auto := ask && un && (kind == "install" || kind == "network")
+			if auto != reviewAuto[line] {
+				t.Errorf("%q: runs unasked = %v (kind %q), want %v", line, auto, kind, reviewAuto[line])
+			}
+			if ask {
+				p.allowed(after)
+			}
+		}
+	}
+	if n < 99 {
+		t.Errorf("read %d cases, want the whole file", n)
+	}
+}
+
+// OpenCode's shell directory: outside, or in .claude, or a folder that is not
+// there, is never unattended; inside it is.
+func TestShellUnattendedDirectory(t *testing.T) {
+	wt := policyWorktree(t)
+	for _, d := range []string{".claude", "sub"} {
+		if err := os.MkdirAll(filepath.Join(wt, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		dir, cmd string
+		want     bool
+	}{
+		{"", "npm install left-pad", true}, {"/tmp", "npm install left-pad", false}, {"..", "npm install x", false},
+		{".claude", "curl -o x https://example.com/x", false}, {"sub", "curl -o ../../x https://example.com/x", false},
+		{"sub", "curl -o ../x https://example.com/x", true}, {"sub/../..", "npm install x", false},
+		{"ghost/deep", "curl -o ../../../x https://example.com/x", false},
+		{"", "npm install left-pad", false}, {"", "npm\tinstall left-pad", false},
+	} {
+		if got := ShellUnattended(wt, c.dir, c.cmd); got != c.want {
+			t.Errorf("ShellUnattended(%q, %q) = %v, want %v", c.dir, c.cmd, got, c.want)
+		}
+	}
+	for _, u := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://example.com/a", true}, {"http://example.com", true}, {"HTTPS://example.com", true},
+		{"file:///etc/hosts", false}, {"https://u:p@example.com/", false}, {"ftp://example.com", false},
+		{"example.com", false}, {"https://example.com/a b", false}, {"", false}, {"javascript:x", false},
+		{"https:///x", false},
+	} {
+		if got := PlainURL(u.url); got != u.want {
+			t.Errorf("PlainURL(%q) = %v, want %v", u.url, got, u.want)
 		}
 	}
 }

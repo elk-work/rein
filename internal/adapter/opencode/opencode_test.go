@@ -903,11 +903,13 @@ func TestWebToolsAreUnattended(t *testing.T) {
 		{"webfetch", "other", `{}`, false},
 		{"websearch", "other", `{"query":"go generics"}`, true},
 		{"websearch", "fetch", `{"query":"go generics"}`, true},
+		{"fetch", "fetch", `{"url":"https://example.com/"}`, false},
+		{"shell", "fetch", `{"url":"https://example.com/"}`, false},
 	} {
 		t.Run(c.name+" "+c.input, func(t *testing.T) {
 			edit := func(l string) string {
 				return strings.ReplaceAll(l, `"name":"shell","title":"npm install left-pad","kind":"execute","status":"pending","locations":[{"path":"<SCRATCH>/repo"}],"rawInput":{"command":"npm install left-pad","workdir":"<SCRATCH>/repo"}}`,
-					`"name":"`+c.name+`","title":"`+c.name+`","kind":"`+c.kind+`","status":"pending","rawInput":`+c.input+`}`)
+					`"name":"`+c.name+`","title":"webfetch","kind":"`+c.kind+`","status":"pending","rawInput":`+c.input+`}`)
 			}
 			a, _ := replayAdapter(t, loadRecording(t, "install-asks", edit)...)
 			spec := liveSpec(t)

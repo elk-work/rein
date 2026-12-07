@@ -3,10 +3,15 @@ package claude
 import (
 	"encoding/json"
 	"net/url"
+	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // What a build on autonomy auto answers without the person (Nathanael and
@@ -57,7 +62,7 @@ var unattendedTools = map[string]tool{
 	"go get":       {bare: set("-u", "-t"), arg: goModule},
 	"gem install":  {arg: pkgName},
 	"brew install": {arg: pkgName},
-	"curl": {bare: set("-s", "-S", "-L", "-f", "-I", "-sS", "-sSL", "-fsSL", "-fsS", "-O", "--silent", "--show-error",
+	"curl": {bare: set("-s", "-S", "-L", "-f", "-I", "-sS", "-sSL", "-fsSL", "-fsS", "--silent", "--show-error",
 		"--location", "--fail", "--head", "--compressed"),
 		value: map[string]func(*askPolicy, string, string) bool{
 			"--max-time": number, "-m": number, "--retry": number, "-H": header, "--header": header,
@@ -77,8 +82,14 @@ var gitTool = tool{bare: set("--all", "--prune", "--tags", "-q"), arg: gitRef}
 // pkgName is a package by name: never a path, a URL, a git spec or a tap
 // (`./x`, `/x`, `github:a/b`, `user/repo`), only `@scope/name` with a slash.
 func pkgName(_ *askPolicy, _, v string) bool {
-	if strings.ContainsAny(v[:1], "-./~") || strings.Contains(v, ":") || strings.HasSuffix(v, ".rb") {
+	if strings.ContainsAny(v[:1], "-./~") || strings.Contains(v, ":") {
 		return false
+	}
+	// A file by its name: a tarball, a wheel, a formula.
+	for _, ext := range []string{".rb", ".tgz", ".tar", ".tar.gz", ".gz", ".zip", ".whl", ".egg"} {
+		if strings.HasSuffix(strings.ToLower(v), ext) {
+			return false
+		}
 	}
 	if n := strings.Count(v, "/"); n > 0 {
 		return n == 1 && v[0] == '@'
@@ -120,7 +131,10 @@ func (p *askPolicy) unattended(toolName string, input json.RawMessage) bool {
 	_ = json.Unmarshal(input, &in)
 	switch toolName {
 	case "Bash":
-		return p.unattendedCommand(p.cwd, in.Command)
+		// Every call is read for a cd first: once the shell's folder is in
+		// doubt, nothing in the session runs unasked.
+		p.noteCd(in.Command)
+		return !p.uncertainCwd && p.unattendedCommand(p.cwd, in.Command)
 	case "WebFetch":
 		return PlainURL(in.URL)
 	case "WebSearch":
@@ -139,15 +153,23 @@ func PlainURL(raw string) bool {
 }
 
 func (p *askPolicy) unattendedCommand(cwd, cmd string) bool {
+	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
+		return false
+	}
 	if _, in := p.inside(cwd, "."); !in || p.fetchWrite(cwd, "x") != "" {
 		return false
 	}
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return false
+	cmd = strings.Trim(cmd, " ")
+	if cmd == "" || oddSpace(cmd) || strings.Contains(cmd, "\t") {
+		return false // words are split on the ASCII space alone
 	}
 	for _, part := range strings.Split(cmd, "&&") {
-		words := strings.Fields(part)
+		var words []string
+		for _, w := range strings.Split(part, " ") {
+			if w != "" {
+				words = append(words, w)
+			}
+		}
 		if len(words) == 0 {
 			return false
 		}
@@ -180,16 +202,18 @@ func (p *askPolicy) unattendedWords(cwd string, words []string) bool {
 			return false
 		}
 	}
-	wrote := false
+	git := name == "git"
+	if git && slices.Contains(args, "--tags") && slices.Contains(args, "--prune") {
+		return false // prunes local tags
+	}
+	wrote, operands := false, 0
+	var urls []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case t.bare[a]:
-			if name == "curl" && a == "-O" {
-				wrote = true // the URL's own name, in the directory checked above
-			}
 		case t.value[a] != nil:
-			if i+1 == len(args) || !t.value[a](p, cwd, args[i+1]) {
+			if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") || !t.value[a](p, cwd, args[i+1]) {
 				return false
 			}
 			wrote = wrote || a == "-o" || a == "--output" || a == "-O" || a == "--output-document"
@@ -200,12 +224,36 @@ func (p *askPolicy) unattendedWords(cwd string, words []string) bool {
 			if t.arg == nil || !t.arg(p, cwd, a) {
 				return false
 			}
+			// git's first operand is the remote: one configured here.
+			if operands++; git && operands == 1 && !p.remotes()[a] {
+				return false
+			}
+			urls = append(urls, a)
 		}
 	}
-	if t.writesCwd && !wrote && !p.insideFile(cwd, "index.html") {
-		return false
+	// With no -O, wget names its file after the URL's last part (`.git`).
+	for _, u := range urls {
+		if t.writesCwd && !wrote && !p.insideFile(cwd, downloadName(u)) {
+			return false
+		}
 	}
 	return true
+}
+
+// downloadName is the file wget writes a URL to with no -O: the URL path's
+// last part, index.html when there is none.
+func downloadName(raw string) string {
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ".git" // unreadable: never inside
+	}
+	if name := path.Base(u.Path); name != "" && name != "/" && name != "." {
+		return name
+	}
+	return "index.html"
 }
 
 // cwdInside is the shell directory a caller names, made absolute against the
@@ -220,4 +268,54 @@ func (p *askPolicy) cwdInside(dir string) (string, bool) {
 	dir = resolvePath(filepath.Clean(dir))
 	_, in := p.inside(dir, ".")
 	return dir, in
+}
+
+// remotes are the worktree's configured git remotes, read once per policy.
+func (p *askPolicy) remotes() map[string]bool {
+	if p.gitRemotes == nil {
+		p.gitRemotes = map[string]bool{}
+		out, _ := exec.Command("git", "-C", p.worktree, "remote").Output()
+		for _, r := range strings.Fields(string(out)) {
+			p.gitRemotes[r] = true
+		}
+	}
+	return p.gitRemotes
+}
+
+// cdWords are the commands that move the shell.
+var cdWords = set("cd", "pushd", "popd")
+
+// noteCd marks the session's folder uncertain after any cd but a plain one:
+// `cd <dir>` alone, or first in an `&&` chain, unquoted, into a folder that
+// is there and inside the worktree. A cd that fails, is skipped (`false &&
+// cd x`, `true || cd x`), runs in a pipe, or hides in quotes leaves the shell
+// somewhere other than where the policy would place it.
+func (p *askPolicy) noteCd(cmd string) {
+	cds := 0
+	for _, w := range strings.FieldsFunc(cmd, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`\"'\\", r)
+	}) {
+		if cdWords[w] {
+			cds++
+		}
+	}
+	if cds == 0 {
+		return
+	}
+	first, _, _ := strings.Cut(cmd, "&&")
+	words := strings.Split(strings.Trim(first, " "), " ")
+	plain := cds == 1 && len(words) == 2 && words[0] == "cd" && !oddSpace(cmd) &&
+		safeWord.MatchString(words[1]) && !strings.HasPrefix(words[1], "~")
+	if plain {
+		dir := words[1]
+		if !filepath.IsAbs(dir) {
+			dir = p.cwd + string(filepath.Separator) + dir // unjoined: `nodir/..` must fail as cd does
+		}
+		fi, err := os.Stat(dir)
+		_, in := p.inside(dir, ".")
+		plain = err == nil && fi.IsDir() && in
+	}
+	if !plain {
+		p.uncertainCwd = true
+	}
 }

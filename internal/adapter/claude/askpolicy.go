@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"unicode"
 )
 
 // The ask policy for a live session (an Elk V2 build), in the spec's words:
@@ -67,6 +69,11 @@ type askPolicy struct {
 	// tracked at the build's base commit, or is a directory something
 	// tracked there lies under.
 	atBase func(string) bool
+	// uncertainCwd: a cd this policy cannot follow has run in the session,
+	// so cwd may not be the shell's; nothing is unattended after it.
+	uncertainCwd bool
+	// gitRemotes are the worktree's remotes, nil until read.
+	gitRemotes map[string]bool
 }
 
 func newAskPolicy(worktree string, atBase func(string) bool) *askPolicy {
@@ -165,6 +172,11 @@ func resolvePath(p string) string {
 		if r, err := filepath.EvalSymlinks(cur); err == nil {
 			return filepath.Join(r, rest)
 		}
+		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			// A link whose target is not there: a write through it lands
+			// wherever it points, so it is never inside.
+			return string(filepath.Separator) + "\x00dangling-symlink"
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return p
@@ -213,7 +225,7 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 	if cmd == "" {
 		return "", cwd
 	}
-	if strings.ContainsAny(cmd, "`\n(){}") || strings.Contains(cmd, "$(") {
+	if strings.ContainsAny(cmd, "`\n(){}") || strings.Contains(cmd, "$(") || oddSpace(cmd) {
 		return askUnknown, cwd
 	}
 	// A stream sent to another stream writes no file. `&>` (both streams
@@ -276,6 +288,18 @@ func unquote(w string) (string, bool) {
 		w = w[1 : len(w)-1]
 	}
 	return w, !strings.ContainsAny(w, `"'\`)
+}
+
+// oddSpace reports whitespace or a control character other than a space or
+// tab: the policy would split on it (NBSP, NEL) or a shell would read it
+// otherwise (CR, VT, FF), so the two disagree on the words.
+func oddSpace(cmd string) bool {
+	for _, r := range cmd {
+		if r != ' ' && r != '\t' && (unicode.IsSpace(r) || unicode.IsControl(r)) {
+			return true
+		}
+	}
+	return false
 }
 
 var quoteStripper = strings.NewReplacer(`"`, "", "'", "", `\`, "")
@@ -437,16 +461,15 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 }
 
 // fetchWrite is a download's file: a write like any other, and outside when
-// it lands in the worktree's .claude or .git folder, whose files decide what
+// it lands in a .claude or .git folder anywhere in the worktree, whose files decide what
 // runs unasked.
 func (p *askPolicy) fetchWrite(cwd, f string) string {
 	if k := p.write(cwd, f); k != "" {
 		return k
 	}
 	if rel, in := p.inside(cwd, f); in {
-		r := foldCase(filepath.ToSlash(rel))
-		for _, d := range []string{".claude", ".git"} {
-			if r == d || strings.HasPrefix(r, d+"/") {
+		for _, part := range strings.Split(foldCase(filepath.ToSlash(rel)), "/") {
+			if part == ".claude" || part == ".git" {
 				return askOutside
 			}
 		}
@@ -652,14 +675,17 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		return ""
 	case name == "uniq" && clustered(args, "fsw"):
 		return askUnknown
+	case name == "uniq" && slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "--") && a != "--" }):
+		// A long option may be an abbreviation of one taking a value
+		// (`--s 1`, `--c`): not guessed.
+		return askUnknown
 	case name == "uniq":
 		// Operands, past the values of -f, -s and -w (`uniq -f 1 in out`).
 		var operands []string
 		for i := 0; i < len(args); i++ {
 			a := args[i]
 			switch {
-			case a == "-f" || a == "-s" || a == "-w" || len(a) > 2 && !strings.Contains(a, "=") &&
-				(strings.HasPrefix("--skip-fields", a) || strings.HasPrefix("--skip-chars", a) || strings.HasPrefix("--check-chars", a)):
+			case a == "-f" || a == "-s" || a == "-w":
 				i++
 			case !strings.HasPrefix(a, "-") || a == "-":
 				operands = append(operands, a)
