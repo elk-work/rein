@@ -1,10 +1,16 @@
 package runner
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/worktree"
@@ -122,6 +128,120 @@ func TestAutoAllowed(t *testing.T) {
 		p := &adapter.PermissionRequest{Kind: c.kind, Unattended: c.unattended}
 		if got := autoAllowed(c.autonomy, p); got != c.want {
 			t.Errorf("autoAllowed(%q, %+v) = %v, want %v", c.autonomy, *p, got, c.want)
+		}
+	}
+	// In the sandbox: every kind but push and upload, on auto, when the
+	// adapter marked it.
+	for _, c := range []struct {
+		autonomy, kind string
+		unattended     bool
+		want           bool
+	}{
+		{"auto", "unknown", true, true}, {"auto", "delete", true, true}, {"auto", "outside", true, true},
+		{"", "install", true, true}, {"auto", "unknown", false, false},
+		{"auto", "push", true, false}, {"auto", "upload", true, false},
+		{"ask", "unknown", true, false}, {"ask", "install", true, false},
+	} {
+		p := &adapter.PermissionRequest{Kind: c.kind, Unattended: c.unattended, Sandboxed: true}
+		if got := autoAllowed(c.autonomy, p); got != c.want {
+			t.Errorf("sandboxed autoAllowed(%q, %+v) = %v, want %v", c.autonomy, *p, got, c.want)
+		}
+	}
+}
+
+func TestAskSentence(t *testing.T) {
+	var asked atomic.Int32
+	var reply atomic.Value
+	reply.Store("Start a preview of the site and check it loads.")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		if r.Header.Get("Authorization") != "Bearer k-test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var in struct {
+			Model    string
+			Messages []struct{ Content string }
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in.Model != "anthropic/claude-haiku-5.5" || len(in.Messages) != 1 ||
+			!strings.Contains(in.Messages[0].Content, "A bakery site") || !strings.Contains(in.Messages[0].Content, "[redacted]") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": reply.Load().(string)}}}})
+	}))
+	defer srv.Close()
+	defer func(u string) { askDescribeURL = u }(askDescribeURL)
+	askDescribeURL = srv.URL
+	redact := func(s string) string { return strings.ReplaceAll(s, "SECRET", "[redacted]") }
+	cmd := "cd /w && (nohup python3 -m http.server 8080 > /w/server.log 2>&1 &) ; curl -s -H 'x: SECRET' http://127.0.0.1:8080/"
+	run := &adapter.PermissionRequest{Kind: "unknown", Tool: "execute", Summary: cmd}
+
+	// OpenCode: the model's sentence, then the command under it.
+	got := askSentence(t.Context(), run, "k-test", "A bakery site", redact)
+	if got != "Start a preview of the site and check it loads." {
+		t.Errorf("sentence = %q", got)
+	}
+	if body := askBody(got, run); body != got+"\n\n"+cmd {
+		t.Errorf("body = %q", body)
+	}
+	// A reply that is not plain, a failure, or no key: the sentence by kind.
+	reply.Store("Runs `python3 -m http.server` in /w")
+	if got := askSentence(t.Context(), run, "k-test", "A bakery site", redact); got != "Run a command in this project." {
+		t.Errorf("an unplain reply gave %q", got)
+	}
+	if got := askSentence(t.Context(), run, "wrong", "A bakery site", redact); got != "Run a command in this project." {
+		t.Errorf("a refused call gave %q", got)
+	}
+	n := asked.Load()
+	if got := askSentence(t.Context(), &adapter.PermissionRequest{Kind: "install"}, "", "x", redact); got != "Install something this project needs." {
+		t.Errorf("no key gave %q", got)
+	}
+	if asked.Load() != n {
+		t.Error("asked the model with no key")
+	}
+	// Claude Code: its own description, and no model call.
+	claude := &adapter.PermissionRequest{Kind: "unknown", Tool: "Bash", Summary: cmd, Plain: "start the preview and check the page loads"}
+	if got := askSentence(t.Context(), claude, "k-test", "x", redact); got != "Start the preview and check the page loads." {
+		t.Errorf("description gave %q", got)
+	}
+	if asked.Load() != n {
+		t.Error("asked the model for a call that had a description")
+	}
+	// A slow model is cut off at the timeout.
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }))
+	defer slow.Close()
+	askDescribeURL = slow.URL
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if got := askSentence(ctx, run, "k-test", "x", redact); got != "Run a command in this project." {
+		t.Errorf("a slow model gave %q", got)
+	}
+}
+
+func TestPlainSentence(t *testing.T) {
+	for in, want := range map[string]string{
+		"Start HTTP server and check the page": "Start HTTP server and check the page.",
+		"install the packages it needs!":       "Install the packages it needs!",
+		"Run npm install --save left-pad":      "",
+		"Edit src/app.tsx":                     "",
+		"Update package.json":                  "",
+		"Check with `curl`":                    "",
+		"ls -la":                               "",
+		"Build":                                "",
+		"Line one\nline two":                   "",
+		"":                                     "",
+	} {
+		if got := plainSentence(in); got != want {
+			t.Errorf("plainSentence(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, k := range []string{"install", "network", "push", "upload", "delete", "outside", "unknown", ""} {
+		for _, s := range []string{askFallback(k), askWhy(k)} {
+			if strings.Contains(s, "—") || strings.Contains(s, "Rein") || strings.Contains(s, "OpenCode") || strings.Contains(s, "runtime") {
+				t.Errorf("kind %q: %q is not plain", k, s)
+			}
 		}
 	}
 }

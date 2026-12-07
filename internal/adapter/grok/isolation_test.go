@@ -11,6 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 )
 
 func TestPluginNames(t *testing.T) {
@@ -54,7 +55,7 @@ func TestGitWritePathsLinkedWorktree(t *testing.T) {
 	git("init", main)
 	git("-C", main, "-c", "user.name=Rein Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial")
 	git("-C", main, "worktree", "add", "-b", "probe", work)
-	paths, err := gitWritePaths(context.Background(), work)
+	paths, err := sandbox.GitWritePaths(context.Background(), work)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -74,6 +74,10 @@ type askPolicy struct {
 	uncertainCwd bool
 	// gitRemotes are the worktree's remotes, nil until read.
 	gitRemotes map[string]bool
+	// sends: the last call classified may send work or data off this Mac,
+	// a push or an upload in any part of it (mayLeave). A sandboxed build on
+	// auto asks the person for these alone; the rank keeps only the top kind.
+	sends bool
 }
 
 func newAskPolicy(worktree string, atBase func(string) bool) *askPolicy {
@@ -93,6 +97,7 @@ func classify(tool string, input json.RawMessage, worktree string, atBase func(s
 // one returns the directory it would leave the shell in, for [askPolicy.allowed]
 // once the builder lets it run.
 func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, ask bool, after string) {
+	p.sends = false
 	switch {
 	case freeTools[tool] || buildElkTools[tool]:
 		return "", false, ""
@@ -112,6 +117,7 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 		}
 		_ = json.Unmarshal(input, &in)
 		kind, after := p.command(in.Command)
+		p.sends = p.sends || mayLeave(in.Command)
 		if kind == "" {
 			p.cwd = after
 			return "", false, ""
@@ -254,6 +260,7 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 		if askRank[k] > askRank[best] {
 			best = k
 		}
+		p.sends = p.sends || k == askPush || k == askUpload
 	}
 	return best, cwd
 }
@@ -992,4 +999,41 @@ func stripQuotedHeredocs(cmd string) string {
 // full path of the program called name.
 func unplaceable(path string) bool {
 	return strings.ContainsAny(path, "*?[{~$") || strings.HasPrefix(path, "=")
+}
+
+// leaveWords are programs and subcommands that send work or data off this
+// Mac, wherever they stand in a command line, read or not.
+var leaveWords = set("push", "publish", "upload", "scp", "sftp", "ftp", "rsync", "ssh", "nc", "ncat", "netcat",
+	"socat", "telnet", "gh", "rclone", "aws", "gsutil")
+
+// sendFlags are a fetch's flags that send a body.
+var sendFlags = set("-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--json", "-F", "--form",
+	"--form-string", "-T", "--upload-file", "-X", "--request", "--post-data", "--post-file", "--body-data",
+	"--body-file", "--method")
+
+// mayLeave is a word scan for a push or an upload anywhere in a command
+// line, quoted, in a subshell or not: what a sandboxed build on auto still
+// asks about when the policy cannot read the line. It errs toward asking.
+// ponytail: a word list, not a parser; a nested interpreter (python -c,
+// node -e) that sends data is not seen.
+func mayLeave(cmd string) bool {
+	words := strings.FieldsFunc(cmd, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`'\"{}<>$=", r)
+	})
+	fetch := false
+	for _, w := range words {
+		if b := path.Base(w); b == "curl" || b == "wget" || b == "http" || b == "xh" {
+			fetch = true
+		}
+	}
+	for _, w := range words {
+		if leaveWords[path.Base(w)] {
+			return true
+		}
+		// A fetch's short flags run together: -sSd, -XPOST.
+		if fetch && (sendFlags[w] || len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.ContainsAny(w[1:], "dFTX")) {
+			return true
+		}
+	}
+	return false
 }

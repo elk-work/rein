@@ -65,7 +65,7 @@ type Adapter struct {
 	Root string
 
 	// spawn starts `opencode acp`; a test swaps in a stand-in.
-	spawn func(spec adapter.RunSpec, env []string) (*process, error)
+	spawn func(spec adapter.RunSpec, env []string, wrap func([]string) []string) (*process, error)
 }
 
 // New returns the OpenCode adapter.
@@ -223,7 +223,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		return nil, fmt.Errorf("opencode: writing its config: %w", err)
 	}
 
-	proc, err := a.spawn(spec, h.env(spec, keys))
+	proc, err := a.spawn(spec, h.env(spec, keys), a.sandboxWrap(ctx, spec, root))
 	if err != nil {
 		h.remove()
 		return nil, err
@@ -246,17 +246,24 @@ type process struct {
 	stdout io.Reader
 	home   *home
 	stderr *tail
-	wait   func() error
-	kill   func()
+	// sandboxed: it runs under the write sandbox (sandbox-exec).
+	sandboxed bool
+	wait      func() error
+	kill      func()
 }
 
-func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string) (*process, error) {
+func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string, wrap func([]string) []string) (*process, error) {
 	bin, err := a.resolveBinary()
 	if err != nil {
 		return nil, err
 	}
+	argv := []string{bin, "acp"}
+	sandboxed := false
+	if w := wrap(argv); w != nil {
+		argv, sandboxed = w, true
+	}
 	// Not a CommandContext: cancelling Start's ctx must not stop the session.
-	cmd := exec.Command(bin, "acp")
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.WorktreeDir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
@@ -280,7 +287,7 @@ func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string) (*process, er
 	var waitErr error
 	done := make(chan struct{})
 	return &process{
-		stdin: stdin, stdout: stdout, stderr: t,
+		stdin: stdin, stdout: stdout, stderr: t, sandboxed: sandboxed,
 		wait: func() error {
 			once.Do(func() { waitErr = cmd.Wait(); close(done) })
 			<-done

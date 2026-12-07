@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -275,7 +276,7 @@ func TestBuildAskRoundTrip(t *testing.T) {
 			_ = s.Emit(askTurn(id))
 		}
 		waitFor(t, "ask "+id, func() bool { return len(h.reports("ask")) == i+1 })
-		if got := h.reports("ask")[i]; got != "npm install "+id {
+		if got := h.reports("ask")[i]; got != "Install something this project needs.\n\nnpm install "+id {
 			t.Errorf("ask body = %q", got)
 		}
 		b.push(map[string]any{"answer": answer})
@@ -1570,7 +1571,7 @@ func TestAutonomyAutoAllowsInstallsAndNetwork(t *testing.T) {
 	}
 	_ = s.Emit(ask("p3", "delete"))
 	waitFor(t, "the delete asked", func() bool { return len(h.reports("ask")) == 1 })
-	if got := h.reports("ask"); got[0] != "delete p3" {
+	if got := h.reports("ask"); got[0] != "Delete files in this project.\n\ndelete p3" {
 		t.Errorf("asks = %q, want only the delete", got)
 	}
 	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "deny"}})
@@ -1585,5 +1586,40 @@ func TestAutonomyAutoAllowsInstallsAndNetwork(t *testing.T) {
 	waitFor(t, "the install asked", func() bool { return len(h.reports("ask")) == 2 })
 	if n := len(s.Responses()); n != 3 {
 		t.Errorf("responses = %d, want the install left to the builder", n)
+	}
+}
+
+// A build switched to auto moves into the sandbox at the next turn boundary,
+// and in it every ask but a push or an upload runs without the builder.
+func TestAutonomyAutoMovesIntoTheSandbox(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the write sandbox is macOS's")
+	}
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	b.autonomy = "ask"
+	h.agent.Sandbox = true
+	h.startLoop(runner.Options{})
+	s0 := h.session(0)
+	if s0.Spec().Sandbox {
+		t.Fatal("a build on ask started in the sandbox")
+	}
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.push(map[string]any{"build": map[string]any{"autonomy": "auto"}})
+	waitFor(t, "a sandboxed session", func() bool { return len(h.agent.Sessions()) == 2 })
+	s1 := h.session(1)
+	if sp := s1.Spec(); !sp.Sandbox || sp.ResumeID == "" {
+		t.Fatalf("the restart = sandbox %v resume %q, want a sandboxed resume", sp.Sandbox, sp.ResumeID)
+	}
+	ask := func(id, kind string) adapter.Event {
+		return adapter.Event{Kind: adapter.EventPermissionRequest, Permission: &adapter.PermissionRequest{
+			ID: id, Tool: "Bash", Kind: kind, Summary: kind + " " + id, Unattended: kind != "push", Sandboxed: true}}
+	}
+	_ = s1.Emit(ask("p1", "unknown"))
+	waitFor(t, "the unknown call allowed", func() bool { return len(s1.Responses()) == 1 })
+	_ = s1.Emit(ask("p2", "push"))
+	waitFor(t, "the push asked", func() bool { return len(h.reports("ask")) == 1 })
+	if r := s1.Responses(); len(r) != 1 || !r[0].Allow {
+		t.Errorf("responses = %+v, want only the unknown call allowed", r)
 	}
 }

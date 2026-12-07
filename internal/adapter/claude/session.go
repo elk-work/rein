@@ -33,6 +33,10 @@ const maxStreamLine = 16 << 20
 type Session struct {
 	loginFailed func()
 
+	// sandboxed: the CLI runs under the write sandbox spec.Sandbox asked
+	// for, and so does every resume of it (argv carries sandbox-exec).
+	sandboxed bool
+
 	spec         adapter.RunSpec
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser

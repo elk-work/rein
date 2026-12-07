@@ -14,8 +14,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/config"
-	"github.com/elk-work/rein/internal/worktree"
 )
 
 // A run-private `$GROK_HOME`, which is how a Rein session is kept from
@@ -286,7 +286,7 @@ func (h *privateHome) configure(ctx context.Context, binary string, spec adapter
 			profile["deny"] = deny
 		}
 	}
-	paths, err := gitWritePaths(ctx, spec.WorktreeDir)
+	paths, err := sandbox.GitWritePaths(ctx, spec.WorktreeDir)
 	if err != nil {
 		return err
 	}
@@ -332,46 +332,4 @@ func (h *privateHome) writeTOML(name string, value any) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(h.dir, name), b.Bytes(), 0o600)
-}
-
-// Git keeps a linked checkout's index/HEAD apart from its shared object and
-// reference storage. Never grant the entire common directory: that would also
-// expose other worktrees' indexes and the repository's configuration/hooks.
-func gitWritePaths(ctx context.Context, dir string) ([]string, error) {
-	resolve := func(flag string) (string, error) {
-		cmd := exec.CommandContext(ctx, "git", worktree.SafeGit("rev-parse", "--path-format=absolute", flag)...)
-		cmd.Dir = dir
-		cmd.Env = mergeEnv(os.Environ(), map[string]string{"LC_ALL": "C"})
-		out, err := cmd.Output()
-		if err != nil {
-			if e, ok := err.(*exec.ExitError); ok && strings.Contains(string(e.Stderr), "not a git repository") {
-				return "", nil
-			}
-			return "", fmt.Errorf("grok: resolve worktree git metadata: %w", err)
-		}
-		path, err := filepath.EvalSymlinks(strings.TrimSpace(string(out)))
-		if err != nil {
-			return "", err
-		}
-		if strings.ContainsAny(path, "*?[") || strings.TrimSpace(path) != path {
-			return "", fmt.Errorf("grok: git path cannot be represented by sandbox: %q", path)
-		}
-		return path, nil
-	}
-	common, err := resolve("--git-common-dir")
-	if err != nil {
-		return nil, err
-	}
-	if common == "" {
-		return []string{}, nil
-	}
-	gitDir, err := resolve("--git-dir")
-	if err != nil {
-		return nil, err
-	}
-	paths := []string{filepath.Join(common, "objects"), filepath.Join(common, "refs"), filepath.Join(common, "logs", "refs")}
-	if gitDir != common {
-		paths = append(paths, gitDir)
-	}
-	return paths, nil
 }

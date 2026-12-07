@@ -1,0 +1,119 @@
+package sandbox
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// The profile on this Mac, in a real sandboxed shell: what a build may and may
+// not write.
+func TestProfileWrites(t *testing.T) {
+	// Not under the temp dir, which the profile lets anything write: here,
+	// in the package's folder, like a real repository in the person's files.
+	dir, err := os.MkdirTemp(".", ".sandbox-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root, err = filepath.Abs(root); err != nil {
+		t.Fatal(err)
+	}
+	main, work := filepath.Join(root, "main"), filepath.Join(root, "linked")
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=Rein Test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=Rein Test", "GIT_COMMITTER_EMAIL=test@example.invalid")
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q", main)
+	git("-C", main, "commit", "-q", "--allow-empty", "-m", "initial")
+	git("-C", main, "worktree", "add", "-q", "-b", "build", work)
+	if err := os.MkdirAll(filepath.Join(work, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	home, _ := os.UserHomeDir()
+	ctx := context.Background()
+	profile, err := Profile(ctx, work, Caches(home), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Wrap(ctx, profile, []string{"/bin/sh", "-c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := func(script string) error {
+		t.Helper()
+		cmd := exec.Command(argv[0], append(argv[1:], script)...)
+		cmd.Dir, cmd.Env = work, env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Logf("%s: %v: %s", script, err, out)
+		}
+		return err
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("hello")) }))
+	defer srv.Close()
+
+	probe := "sbx-probe-" + filepath.Base(root)
+	tmp := os.TempDir()
+	t.Cleanup(func() {
+		_ = os.Remove(filepath.Join(home, probe))
+		_ = os.Remove("/usr/local/" + probe)
+		_ = os.Remove(filepath.Join(tmp, probe))
+		_ = os.Remove(filepath.Join(tmp, "rein-"+probe))
+	})
+	for _, c := range []struct {
+		script string
+		ok     bool
+	}{
+		{"echo x > inside.txt && mkdir -p src/a && echo y > src/a/b.txt", true},
+		{"git add -A && git commit -q -m 'a build commit'", true},
+		{"echo x > " + filepath.Join(tmp, probe), true},
+		{"echo x > /private/tmp/" + probe + " && rm /private/tmp/" + probe, true},
+		{"echo x > /dev/null", true},
+		{"curl -sS -o fetched.txt " + srv.URL + " && test -s fetched.txt", true},
+		{"echo x > " + filepath.Join(home, probe), false},
+		{"echo x > /usr/local/" + probe, false},
+		{"echo '{}' > .claude/settings.local.json", false},
+		{"echo x > .git", false},
+		{"echo x > " + filepath.Join(main, ".git", "hooks", "pre-commit"), false},
+		{"echo x >> " + filepath.Join(main, ".git", "config"), false},
+		{"echo x > " + filepath.Join(main, "outside.txt"), false},
+		{"echo x > " + filepath.Join(tmp, "rein-"+probe), false},
+	} {
+		if err := sh(c.script); (err == nil) != c.ok {
+			t.Errorf("%s: ran = %v, want %v", c.script, err == nil, c.ok)
+		}
+	}
+	cmd := exec.Command("git", "-C", main, "log", "--oneline", "build")
+	if out, _ := cmd.Output(); !strings.Contains(string(out), "a build commit") {
+		t.Errorf("the sandboxed commit is not on the branch: %s", out)
+	}
+
+	// npm, offline: a project with no dependencies still writes its lock and
+	// its log under ~/.npm.
+	if _, err := exec.LookPath("npm"); err == nil {
+		if err := os.WriteFile(filepath.Join(work, "package.json"), []byte(`{"name":"probe","version":"1.0.0"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := sh("npm install --offline --no-audit --no-fund"); err != nil {
+			t.Errorf("npm install inside the sandbox: %v", err)
+		}
+	}
+}

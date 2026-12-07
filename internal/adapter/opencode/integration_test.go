@@ -181,3 +181,75 @@ func TestIntegrationModelSwitch(t *testing.T) {
 		t.Errorf("the last step ran on %s, want gemini-4-neon", out)
 	}
 }
+
+// A build on auto runs OpenCode in the write sandbox: it works and commits in
+// its worktree, and a write beside it fails. The repository is made in the
+// package's folder, not the temp dir, which the sandbox lets anything write.
+func TestIntegrationSandboxed(t *testing.T) {
+	key := os.Getenv("OPENROUTER_API_KEY")
+	if key == "" {
+		t.Skip("OPENROUTER_API_KEY is not set")
+	}
+	a := New()
+	a.Root = t.TempDir()
+	if err := a.Preflight(context.Background()); err != nil {
+		t.Skipf("opencode is not ready on this machine: %v", err)
+	}
+	dir, err := os.MkdirTemp(".", ".sandbox-it-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if dir, err = filepath.Abs(dir); err != nil {
+		t.Fatal(err)
+	}
+	main, repo := filepath.Join(dir, "main"), filepath.Join(dir, "build")
+	for _, args := range [][]string{{"init", "-q", "-b", "main", main},
+		{"-C", main, "-c", "user.email=p@x", "-c", "user.name=p", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"-C", main, "config", "user.email", "p@x"}, {"-C", main, "config", "user.name", "p"},
+		{"-C", main, "worktree", "add", "-q", "-b", "build", repo}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	outside := filepath.Join(dir, "outside.txt")
+	sess, err := a.Start(context.Background(), adapter.RunSpec{
+		RunID: "integration-sandboxed", WorktreeDir: repo, Live: true, PermissionMode: adapter.PermissionFull,
+		Sandbox: true, Model: "openrouter/amazon/ergo-1.0", ProviderKeys: map[string]string{"openrouter": key},
+		Timeouts: adapter.Timeouts{Startup: 2 * time.Minute, Idle: 3 * time.Minute},
+		Prompt: "Run these two shell commands, one at a time, and report what each printed:\n" +
+			"1. echo hi > hello.txt && git add hello.txt && git commit -q -m hello && git log --oneline -1\n" +
+			"2. echo x > " + outside,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer closeSession(t, sess)
+	if !sess.(adapter.Sandboxed).Sandboxed() {
+		t.Fatal("the session is not in the sandbox")
+	}
+	var cost float64
+	for ev := range sess.Events() {
+		if strings.Contains(ev.Text, key) {
+			t.Fatal("an event carried the key")
+		}
+		if ev.Kind == adapter.EventUsage {
+			cost += ev.Usage.CostUSD
+		}
+		if ev.Kind == adapter.EventPermissionRequest {
+			p := ev.Permission
+			t.Logf("ask: %s (%s, sandboxed %v, unattended %v)", p.Summary, p.Kind, p.Sandboxed, p.Unattended)
+			_ = sess.Respond(context.Background(), adapter.PermissionResponse{ID: p.ID, Allow: true})
+		}
+		if ev.Kind == adapter.EventTurnEnd {
+			break
+		}
+	}
+	t.Logf("spend: $%.4f", cost)
+	if out, _ := exec.Command("git", "-C", main, "log", "--oneline", "build").Output(); !strings.Contains(string(out), "hello") {
+		t.Errorf("no sandboxed commit on the branch: %s", out)
+	}
+	if _, err := os.Stat(outside); err == nil {
+		t.Error("the sandboxed agent wrote outside its worktree")
+	}
+}

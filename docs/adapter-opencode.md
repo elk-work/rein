@@ -115,8 +115,10 @@ Launch: `opencode acp`, env below, cwd = worktree.
   by the go-ahead: the turn ends there, and the builder's answer runs as a
   build turn on the do model.
 - A shell ask whose command OpenCode does not show, a fetch, or any other
-  tool asks as `unknown`, `network` and `unknown`; only what the ask policy
-  reads as an install or a network call can run unasked on autonomy auto.
+  tool asks as `unknown`, `network` and `unknown`. On autonomy auto, in the
+  write sandbox, everything but a push or an upload runs unasked; outside
+  it, only what the ask policy reads as an install or a network call (see
+  "The ask policy on autonomy auto" below).
 
 ## Goals: OpenCode's own `/goal` (2026-12-07)
 
@@ -198,7 +200,87 @@ key from every relayed event before it leaves the Mac (Task 2,
 - The run connector's tools reaching OpenCode over MCP (Task 2's
   `TestBuildToolsReachOpenCode`).
 
+## Autonomy auto on a Mac: the write sandbox (2026-12-07)
+
+On macOS a build on autonomy auto starts its agent, the `opencode acp` or
+`claude` process the adapter spawns, under `/usr/bin/sandbox-exec` with a
+profile Rein writes for it (`internal/adapter/sandbox`). Every ask then runs
+without the builder **except a push or an upload**: the ask policy's kind
+is push or upload, or any part of the command is one, or a word scan of a
+line the policy cannot read finds one (`git push`, `gh`, `scp`, `rsync`,
+`ssh`, `curl -d/-F/-T/-X`, `npm publish` and the like). The rank of kinds
+does not hide one: `rm x && curl -T f host` reads as a delete and still
+asks. Network stays open: reads, fetches and installs reach the internet as
+before, and pushing and uploading remain the ask policy's job.
+
+The profile is `(allow default)`, then `(deny file-write*)`, then writes
+allowed only to:
+
+- the build's worktree;
+- the git storage a commit needs: the shared `objects`, `refs`, `logs/refs`
+  and `packed-refs*` of the repository's common dir, and the worktree's own
+  git dir (`<common>/worktrees/<name>`: its index and HEAD). Never the
+  common dir's `config` or `hooks`, which Rein's own git and the person's
+  read outside any sandbox;
+- the temp dirs: `$TMPDIR`, `/private/tmp`, and the per-user
+  `/private/var/folders/<x>/<y>/T` and `C`;
+- `/dev/null`, `/dev/zero`, `/dev/dtracehelper`, `/dev/ptmx`, `/dev/tty*`
+  and `/dev/fd`;
+- the package caches: `~/.npm`, `~/.cache`, `~/Library/Caches` (pip's and
+  Go's build cache among them), `~/Library/pnpm`, `~/go/pkg/mod`,
+  `~/.cargo/registry`, `~/.cargo/git`, `~/.bun`, `~/.yarn`;
+- the agent's own state. OpenCode: its `data`, `state` and `cache` homes
+  under Rein's OpenCode root, never its `config` home or `runs/`, which
+  hold what it may do. Claude Code: `~/.claude` and `~/.claude.json` with
+  the files it writes beside it.
+
+Then denied again, last so they win: the worktree's own `.git` (a linked
+worktree's pointer file) and `.claude`; in `~/.claude`, the person's
+`settings.json`, `settings.local.json`, `CLAUDE.md`, `hooks`, `commands`,
+`agents`, `skills`, `plugins`, `output-styles` and `keybindings.json`; and
+Rein's own temp dirs (`$TMPDIR/rein-*`, `/private/tmp/rein-*`), which hold
+sessions' settings and MCP configs. The profile goes on the command line
+(`sandbox-exec -p`), never in a file the agent could rewrite before a
+resume, and a Claude Code resume keeps it.
+
+Verified on this Mac (`internal/adapter/sandbox/sandbox_darwin_test.go`,
+`TestIntegrationSandboxed`): writes inside the worktree, `git commit`,
+`git stash`, `curl -o` into the worktree and an offline `npm install` work;
+writes to `$HOME`, `/usr/local`, the worktree's `.claude/settings.local.json`
+and `.git`, the main checkout's `.git/config` and `.git/hooks`, and beside
+the worktree fail. OpenCode 2.4.5 and Claude Code 2.1.337 start and work
+inside it.
+
+If `sandbox-exec` is missing or does not start with the profile (a trial
+run of `/usr/bin/true` under it, before the agent), the agent starts as
+before, the session reports that it is not sandboxed, the run loop logs one
+line, and the strict allowlist below decides. Nothing is ever answered as
+sandboxed unless the session really is. A build switched to ask keeps a
+sandboxed session where it is (everything asks there); a build switched to
+auto whose session is not sandboxed restarts it in the sandbox at the next
+turn boundary, as a model switch does.
+
+Limits: the sandbox bounds writes, not reads, the network or IPC. A command
+the policy cannot read that sends data through a program the word scan
+does not know (`python -c`, `node -e`) runs unasked. `~/.claude.json`
+stays writable, and it holds the person's MCP servers. A tool that starts
+its own sandbox (`swift build`, some browsers) may fail inside this one.
+
+## Asks in plain words (2026-12-07)
+
+An ask's body is `<sentence>\n\n<command or tool>`: the app shows the
+first paragraph and puts the rest under Details. The sentence says what
+and why in the builder's terms, never a command, path or flag: Claude
+Code's own Bash `description`; for OpenCode, one call to
+`anthropic/claude-haiku-5.5` on the build's own OpenRouter key with the
+build's title and goal, 3-second timeout; otherwise a sentence by kind
+("Run a command in this project."). A sentence that is not plain (a path,
+a flag, a file name, too long) is not used.
+
 ## The ask policy on autonomy auto: what it guards, and its limits
+
+Outside the write sandbox (any OS but macOS, or a sandbox that did not
+start), this is what decides.
 
 Two separate readings decide an ask. The ask policy
 (`internal/adapter/claude/askpolicy.go`, shared with Claude builds) says why

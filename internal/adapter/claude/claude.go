@@ -487,7 +487,15 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		return nil, err
 	}
 
-	cmd := exec.Command(bin, args...)
+	argv := append([]string{bin}, args...)
+	if spec.Sandbox {
+		// Unavailable, or the profile does not start: as before, and the
+		// session says so (Sandboxed), so its asks go to the person.
+		if wrapped, err := sandboxArgv(ctx, spec.WorktreeDir, argv); err == nil {
+			argv, s.sandboxed = wrapped, true
+		}
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.WorktreeDir
 	cmd.Env = childEnv(spec.InheritedEnv(), spec.Env)
 	setProcAttr(cmd)
@@ -513,7 +521,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	s.cmd = cmd
 	s.stdin = stdin
 	s.stderr = stderr
-	s.argv = append([]string{bin}, args...)
+	s.argv = argv // a resume keeps the sandbox
 
 	// The prompt is the first stdin message. A resume with no prompt is legal
 	// — the contract allows a spec with only a ResumeID — and simply carries

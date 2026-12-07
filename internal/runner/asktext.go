@@ -1,0 +1,128 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/elk-work/rein/internal/adapter"
+)
+
+// An ask the builder sees leads with one plain sentence of what the call
+// does and why, in their terms, and carries the command or tool under it:
+// "<sentence>\n\n<command>". The app shows the first paragraph and puts the
+// rest under Details (Nathanael, 2026-12-07: "A user never wants to see
+// this. This is way too technical.").
+
+// askDescribeURL and askDescribeModel are where an opencode build's ask is
+// put into words, on its own OpenRouter key; a test swaps the URL.
+var (
+	askDescribeURL   = "https://openrouter.ai/api/v1/chat/completions"
+	askDescribeModel = "anthropic/claude-haiku-5.5"
+)
+
+const askDescribeTimeout = 3 * time.Second
+
+// askBody is the ask as the builder reads it.
+func askBody(sentence string, p *adapter.PermissionRequest) string {
+	return sentence + "\n\n" + orDefault(p.Summary, p.Tool)
+}
+
+// askSentence is the ask's plain sentence: the agent's own (Claude Code's
+// Bash description), else one from a cheap model on the build's OpenRouter
+// key, else one by kind. Whatever is not plain is not used.
+func askSentence(ctx context.Context, p *adapter.PermissionRequest, key, about string, redact func(string) string) string {
+	if s := plainSentence(p.Plain); s != "" {
+		return s
+	}
+	if key != "" {
+		if s := plainSentence(describeAsk(ctx, key, about, redact(orDefault(p.Summary, p.Tool)))); s != "" {
+			return s
+		}
+	}
+	return askFallback(p.Kind)
+}
+
+// askFallback is the plain sentence by kind, when nothing better came.
+func askFallback(kind string) string {
+	switch kind {
+	case "install":
+		return "Install something this project needs."
+	case "network":
+		return "Look something up on the internet."
+	case "push":
+		return "Send your work to GitHub."
+	case "upload":
+		return "Send files from this Mac to the internet."
+	case "delete":
+		return "Delete files in this project."
+	case "outside":
+		return "Change something outside this project."
+	}
+	return "Run a command in this project."
+}
+
+// plainSentence is s as the ask's sentence, or "" when it is not plain: one
+// short line with no command, path or flag in it.
+func plainSentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || utf8.RuneCountInString(s) > 100 || len(strings.Fields(s)) < 2 ||
+		strings.ContainsAny(s, "\n`/\\$|<>{}[]~*=_") || strings.Contains(s, "--") || strings.Contains(s, "&&") {
+		return ""
+	}
+	for _, w := range strings.Fields(s) {
+		// A flag, or a file name (package.json).
+		if strings.HasPrefix(w, "-") || strings.Contains(strings.TrimRight(w, ".!?,;:)"), ".") {
+			return ""
+		}
+	}
+	r, n := utf8.DecodeRuneInString(s)
+	s = string(unicode.ToUpper(r)) + s[n:]
+	if !strings.ContainsAny(s[len(s)-1:], ".!?") {
+		s += "."
+	}
+	return s
+}
+
+// describeAsk asks the model for the sentence, within askDescribeTimeout.
+// Any failure is "": the caller falls back. The key goes in the header
+// alone and nothing here logs.
+func describeAsk(ctx context.Context, key, about, command string) string {
+	ctx, cancel := context.WithTimeout(ctx, askDescribeTimeout)
+	defer cancel()
+	prompt := "A coding agent is building this for a person who is not technical:\n" + about +
+		"\n\nIt wants to run:\n" + command +
+		"\n\nSay what this does and why, for that person, in one sentence under 12 words. " +
+		"No code, commands, file names, paths or flags. Reply with the sentence only."
+	blob, _ := json.Marshal(map[string]any{
+		"model": askDescribeModel, "max_tokens": 40,
+		"messages": []map[string]string{{"role": "user", "content": prompt}},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, askDescribeURL, bytes.NewReader(blob))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Choices) == 0 {
+		return ""
+	}
+	return strings.Trim(strings.TrimSpace(out.Choices[0].Message.Content), "\"")
+}
