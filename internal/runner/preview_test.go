@@ -110,7 +110,12 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 		t.Skip("python3 is not on PATH")
 	}
 	dir := t.TempDir()
-	cmd := exec.Command("python3", "-m", "http.server", "0", "--bind", "127.0.0.1")
+	// Not `python3 -m http.server`: its HTTPServer.server_bind calls
+	// socket.getfqdn between bind and listen, a reverse lookup that hangs on
+	// hosted macOS runners (CI, 2026-12-07: the socket sat bound, never
+	// listening, for the whole 20 s). TCPServer binds and listens at once.
+	cmd := exec.Command("python3", "-c", "import http.server as h, socketserver as s; "+
+		"s.TCPServer(('127.0.0.1', 0), h.SimpleHTTPRequestHandler).serve_forever()")
 	cmd.Dir = dir
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
