@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -143,13 +144,34 @@ func versionOK(text string) bool {
 	return true
 }
 
+// resolveBinary prefers the pinned copy the app installs beside the
+// config home, <root>/bin/opencode, over whatever is on PATH: a person's own
+// OpenCode can be a version this adapter does not speak.
 func (a *Adapter) resolveBinary() (string, error) {
+	if root, err := a.root(); err == nil {
+		pinned := filepath.Join(root, "bin", a.binary)
+		if fi, err := os.Stat(pinned); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return pinned, nil
+		}
+	}
 	path, err := exec.LookPath(a.binary)
 	if err != nil {
 		return "", fmt.Errorf("%w: %s is not on PATH; install OpenCode %d.%d.%d or later",
 			adapter.ErrPreflight, a.binary, minVersion[0], minVersion[1], minVersion[2])
 	}
 	return path, nil
+}
+
+// root is OpenCode's home for Rein: a.Root, else <rein config dir>/opencode.
+func (a *Adapter) root() (string, error) {
+	if a.Root != "" {
+		return a.Root, nil
+	}
+	dir, err := config.Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "opencode"), nil
 }
 
 // ProgramVersion implements [adapter.ProgramVersioner].
@@ -190,13 +212,9 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err != nil {
 		return nil, err
 	}
-	root := a.Root
-	if root == "" {
-		dir, err := config.Dir()
-		if err != nil {
-			return nil, fmt.Errorf("opencode: %w", err)
-		}
-		root = filepath.Join(dir, "opencode")
+	root, err := a.root()
+	if err != nil {
+		return nil, fmt.Errorf("opencode: %w", err)
 	}
 	h, err := newHome(root, spec)
 	if err != nil {

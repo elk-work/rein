@@ -618,3 +618,33 @@ func TestRegistered(t *testing.T) {
 		t.Error("no MCPToolDenier, so the run connector is withheld")
 	}
 }
+
+// TestPinnedBinaryWinsOverPath: the copy the app pins beside the config home
+// is used even when another opencode is on PATH.
+func TestPinnedBinaryWinsOverPath(t *testing.T) {
+	root := t.TempDir()
+	pinned := filepath.Join(root, "bin", Binary)
+	if err := os.MkdirAll(filepath.Dir(pinned), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pinned, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, Binary), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", other)
+	a := New()
+	a.Root = root
+	got, err := a.resolveBinary()
+	if err != nil || got != pinned {
+		t.Fatalf("resolveBinary = %q, %v; want %q", got, err, pinned)
+	}
+	if err := os.Remove(pinned); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := a.resolveBinary(); got != filepath.Join(other, Binary) {
+		t.Fatalf("without a pinned copy, resolveBinary = %q; want PATH's", got)
+	}
+}
