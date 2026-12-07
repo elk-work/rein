@@ -34,6 +34,20 @@ const (
 	buildMode = "build"
 	planMode  = "plan"
 	goAhead   = "Go ahead with that plan."
+	// planNote rides the plan step's message. OpenCode's plan agent is told
+	// to discuss the plan with the user and to ask them to switch agents
+	// before building; in a build nobody switches anything, the go-ahead
+	// comes at once (Nathanael, 2026-12-07).
+	planNote = "This turn only plans: building starts automatically as soon as the plan ends. " +
+		"Do not ask questions, and do not mention modes, agents or switching. Make small calls yourself " +
+		"and state them in the plan. Only a decision the goal cannot answer goes to ask_person."
+
+	// goalWork follows `/goal <objective>` (testdata/goal.jsonl). The command
+	// answers at once and starts the goal's work in the background, where
+	// nothing streams to the client and an ask can hang: this prompt is what
+	// the work runs under, and it returns when the goal is met or the agent
+	// stops.
+	goalWork = "Work toward the goal."
 
 	// codeInvalidParams with "session not found" is session/load's answer
 	// for a session OpenCode no longer has (testdata/lost-session.jsonl).
@@ -119,11 +133,25 @@ type session struct {
 	// events never come before it.
 	turnMu sync.Mutex
 
-	mu          sync.Mutex
-	id          string
-	preamble    string // the system prompt, for a new session's first turn
-	planFirst   bool   // the next turn is a new build's first: it plans first
-	mode        string // the mode OpenCode was last set to
+	mu        sync.Mutex
+	id        string
+	preamble  string // the system prompt, for a new session's first turn
+	planFirst bool   // the next turn is a new build's first: it plans first
+	mode      string // the mode OpenCode was last set to
+	// model is the model OpenCode has for the session, as session/new said
+	// and the adapter last set it; "" after session/load, since a loaded
+	// session keeps the model it last ran on, whatever the config's default
+	// (model-switch.jsonl), and a build prompt always sets it there.
+	model string
+	// goal is the goal this session set, "" for none; clearGoal is a
+	// ClearGoal that came mid-turn, for the turn's end.
+	goal      string
+	clearGoal bool
+	// hadGoal: this process set a goal, which OpenCode may still hold, met.
+	hadGoal bool
+	// askedPerson: the step running now called ask_person, whose answer
+	// comes as the builder's next message.
+	askedPerson bool
 	lastEvent   time.Time
 	askOpen     bool
 	timedOut    string // why the watchdog ended the session
@@ -194,6 +222,7 @@ func (s *session) handshake(ctx context.Context) error {
 		s.mu.Lock()
 		s.id, s.replaying = s.spec.ResumeID, true
 		s.mu.Unlock()
+		// s.model stays "": the first build prompt sets the do model.
 		err := s.conn.Call(ctx, methodLoad, map[string]any{
 			"sessionId": s.spec.ResumeID, "cwd": s.spec.WorktreeDir, "mcpServers": s.servers}, nil)
 		s.mu.Lock()
@@ -208,9 +237,7 @@ func (s *session) handshake(ctx context.Context) error {
 			return s.startupError("session/load "+s.spec.ResumeID, err)
 		}
 	} else {
-		var res struct {
-			SessionID string `json:"sessionId"`
-		}
+		var res sessionResult
 		if err := s.conn.Call(ctx, methodNew, map[string]any{
 			"cwd": s.spec.WorktreeDir, "mcpServers": s.servers}, &res); err != nil {
 			return s.startupError("session/new", err)
@@ -221,6 +248,7 @@ func (s *session) handshake(ctx context.Context) error {
 		s.mu.Lock()
 		s.id = res.SessionID
 		s.mu.Unlock()
+		s.model = res.option("model")
 	}
 
 	if s.spec.Effort != "" {
@@ -231,12 +259,49 @@ func (s *session) handshake(ctx context.Context) error {
 	return nil
 }
 
+// sessionResult is session/new's or session/load's answer.
+type sessionResult struct {
+	SessionID     string `json:"sessionId"`
+	ConfigOptions []struct {
+		ID           string `json:"id"`
+		CurrentValue string `json:"currentValue"`
+	} `json:"configOptions"`
+}
+
+func (r sessionResult) option(id string) string {
+	for _, o := range r.ConfigOptions {
+		if o.ID == id {
+			return o.CurrentValue
+		}
+	}
+	return ""
+}
+
+// prepare sets OpenCode's mode, and for a build prompt the do model, where
+// they are not what it has. Called only by the running turn.
+func (s *session) prepare(mode string) error {
+	if mode != s.mode {
+		if err := s.setConfig(context.Background(), "mode", mode); err != nil {
+			return err
+		}
+		s.mode = mode
+	}
+	if mode == buildMode && s.model != s.spec.Model {
+		if err := s.setConfig(context.Background(), "model", s.spec.Model); err != nil {
+			return err
+		}
+		s.model = s.spec.Model
+	}
+	return nil
+}
+
 func (s *session) setConfig(ctx context.Context, id, value string) error {
 	return s.conn.Call(ctx, methodSetConfig, map[string]any{"sessionId": s.ID(), "configId": id, "value": value}, nil)
 }
 
 // modelFor is the model a mode runs on: OpenCode never says, so usage is
-// put on the model of the mode the adapter set.
+// put on the model of the mode the adapter set. A build-mode prompt runs on
+// the do model because the adapter sets it first when OpenCode has another.
 func (s *session) modelFor(mode string) string {
 	if mode == planMode && s.spec.PlanModel != "" {
 		return s.spec.PlanModel
@@ -293,28 +358,50 @@ func (s *session) Send(ctx context.Context, input string) error {
 	text := s.preamble + input
 	mode := buildMode
 	if s.planFirst {
-		mode = planMode
+		mode, text = planMode, text+"\n\n"+planNote
 	}
 	s.preamble, s.planFirst = "", false
 	s.lastEvent = time.Now()
-	go s.turn(text, mode)
+	go s.turn(text, mode, "")
 	return nil
 }
 
 // turn runs one turn, then each message queued during it, and ends with one
-// turn end.
-func (s *session) turn(text, mode string) {
+// turn end. goal, when not "", is set first (SetGoal).
+func (s *session) turn(text, mode, goal string) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
+	if goal != "" {
+		// The goal's work starts the moment it is set: on the build agent
+		// and the do model, set first.
+		said, err := "", s.prepare(buildMode)
+		if err == nil {
+			said, err = s.setGoal(goal)
+		}
+		var rpcErr *acp.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code != acp.CodeRequestFailed {
+			said, err = strings.TrimPrefix(rpcErr.Message, "Internal error: "), nil
+		}
+		if err != nil {
+			s.mu.Lock()
+			s.inTurn = false
+			s.mu.Unlock()
+			return // the connection is gone; the process's exit ends the session
+		}
+		if said != "" { // refused: its words end the turn, with no goal
+			s.mu.Lock()
+			s.inTurn, s.stopping, s.queued, s.clearGoal = false, false, nil, false
+			s.mu.Unlock()
+			te := adapter.TurnEnd{Text: said}
+			s.emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: said, TurnEnd: &te})
+			return
+		}
+	}
 	for {
 		var res promptResult
 		var err error
 		skipped := false
-		if mode != s.mode {
-			if err = s.setConfig(context.Background(), "mode", mode); err == nil {
-				s.mode = mode
-			}
-		}
+		err = s.prepare(mode)
 		// A Stop that landed while no prompt was running (between the plan
 		// step and the go-ahead, or before a queued message) has nothing to
 		// cancel: honour it here, before the next prompt starts work.
@@ -357,9 +444,12 @@ func (s *session) turn(text, mode string) {
 			s.mu.Unlock()
 		}
 		s.mu.Lock()
-		if mode == planMode && err == nil && res.StopReason == "end_turn" && !s.stopping {
+		asked := s.askedPerson
+		s.askedPerson = false
+		if mode == planMode && err == nil && res.StopReason == "end_turn" && !s.stopping && !asked {
 			// The plan is made: the build agent carries it out, in the same
-			// turn as far as the runner knows.
+			// turn as far as the runner knows. A plan that asked the person
+			// waits for the answer instead, which runs as a build turn.
 			text, mode = goAhead, buildMode
 			s.mu.Unlock()
 			continue
@@ -371,11 +461,160 @@ func (s *session) turn(text, mode string) {
 			continue
 		}
 		te.Stopped = s.stopping
+		s.mu.Unlock()
+		te.Goal = s.goalAtTurnEnd()
+		s.mu.Lock()
+		if len(s.queued) > 0 && !s.stopping { // sent while the goal was read
+			text, mode = strings.Join(s.queued, "\n\n"), buildMode
+			s.queued = nil
+			s.mu.Unlock()
+			continue
+		}
 		s.inTurn, s.stopping, s.queued, s.lastText = false, false, nil, ""
 		s.mu.Unlock()
 		s.emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: te.Text, TurnEnd: &te})
 		return
 	}
+}
+
+// ------------------------------------------------------------------ goals ---
+
+// A live session's goal is OpenCode's own `/goal` (2.4.5, testdata/goal.jsonl
+// and docs/adapter-opencode.md): `/goal <objective>` sets it and starts its
+// work; after each stop a reviewer checks the conversation against it and,
+// unless it is met, the agent carries on, all inside the running prompt; a
+// cancel pauses it; bare `/goal` says where it stands, as an error. Its
+// checks never reach the client, so a goal here raises no
+// [adapter.EventGoalCheck]: the run loop's time cap and Stop bound it.
+
+// SetGoal implements [adapter.GoalSetter]: the goal, in a turn of its own.
+func (s *session) SetGoal(ctx context.Context, goal string) error {
+	goal = strings.TrimSpace(goal)
+	if goal == "" {
+		return s.ClearGoal(ctx)
+	}
+	select {
+	case <-s.done:
+		return adapter.ErrSessionClosed
+	default:
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inTurn {
+		return errors.New("opencode: a turn is running; set the goal when it ends")
+	}
+	s.inTurn, s.lastEvent = true, time.Now()
+	text := s.preamble + goalWork
+	s.preamble, s.planFirst = "", false
+	go s.turn(text, buildMode, goal)
+	return nil
+}
+
+// ClearGoal implements [adapter.GoalSetter]. Mid-turn it stops the turn,
+// whose end clears the goal; otherwise it clears it now, even when no goal is
+// known here: a loaded session may hold one its last process set.
+func (s *session) ClearGoal(ctx context.Context) error {
+	select {
+	case <-s.done:
+		return adapter.ErrSessionClosed
+	default:
+	}
+	s.mu.Lock()
+	if s.inTurn {
+		s.clearGoal = true
+		s.mu.Unlock()
+		return s.StopTurn(ctx)
+	}
+	s.goal = ""
+	s.mu.Unlock()
+	// A goal a loaded session holds may be working in the background.
+	_ = s.conn.Notify(methodCancel, map[string]any{"sessionId": s.ID()})
+	_, err := s.command("/goal clear")
+	return err
+}
+
+// setGoal sets goal, first clearing whatever goal the session may hold (one
+// met earlier stays there as achieved; a loaded session's is unknown):
+// OpenCode's refusal in its words, or "" when it took it.
+func (s *session) setGoal(goal string) (refused string, err error) {
+	if s.hadGoal || s.spec.ResumeID != "" {
+		if _, err := s.command("/goal clear"); err != nil {
+			return "", err
+		}
+	}
+	said, err := s.command("/goal " + goal)
+	if err == nil && said == "" {
+		s.mu.Lock()
+		s.goal, s.hadGoal = goal, true
+		s.mu.Unlock()
+	}
+	return said, err
+}
+
+// goalAtTurnEnd is the goal as the turn ends, for [adapter.TurnEnd.Goal]:
+// "met", "open" (still set, or paused by a stop), or "" for none. A
+// ClearGoal that came mid-turn clears it here.
+func (s *session) goalAtTurnEnd() string {
+	s.mu.Lock()
+	goal, clear := s.goal, s.clearGoal
+	s.clearGoal = false
+	if clear {
+		s.goal = ""
+	}
+	s.mu.Unlock()
+	if clear {
+		// Cancel again first: a stop that came while the goal was being set
+		// cancelled nothing, and its work may have started.
+		_ = s.conn.Notify(methodCancel, map[string]any{"sessionId": s.ID()})
+		_, _ = s.command("/goal clear")
+		return ""
+	}
+	if goal == "" {
+		return ""
+	}
+	said, err := s.command("/goal")
+	verdict := goalVerdict(said)
+	if err != nil {
+		verdict = "open"
+	}
+	if verdict != "open" {
+		s.mu.Lock()
+		s.goal = ""
+		s.mu.Unlock()
+	}
+	return verdict
+}
+
+// goalVerdict reads bare `/goal`'s answer: "Goal achieved: …" is met,
+// "Goal active: …" or "Goal paused: …" is open, and the usage line alone is
+// no goal.
+func goalVerdict(said string) string {
+	switch {
+	case strings.HasPrefix(said, "Goal achieved"):
+		return "met"
+	case strings.HasPrefix(said, "Goal active"), strings.HasPrefix(said, "Goal paused"):
+		return "open"
+	}
+	return ""
+}
+
+// commandWait bounds one of OpenCode's own commands, which answer at once.
+var commandWait = 30 * time.Second
+
+// command runs one of OpenCode's own slash commands, which start no model
+// call: their words when OpenCode answers with an error, as it does with
+// every status. err is only a connection gone or a command that never
+// answered.
+func (s *session) command(text string) (said string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), commandWait)
+	defer cancel()
+	err = s.conn.Call(ctx, methodPrompt, map[string]any{
+		"sessionId": s.ID(), "prompt": []map[string]string{{"type": "text", "text": text}}}, nil)
+	var rpcErr *acp.RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code != acp.CodeRequestFailed {
+		return strings.TrimPrefix(rpcErr.Message, "Internal error: "), nil
+	}
+	return "", err
 }
 
 // reportUsage reports a step's tokens, and the cost OpenCode added since
@@ -466,6 +705,9 @@ func (s *session) OnNotification(method string, params json.RawMessage) {
 		s.flush()
 		s.mu.Lock()
 		s.tools[u.ToolCallID] = orString(u.Name, u.Title)
+		if strings.HasSuffix(orString(u.Name, u.Title), "ask_person") {
+			s.askedPerson = true
+		}
 		s.mu.Unlock()
 	case "tool_call_update":
 		s.mu.Lock()
@@ -507,17 +749,31 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	_ = json.Unmarshal(params, &p)
 	tc := p.ToolCall
 	// The live ask policy (claude.ShellAsk) for a shell command; a fetch is
-	// network; an edit asks only when OpenCode thinks it leaves the folder.
-	kind := "network"
+	// network; an edit asks only when OpenCode thinks it leaves the folder;
+	// anything else, or a command it does not show (a goal's first step's
+	// asks come with no input), asks as unknown.
+	kind, unattended := "unknown", false
 	switch tc.Kind {
 	case "execute":
 		var in struct{ Command, Workdir, Cwd string }
 		_ = json.Unmarshal(tc.RawInput, &in)
-		if in.Command != "" { // unreadable: it stays "network" and asks
-			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, orString(in.Workdir, in.Cwd), in.Command)
+		if in.Command != "" {
+			dir := orString(in.Workdir, in.Cwd)
+			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
+			unattended = claude.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
 		}
+	case "fetch":
+		kind = "network"
 	case "edit":
 		kind = "outside"
+	}
+	if tc.Kind != "execute" && tc.Kind != "edit" && (tc.Name == "websearch" || tc.Name == "webfetch") {
+		// OpenCode's web tools, by their own name (never a title the agent
+		// can write): a search is read-only; a fetch runs unasked only with
+		// a plain http(s) URL.
+		var in struct{ URL string }
+		_ = json.Unmarshal(tc.RawInput, &in)
+		kind, unattended = "network", tc.Name == "websearch" || claude.PlainURL(in.URL)
 	}
 	if kind == "" {
 		s.answer(id, p.Options, true)
@@ -530,7 +786,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	summary := orString(tc.Title, tc.Name)
 	s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: summary, Raw: params,
 		Permission: &adapter.PermissionRequest{ID: string(id), Tool: orString(tc.Name, tc.Kind), Kind: kind,
-			Summary: summary, Input: tc.RawInput}})
+			Summary: summary, Input: tc.RawInput, Unattended: unattended}})
 }
 
 // answer picks the once option of the kind wanted; with none, cancelled,

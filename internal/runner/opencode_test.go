@@ -241,3 +241,36 @@ func TestLostSessionAtResumeStartsFresh(t *testing.T) {
 		t.Error("a lost session was reported as a crash")
 	}
 }
+
+// A do model the builder picks mid-build takes the next turn: the session is
+// resumed on a config that names it, with its provider's key; a model whose
+// provider has no key here leaves the build where it was, said once.
+func TestModelSwitchResumesOnTheNewModel(t *testing.T) {
+	h := newHarness(t)
+	o, b := asOpencode(t, h, "openrouter/amazon/ergo-1.0", "openrouter/google/gemini-4-neon")
+	h.startLoop(runner.Options{Secrets: newFakeItems("elk-secret/OPENROUTER_API_KEY", orKey,
+		"elk-secret/ANTHROPIC_API_KEY", antKey)})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+
+	b.push(map[string]any{"build": map[string]any{"do_model": "openai/gpt-6"}})
+	waitFor(t, "the missing key said", func() bool { return len(h.reports("step")) == 1 })
+	if got := h.reports("step")[0]; got != "Add your OpenAI key to switch this build to that model." {
+		t.Errorf("step = %q", got)
+	}
+
+	b.push(map[string]any{"build": map[string]any{"plan_model": "anthropic/claude-opus-5",
+		"do_model": "anthropic/claude-sonnet-5", "autonomy": "auto"}})
+	waitFor(t, "the resume on the new model", func() bool { return len(o.Sessions()) == 2 })
+	sp := o.Sessions()[1].Spec()
+	if sp.ResumeID == "" || sp.Model != "anthropic/claude-sonnet-5" || sp.PlanModel != "anthropic/claude-opus-5" {
+		t.Errorf("resume %q do %q plan %q", sp.ResumeID, sp.Model, sp.PlanModel)
+	}
+	if !maps.Equal(sp.ProviderKeys, map[string]string{"anthropic": antKey}) {
+		t.Errorf("keys = %v, want Anthropic's alone", sp.ProviderKeys)
+	}
+	b.push(comment("Carry on."))
+	waitFor(t, "the next turn on the resumed session", func() bool { return len(o.Sessions()[1].Sent()) == 1 })
+	if len(h.reports("step")) != 1 {
+		t.Errorf("steps = %q, want the missing key said once", h.reports("step"))
+	}
+}

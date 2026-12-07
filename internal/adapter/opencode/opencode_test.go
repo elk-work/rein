@@ -295,6 +295,7 @@ func TestReplayLiveBuild(t *testing.T) {
 	}
 	prompts := p.sent(methodPrompt)
 	if len(prompts) != 2 || !strings.Contains(string(prompts[0].Params), "You are building.") ||
+		!strings.Contains(string(prompts[0].Params), "building starts automatically") ||
 		!strings.Contains(string(prompts[1].Params), `"text":"Go ahead with that plan."`) {
 		t.Errorf("prompts = %v, want the builder's sentence then the go-ahead", prompts)
 	}
@@ -686,8 +687,8 @@ func TestShellAskWithoutCommandAsks(t *testing.T) {
 		t.Fatal(err)
 	}
 	evs := until(t, s, adapter.EventPermissionRequest)
-	if p := evs[len(evs)-1].Permission; p.Kind != "network" {
-		t.Fatalf("ask = %+v, want it to reach a person as network", p)
+	if p := evs[len(evs)-1].Permission; p.Kind != "unknown" {
+		t.Fatalf("ask = %+v, want it to reach a person as unknown", p)
 	}
 	if got := (*peers)[0].answers(); len(got) != 0 {
 		t.Errorf("answered before a person did: %v", got)
@@ -703,5 +704,226 @@ func TestSmallModelIsTheDoModel(t *testing.T) {
 	spec := liveSpec(t)
 	if got := buildConfig(spec)["small_model"]; got != spec.Model {
 		t.Errorf("small_model = %v, want %q", got, spec.Model)
+	}
+}
+
+// TestResumedSessionRunsOnTheDoModel: a loaded session keeps the model it
+// last ran on (model-switch.jsonl: switched to gemini, then reloaded under a
+// config whose default is ergo), so the adapter sets the build's do model
+// before the next prompt, and the turn's usage is put on it.
+func TestResumedSessionRunsOnTheDoModel(t *testing.T) {
+	procs := loadRecording(t, "model-switch", nil)
+	a, peers := replayAdapter(t, procs[1])
+	spec := liveSpec(t)
+	spec.Prompt, spec.PlanModel, spec.ResumeID = "", "", "ses_dae59aeb5ffepTrw6Jyw6CeTil"
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(t.Context(), "Reply with just the word three."); err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	var set []string
+	for _, m := range (*peers)[0].sent(methodSetConfig) {
+		set = append(set, string(m.Params))
+	}
+	if len(set) != 2 || !strings.Contains(set[1], `"configId":"model"`) || !strings.Contains(set[1], `"value":"`+spec.Model+`"`) {
+		t.Errorf("set_config_option calls = %v, want the mode, then the do model", set)
+	}
+	for _, ev := range evs {
+		if ev.Kind == adapter.EventUsage && ev.Usage.Model != spec.Model {
+			t.Errorf("usage on %q, want %q", ev.Usage.Model, spec.Model)
+		}
+	}
+	closeSession(t, s)
+}
+
+// TestGoalRunsUnderAPrompt: `/goal` answers at once, so the goal's work runs
+// under the prompt that follows it, through a reviewer's "not met yet" (the
+// recording's first try wrote the wrong word) to one turn end, and bare
+// `/goal` says it was met (goal.jsonl).
+func TestGoalRunsUnderAPrompt(t *testing.T) {
+	a, peers := replayAdapter(t, loadRecording(t, "goal", nil)...)
+	spec := liveSpec(t)
+	spec.Prompt, spec.PlanModel, spec.SystemPrompt = "", "", ""
+	s := idleSession(t, a, spec)
+	gs, ok := any(s).(adapter.GoalSetter)
+	if !ok {
+		t.Fatal("the session is not a GoalSetter")
+	}
+	goal := "goal.txt exists in this folder and contains exactly the word done"
+	if err := gs.SetGoal(t.Context(), goal); err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if te := evs[len(evs)-1].TurnEnd; te.Goal != "met" || te.Stopped {
+		t.Errorf("turn end = %+v, want the goal met", te)
+	}
+	if k := kinds(evs); k[adapter.EventToolUse] < 2 || k[adapter.EventText] == 0 || k[adapter.EventTurnEnd] != 1 {
+		t.Errorf("kinds = %v, want both tries' work in one turn", k)
+	}
+	var texts []string
+	for _, m := range (*peers)[0].sent(methodPrompt) {
+		var p struct{ Prompt []struct{ Text string } }
+		_ = json.Unmarshal(m.Params, &p)
+		texts = append(texts, p.Prompt[0].Text)
+	}
+	if strings.Join(texts, "|") != "/goal "+goal+"|"+goalWork+"|/goal" {
+		t.Errorf("prompts = %q", texts)
+	}
+	closeSession(t, s)
+}
+
+// TestGoalStopPausesThenClears: a stop cancels the goal's prompt and leaves
+// the goal paused, which is open; a loaded session's goal is cleared with
+// `/goal clear` and nothing else (goal-stop-load.jsonl).
+func TestGoalStopPausesThenClears(t *testing.T) {
+	procs := loadRecording(t, "goal-stop-load", nil)
+	a, peers := replayAdapter(t, procs...)
+	spec := liveSpec(t)
+	spec.Prompt, spec.PlanModel = "", ""
+	s := idleSession(t, a, spec)
+	gs := any(s).(adapter.GoalSetter)
+	if err := gs.SetGoal(t.Context(), "Files a.txt to e.txt"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len((*peers)[0].sent(methodPrompt)) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := s.StopTurn(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if te := evs[len(evs)-1].TurnEnd; te.Goal != "open" || !te.Stopped {
+		t.Errorf("turn end = %+v, want stopped with the goal open", te)
+	}
+	closeSession(t, s)
+
+	spec.ResumeID = s.ID()
+	r, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.(adapter.GoalSetter).ClearGoal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	prompts := (*peers)[1].sent(methodPrompt)
+	if len(prompts) != 1 || !strings.Contains(string(prompts[0].Params), `"text":"/goal clear"`) {
+		t.Errorf("prompts after the load = %v, want only /goal clear", prompts)
+	}
+	closeSession(t, r)
+}
+
+// idleSession is a new session with nothing said to it yet, which Start
+// refuses (a build's session always starts on its work order): a goal set
+// before any message, as the recordings have it.
+func idleSession(t *testing.T, a *Adapter, spec adapter.RunSpec) *session {
+	t.Helper()
+	proc, err := a.spawn(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc.home = &home{}
+	s := newSession(spec, proc, nil, nil)
+	if err := s.handshake(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.run()
+	return s
+}
+
+func TestGoalVerdict(t *testing.T) {
+	for said, want := range map[string]string{
+		"Goal achieved: x\nThe read tool output shows it.\nUsage: /goal <objective> | pause | resume | clear": "met",
+		"Goal active: x\nUsage: /goal <objective> | pause | resume | clear":                                   "open",
+		"Goal paused: x\nStopped":                           "open",
+		"Usage: /goal <objective> | pause | resume | clear": "",
+	} {
+		if got := goalVerdict(said); got != want {
+			t.Errorf("goalVerdict(%q) = %q, want %q", said, got, want)
+		}
+	}
+}
+
+// A plan step that calls ask_person is not followed by the go-ahead: the turn
+// ends there, and the builder's answer runs as a build turn on the do model.
+func TestPlanThatAsksWaitsForTheAnswer(t *testing.T) {
+	asks := func(l string) string { return strings.ReplaceAll(l, `"name":"read"`, `"name":"elk_ask_person"`) }
+	a, peers := replayAdapter(t, loadRecording(t, "plan-then-build", asks)...)
+	spec := liveSpec(t)
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	p := (*peers)[0]
+	if n := len(p.sent(methodPrompt)); n != 1 {
+		t.Fatalf("prompts = %d, want the plan step alone", n)
+	}
+	for _, ev := range evs {
+		if ev.Kind == adapter.EventUsage && ev.Usage.Model != spec.PlanModel {
+			t.Errorf("plan step usage on %q", ev.Usage.Model)
+		}
+	}
+	if err := s.Send(t.Context(), "Use the short greeting."); err != nil {
+		t.Fatal(err)
+	}
+	evs = until(t, s, adapter.EventTurnEnd)
+	prompts := p.sent(methodPrompt)
+	if len(prompts) != 2 || strings.Contains(string(prompts[1].Params), goAhead) ||
+		!strings.Contains(string(prompts[1].Params), "Use the short greeting.") {
+		t.Errorf("prompts = %v, want the answer, not the go-ahead", prompts)
+	}
+	modes := p.sent(methodSetConfig)
+	if len(modes) != 2 || !strings.Contains(string(modes[1].Params), `"value":"build"`) {
+		t.Errorf("set_config_option calls = %v, want plan then build", modes)
+	}
+	for _, ev := range evs {
+		if ev.Kind == adapter.EventUsage && ev.Usage.Model != spec.Model {
+			t.Errorf("the answer's turn ran on %q, want the do model", ev.Usage.Model)
+		}
+	}
+	closeSession(t, s)
+}
+
+// OpenCode's web tools are network asks the run loop may answer on auto: a
+// search always, a fetch only with a plain http(s) URL.
+func TestWebToolsAreUnattended(t *testing.T) {
+	for _, c := range []struct {
+		name, kind, input string
+		want              bool
+	}{
+		{"webfetch", "fetch", `{"url":"https://example.com/docs"}`, true},
+		{"webfetch", "fetch", `{"url":"http://localhost:3000/"}`, true},
+		{"webfetch", "fetch", `{"url":"https://user:pw@example.com/"}`, false},
+		{"webfetch", "fetch", `{"url":"file:///etc/passwd"}`, false},
+		{"webfetch", "fetch", `{"url":"ftp://example.com/x"}`, false},
+		{"webfetch", "other", `{}`, false},
+		{"websearch", "other", `{"query":"go generics"}`, true},
+		{"websearch", "fetch", `{"query":"go generics"}`, true},
+		{"fetch", "fetch", `{"url":"https://example.com/"}`, false},
+		{"shell", "fetch", `{"url":"https://example.com/"}`, false},
+	} {
+		t.Run(c.name+" "+c.input, func(t *testing.T) {
+			edit := func(l string) string {
+				return strings.ReplaceAll(l, `"name":"shell","title":"npm install left-pad","kind":"execute","status":"pending","locations":[{"path":"<SCRATCH>/repo"}],"rawInput":{"command":"npm install left-pad","workdir":"<SCRATCH>/repo"}}`,
+					`"name":"`+c.name+`","title":"webfetch","kind":"`+c.kind+`","status":"pending","rawInput":`+c.input+`}`)
+			}
+			a, _ := replayAdapter(t, loadRecording(t, "install-asks", edit)...)
+			spec := liveSpec(t)
+			spec.PlanModel = ""
+			s, err := a.Start(t.Context(), spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			evs := until(t, s, adapter.EventPermissionRequest)
+			p := evs[len(evs)-1].Permission
+			if p.Kind != "network" && c.want || p.Unattended != c.want {
+				t.Errorf("ask = kind %q unattended %v, want unattended %v", p.Kind, p.Unattended, c.want)
+			}
+			closeSession(t, s)
+		})
 	}
 }

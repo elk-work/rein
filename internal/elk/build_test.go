@@ -54,6 +54,30 @@ func TestClaimRunReadsThePlanModel(t *testing.T) {
 	}
 }
 
+// A build's autonomy rides the claim, and its models and autonomy as they
+// stand ride every run_inbox reply; an Elk that says none reads as "".
+func TestBuildAutonomyAndModelsWire(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("claim_run", elktest.Reply{Text: workOrder, Structured: map[string]any{
+		"run_id": "run-77", "build": map[string]any{"id": "bld-1", "branch": "b", "repository": "dummy", "autonomy": "ask"}}})
+	c := newClient(t, s)
+	wo, err := c.ClaimRun(context.Background(), elk.ClaimRequest{Queue: "q"})
+	if err != nil || wo.Build.Autonomy != "ask" {
+		t.Fatalf("build = %+v, %v", wo.Build, err)
+	}
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{"cursor": 1, "status": "running",
+		"build": map[string]any{"plan_model": "openrouter/a/b", "do_model": "openrouter/c/d", "autonomy": "auto"}}})
+	in, err := c.RunInbox(context.Background(), "run-1", 0, 0, 0)
+	want := elk.InboxBuild{PlanModel: "openrouter/a/b", DoModel: "openrouter/c/d", Autonomy: "auto"}
+	if err != nil || in.Build != want {
+		t.Fatalf("inbox build = %+v, %v", in.Build, err)
+	}
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{"cursor": 1, "status": "running"}})
+	if in, _ = c.RunInbox(context.Background(), "run-1", 0, 0, 0); in.Build != (elk.InboxBuild{}) {
+		t.Errorf("inbox build = %+v from an Elk that said none", in.Build)
+	}
+}
+
 func TestRunInboxStopAndAnswer(t *testing.T) {
 	s := elktest.New(t, testToken)
 	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{

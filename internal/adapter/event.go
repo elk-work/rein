@@ -187,6 +187,11 @@ type PermissionRequest struct {
 	// outside (a write outside the worktree). Empty from other sessions.
 	Kind string `json:"ask_kind,omitempty"`
 
+	// Unattended reports that the ask policy's strict allowlist read the
+	// call as plain enough to answer without the person on a build's
+	// autonomy auto. False unless an adapter positively set it.
+	Unattended bool `json:"unattended,omitempty"`
+
 	// Withdrawn reports that the agent took back a request still open — an
 	// interrupt landed while it waited. Nothing answers it; it is closed.
 	Withdrawn bool `json:"withdrawn,omitempty"`
