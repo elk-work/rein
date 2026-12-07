@@ -121,7 +121,9 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the server in the worktree was never found")
+			procs, perr := worktree.ProcessesIn(dir)
+			t.Fatalf("the server in the worktree was never found (pid %d; processes in %s: %q, %v)",
+				cmd.Process.Pid, dir, procs, perr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

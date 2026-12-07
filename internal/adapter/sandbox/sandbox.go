@@ -60,6 +60,13 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 			return "", err
 		}
 	}
+	// Every root, before git is asked anything: a linked one writes no
+	// profile, whatever state the repository is in.
+	for _, p := range allow {
+		if err := notLink(strings.TrimSuffix(p, "*")); err != nil {
+			return "", err
+		}
+	}
 	work, err := filepath.EvalSymlinks(wt)
 	if err != nil {
 		return "", err
