@@ -94,7 +94,8 @@ func TestBuildPromptFollowsAutonomy(t *testing.T) {
 			t.Errorf("autonomy %q: installs still go to the person first:\n%s", autonomy, got)
 		}
 		for _, want := range []string{"deleting files that existed before the build is put to the person first",
-			"Work only inside this worktree", "Never push or open a pull request yourself"} {
+			"Work only inside this worktree", "Never push or open a pull request yourself",
+			"Sending this Mac's files or data to a server is put to the person first"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("autonomy %q: the prompt lacks %q", autonomy, want)
 			}

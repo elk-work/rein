@@ -312,7 +312,7 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string) string {
 	if onAuto(autonomy) {
 		asks = "Install what the work needs and make the network calls it needs without asking; " +
 			"deleting files that existed before the build is put to the person first, and if it is declined, " +
-			"carry on without it and say so."
+			"carry on without it and say so. Sending this Mac's files or data to a server is put to the person first."
 	}
 	var b strings.Builder
 	b.WriteString("You are working on a build with the person who started it, in the folder " + wt.Dir +
@@ -472,6 +472,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			rec.ActionID = elk.ActionIDIn(rec.FirstPrompt) // a record from before Ship
 		}
 		rec.Shipping = false // a ship cut short by a restart goes again, idempotently
+		// What the claim carries is newer than the record: a Continue never
+		// starts on a stale autonomy or model.
+		if wo.Build != nil && wo.Build.Autonomy != "" {
+			rec.Autonomy = wo.Build.Autonomy
+		}
+		rec.Model, rec.PlanModel = model, planModel
 	} else {
 		repo, err := buildRepo(qr.r.opts.Config, qr.q, wo.Build.Repository)
 		if err == nil {

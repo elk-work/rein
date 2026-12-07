@@ -320,6 +320,7 @@ type fetcher struct {
 	value  map[string]bool // flags whose value is data, a header, a method or a time
 	out    map[string]bool // flags whose value is the file written
 	send   map[string]bool // flags that send data to the server (an upload)
+	dir    map[string]bool // flags whose value is the folder written into
 	writes bool            // with no output flag, writes a file in its directory
 }
 
@@ -341,7 +342,8 @@ var fetchers = map[string]fetcher{
 		send: set("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F", "--form",
 			"-T", "--upload-file")},
 	"wget": {bare: "q", long: set("--quiet"), value: set("-T", "--timeout", "-t", "--tries"),
-		out: set("-O", "--output-document"), send: set("--post-data", "--post-file", "--body-file"), writes: true},
+		out: set("-O", "--output-document"), send: set("--post-data", "--post-file", "--body-file"),
+		dir: set("-P", "--directory-prefix"), writes: true},
 }
 
 // localHosts are this Mac: a request only to them is not network.
@@ -356,7 +358,7 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 		a := args[i]
 		flag, val, inline := strings.Cut(a, "=")
 		switch {
-		case f.out[flag] || f.value[flag] || f.send[flag]:
+		case f.out[flag] || f.value[flag] || f.send[flag] || f.dir[flag]:
 			if !inline {
 				if i+1 == len(args) {
 					return askUnknown
@@ -364,10 +366,14 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 				i++
 				val = args[i]
 			}
-			if f.out[flag] {
-				kind, wrote = rankier(kind, p.write(cwd, val)), true
+			switch {
+			case f.out[flag]:
+				kind, wrote = rankier(kind, p.fetchWrite(cwd, val)), true
+			case f.dir[flag]:
+				cwd = filepath.Join(cwd, val)
 			}
-			sends = sends || f.send[flag]
+			// A header read from a file (`-H @file`, `-H @-`) sends it.
+			sends = sends || f.send[flag] || (flag == "-H" || flag == "--header") && strings.HasPrefix(val, "@")
 		case f.long[a]:
 		case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.Trim(a[1:], f.bare) == "":
 		case strings.HasPrefix(a, "-"):
@@ -393,9 +399,27 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 		kind = rankier(kind, askNetwork)
 	}
 	if f.writes && !wrote {
-		kind = rankier(kind, p.write(cwd, "index.html"))
+		kind = rankier(kind, p.fetchWrite(cwd, "index.html"))
 	}
 	return kind
+}
+
+// fetchWrite is a download's file: a write like any other, and outside when
+// it lands in the worktree's .claude or .git folder, whose files decide what
+// runs unasked.
+func (p *askPolicy) fetchWrite(cwd, f string) string {
+	if k := p.write(cwd, f); k != "" {
+		return k
+	}
+	if rel, in := p.inside(cwd, f); in {
+		r := foldCase(filepath.ToSlash(rel))
+		for _, d := range []string{".claude", ".git"} {
+			if r == d || strings.HasPrefix(r, d+"/") {
+				return askOutside
+			}
+		}
+	}
+	return ""
 }
 
 // urlHost is the host an http(s) URL names, as curl reads one with no
@@ -435,17 +459,64 @@ var freeScripts = map[string]bool{"test": true, "build": true, "lint": true, "ty
 // flagValue is the value of an output flag in args: `-o X`, `--output X` or
 // `--output=X` for any of names. ok is false when no such flag is there.
 func flagValue(args []string, names ...string) (string, bool) {
-	for i, a := range args {
+	vals := flagValues(args, names...)
+	if len(vals) == 0 {
+		return "", false
+	}
+	return vals[0], true
+}
+
+// flagValues is every value args give one of names. A one-letter name
+// (`-o`) is read as `-o X`, `-oX` and `-o=X`; a long one (`--output`) as
+// `--output X`, `--output=X` and any abbreviation getopt and git take
+// (`--outp=X`); any other (`-fprint`) only as itself. A flag with no value
+// after it is the value "", which no write takes as inside.
+func flagValues(args []string, names ...string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
 		for _, n := range names {
-			if a == n && i+1 < len(args) {
-				return args[i+1], true
+			name, val, inline := strings.Cut(a, "=")
+			var hit bool
+			switch {
+			case strings.HasPrefix(n, "--"):
+				hit = name == n || len(name) > 3 && strings.HasPrefix(n, name)
+			case len(n) == 2:
+				hit = strings.HasPrefix(a, n) && !strings.HasPrefix(a, "--")
+				if hit && len(a) > 2 {
+					val, inline = strings.TrimPrefix(a[2:], "="), true
+				}
+			default:
+				hit = name == n
 			}
-			if strings.HasPrefix(n, "--") && strings.HasPrefix(a, n+"=") {
-				return strings.TrimPrefix(a, n+"="), true
+			if !hit {
+				continue
 			}
+			if !inline {
+				if i+1 < len(args) {
+					i++
+					val = args[i]
+				}
+			}
+			out = append(out, val)
+			break
 		}
 	}
-	return "", false
+	return out
+}
+
+// writes is the worst of every write args make through names' values, and
+// whether there was one.
+func (p *askPolicy) writes(cwd string, args []string, names ...string) (string, bool) {
+	vals := flagValues(args, names...)
+	kind := ""
+	for _, v := range vals {
+		kind = rankier(kind, p.write(cwd, v))
+	}
+	return kind, len(vals) > 0
 }
 
 // redirectWord is a word that redirects: its stream, operator, and target
@@ -533,14 +604,19 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		}
 		return ""
 	case name == "sort" || name == "tree":
-		if out, ok := flagValue(args, "-o", "--output"); ok {
-			return p.write(*cwd, out)
+		if k, ok := p.writes(*cwd, args, "-o", "--output"); ok {
+			return k
 		}
 		return ""
 	case name == "uniq":
+		// Operands, past the values of -f, -s and -w (`uniq -f 1 in out`).
 		var operands []string
-		for _, a := range args {
-			if !strings.HasPrefix(a, "-") {
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case a == "-f" || a == "-s" || a == "-w" || a == "--skip-fields" || a == "--skip-chars" || a == "--check-chars":
+				i++
+			case !strings.HasPrefix(a, "-") || a == "-":
 				operands = append(operands, a)
 			}
 		}
@@ -549,7 +625,8 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		}
 		return ""
 	case name == "npx" || name == "pnpx" || name == "bunx":
-		return askInstall
+		// Runs any package's binary, or any command (`npx -c`): not an install.
+		return askUnknown
 	case installCommands[name] != nil && installCommands[name][sub]:
 		return askInstall
 	case fetchers[name].bare != "":
@@ -557,10 +634,8 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 	case name == "cd":
 		return p.cd(args, cwd)
 	case name == "git":
-		if out, ok := flagValue(args, "--output"); ok {
-			if k := p.write(*cwd, out); k != "" {
-				return k
-			}
+		if k, _ := p.writes(*cwd, args, "--output"); k != "" {
+			return k
 		}
 		return classifyGit(args)
 	case name == "gh":
@@ -579,8 +654,8 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		}
 	case name == "go":
 		if sub == "build" {
-			if out, ok := flagValue(args, "-o"); ok {
-				return p.write(*cwd, out)
+			if k, ok := p.writes(*cwd, args, "-o", "--o"); ok {
+				return k
 			}
 		}
 		if sub == "build" || sub == "test" || sub == "vet" || sub == "fmt" {
@@ -629,17 +704,15 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 				return askUnknown
 			}
 		}
-		if out, ok := flagValue(args, "-fprint", "-fprint0", "-fls", "-fprintf"); ok {
-			return p.write(*cwd, out)
+		if k, ok := p.writes(*cwd, args, "-fprint", "-fprint0", "-fls", "-fprintf"); ok {
+			return k
 		}
 		return ""
 	case name == "tee":
 		return p.allInside(args, *cwd)
 	case name == "mkdir" || name == "touch" || name == "cp" || name == "mv":
-		if out, ok := flagValue(args, "--target-directory"); ok {
-			if k := p.write(*cwd, out); k != "" {
-				return k
-			}
+		if k, _ := p.writes(*cwd, args, "--target-directory"); k != "" {
+			return k
 		}
 		return p.allInside(args, *cwd)
 	case name == "rm" || name == "rmdir" || name == "unlink" || name == "truncate":
@@ -713,12 +786,15 @@ func (p *askPolicy) remove(args []string, cwd string) string {
 	return ""
 }
 
+// gitSafeOptions are git's own options a build runs free.
+var gitSafeOptions = set("--no-pager", "-P", "--paginate")
+
 func classifyGit(args []string) string {
-	// Skip git's own options to reach the subcommand; -C and -c point it
-	// somewhere the policy cannot read.
+	// git's own options before the subcommand: only the pager switches.
+	// The rest point it somewhere else or run a program (-C, -c,
+	// --config-env, --exec-path, --git-dir).
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		if args[0] == "-C" || args[0] == "-c" || strings.HasPrefix(args[0], "--git-dir") ||
-			strings.HasPrefix(args[0], "--work-tree") {
+		if !gitSafeOptions[args[0]] {
 			return askUnknown
 		}
 		args = args[1:]
@@ -737,8 +813,18 @@ func classifyGit(args []string) string {
 		return false
 	}
 	switch args[0] {
+	case "grep":
+		// -O opens each match in a program it names.
+		for _, a := range args[1:] {
+			name, _, _ := strings.Cut(a, "=")
+			if long := strings.HasPrefix(a, "--"); long && len(name) > 3 && strings.HasPrefix("--open-files-in-pager", name) ||
+				!long && strings.HasPrefix(a, "-") && strings.Contains(a, "O") {
+				return askUnknown
+			}
+		}
+		return ""
 	case "status", "diff", "log", "show", "add", "commit", "rev-parse", "ls-files",
-		"blame", "grep", "shortlog", "describe":
+		"blame", "shortlog", "describe":
 		return ""
 	// Moving or dropping a ref loses work as surely as deleting a file.
 	case "branch":
@@ -774,6 +860,16 @@ func classifyGit(args []string) string {
 	case "push":
 		return askPush
 	case "fetch", "pull", "ls-remote":
+		// --upload-pack, -u and --exec run a program of the caller's choosing
+		// (`git fetch --upload-pack='touch x' .`), in any spelling.
+		for _, a := range args[1:] {
+			name, _, _ := strings.Cut(a, "=")
+			if strings.HasPrefix(a, "--") && len(name) > 3 &&
+				(strings.HasPrefix("--upload-pack", name) || strings.HasPrefix("--exec", name)) ||
+				strings.HasPrefix(a, "-u") {
+				return askUnknown
+			}
+		}
 		return askNetwork
 	case "clean", "rm", "restore":
 		return askDelete

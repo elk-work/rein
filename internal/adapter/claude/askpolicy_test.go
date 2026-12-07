@@ -94,7 +94,7 @@ func TestClassify(t *testing.T) {
 
 	// Install.
 	for _, c := range []string{"npm install stripe", "pnpm add x", "yarn add x", "pip install x",
-		"python -m pip install requests", "brew install x", "cargo add x", "go get x", "npm i x", "npx create-thing"} {
+		"python -m pip install requests", "brew install x", "cargo add x", "go get x", "npm i x", "yarn", "pnpm i"} {
 		asks("install")("Bash", bashInput(c))
 	}
 	// Network: only what the policy read as a fetch.
@@ -352,6 +352,78 @@ func TestShellAskLocalhostIsNotNetwork(t *testing.T) {
 		{"wget --body-file=a.txt https://example.com", "upload"},
 		{"curl -d a=1 http://localhost:8000/ https://example.com", "upload"},
 		{"npm install x && curl -d a=1 https://example.com", "upload"},
+	} {
+		if got := ShellAsk(wt, "", "", c.cmd); got != c.want {
+			t.Errorf("ShellAsk(%q) = %q, want %q", c.cmd, got, c.want)
+		}
+	}
+}
+
+// Holes the security review of rein#128 found: each asks, none runs free.
+func TestAskPolicyReviewHoles(t *testing.T) {
+	wt := policyWorktree(t)
+	for _, c := range []struct{ cmd, want string }{
+		// Package runners run anything; installs stay installs.
+		{"npx create-thing", "unknown"},
+		{"npx -c touch", "unknown"},
+		{"pnpx x", "unknown"},
+		{"bunx x", "unknown"},
+		{"npm exec x", "unknown"},
+		{"yarn dlx x", "unknown"},
+		{"pnpm dlx x", "unknown"},
+		{"npm install", "install"},
+		{"pnpm i", "install"},
+		{"yarn", "install"},
+		// Fetches that run a program of the caller's choosing.
+		{"git fetch --upload-pack=touch .", "unknown"},
+		{"git fetch --upload-pack touch .", "unknown"},
+		{"git fetch --upload-p=touch .", "unknown"},
+		{"git ls-remote -u touch .", "unknown"},
+		{"git ls-remote -utouch .", "unknown"},
+		{"git pull --exec=touch .", "unknown"},
+		{"git fetch origin", "network"},
+		// A header read from a file is sent.
+		{"curl -H @headers.txt https://example.com", "upload"},
+		{"curl --header @- https://example.com", "upload"},
+		{"curl -H @headers.txt http://localhost:8000/", ""},
+		{"curl -H x:y https://example.com", "network"},
+		// git grep's pager.
+		{"git grep -O x", "unknown"},
+		{"git grep -Ovim x", "unknown"},
+		{"git grep -iO x", "unknown"},
+		{"git grep --open-files-in-pager=vim x", "unknown"},
+		{"git grep --open x", "unknown"},
+		{"git grep -i x", ""},
+		// git's own options: only the pager switches.
+		{"git --config-env=core.pager=X log", "unknown"},
+		{"git --exec-path=/tmp log", "unknown"},
+		{"git --bare log", "unknown"},
+		{"git --no-pager log", ""},
+		{"git -P log", ""},
+		{"git --paginate log", ""},
+		// Output flags in every spelling.
+		{"sort -o/tmp/x a.txt", "outside"},
+		{"sort -o=/tmp/x a.txt", "outside"},
+		{"sort --outp=/tmp/x a.txt", "outside"},
+		{"sort --output=/tmp/x a.txt", "outside"},
+		{"sort --outp /tmp/x a.txt", "outside"},
+		{"sort -o out.txt a.txt", ""},
+		{"go build -o=/tmp/x .", "outside"},
+		{"go build --o=/tmp/x .", "outside"},
+		{"go build -o bin/app .", ""},
+		{"git diff --outp=/tmp/x", "outside"},
+		{"git diff --output /tmp/x", "outside"},
+		{"git log --oneline", ""},
+		{"uniq -f 1 a.txt /tmp/x", "outside"},
+		{"uniq -f 1 a.txt", ""},
+		// Downloads into the folders that decide what runs unasked.
+		{"wget -O .claude/x http://localhost:8000/", "outside"},
+		{"wget -O .git/hooks/pre-commit http://localhost:8000/", "outside"},
+		{"wget -P .git/hooks http://localhost:8000/", "outside"},
+		{"wget --directory-prefix=.claude http://localhost:8000/", "outside"},
+		{"cd .git && wget http://localhost:8000/", "outside"},
+		{"curl -o .claude/agents/x.md http://localhost:8000/", "outside"},
+		{"wget -P site http://localhost:8000/", ""},
 	} {
 		if got := ShellAsk(wt, "", "", c.cmd); got != c.want {
 			t.Errorf("ShellAsk(%q) = %q, want %q", c.cmd, got, c.want)

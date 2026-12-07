@@ -197,3 +197,31 @@ key from every relayed event before it leaves the Mac (Task 2,
 - Steering a turn in progress.
 - The run connector's tools reaching OpenCode over MCP (Task 2's
   `TestBuildToolsReachOpenCode`).
+
+## The ask policy on autonomy auto: what it guards, and its limits
+
+On autonomy auto a build's installs and network calls run unasked; deletes
+of files that were there before the build, writes outside its folder (and
+into its `.claude` and `.git` folders), pushes, uploads and anything the
+policy cannot read still ask. The policy is shared with Claude builds
+(`internal/adapter/claude/askpolicy.go`).
+
+**It guards against accidents, not against a steered agent.** "Uploads
+always ask" stops an agent sending this Mac's files by mistake (`curl -d`,
+`-F`, `-T`, `--json`, `-H @file`, `wget --post-*`). It does not stop an agent
+that means to: a GET's query string, a path, a header or a DNS name can all
+carry data, and those are plain network calls.
+
+Known limits (2026-12-07 security review of rein#128):
+
+- **Installs run the project's lifecycle scripts.** `npm install`, `pnpm i`,
+  `yarn` and the rest are installs, unasked on auto, and run whatever
+  `package.json` (or its dependencies) says to run on install, which the
+  agent can edit first. Package runners (`npx`, `pnpx`, `bunx`, `npm exec`,
+  `yarn dlx`, `pnpm dlx`) run any command and always ask.
+- **Build and test scripts are the agent's own.** `npm test`, `make test`
+  and `go test` run free, and the agent can edit what they run. The policy
+  reads commands, not the scripts behind them.
+- **Each command is read on its own.** `mv x tmp && rm tmp` deletes a file
+  that was there before the build without a delete ask: the move is inside
+  the folder and the remove is of a file the build made.
