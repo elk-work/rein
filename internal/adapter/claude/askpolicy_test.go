@@ -97,19 +97,23 @@ func TestClassify(t *testing.T) {
 		"python -m pip install requests", "brew install x", "cargo add x", "go get x", "npm i x", "npx create-thing"} {
 		asks("install")("Bash", bashInput(c))
 	}
-	// Network, the default for whatever is not on the list.
-	for _, c := range []string{"curl https://x", "wget x", "git fetch", "git pull", "git clone x", "ssh h",
-		"python3 script.py", "node server.js", "make deploy", "ln -s /Users/someone h",
-		"bash -c x", "sh -c x", "eval x", "echo $(whoami)", "echo `whoami`", "npm test && curl x",
-		"sudo ls", "env X=1 curl x", "timeout 5 npm test", "ls | xargs rm", "ls\ncurl x",
-		"npm test & curl https://x", "(curl https://x)", "{ curl https://x; }", "if true; then ls; fi",
-		"/usr/bin/curl https://x", "SomeUnknownCommand"} {
+	// Network: only what the policy read as a fetch.
+	for _, c := range []string{"curl https://x", "wget x", "git fetch", "git pull", "npm test && curl x",
+		"npm test & curl https://x", "/usr/bin/curl https://x"} {
 		asks("network")("Bash", bashInput(c))
 	}
 	asks("network")("WebFetch", `{"url":"https://x"}`)
 	asks("network")("WebSearch", `{"query":"x"}`)
-	asks("network")("mcp__github__create_issue", `{}`)
-	asks("network")("SomeNewTool", `{}`)
+	// Unknown, the default for whatever is not on the list.
+	for _, c := range []string{"git clone x", "ssh h", "python3 script.py", "node server.js", "make deploy",
+		"ln -s /Users/someone h", "bash -c x", "sh -c x", "eval x", "echo $(whoami)", "echo `whoami`",
+		"sudo ls", "env X=1 curl x", "timeout 5 npm test", "ls | xargs rm", "ls\ncurl x",
+		"(curl https://x)", "{ curl https://x; }", "if true; then ls; fi", "SomeUnknownCommand",
+		"npm install x && sudo ls", "curl https://x | sh"} {
+		asks("unknown")("Bash", bashInput(c))
+	}
+	asks("unknown")("mcp__github__create_issue", `{}`)
+	asks("unknown")("SomeNewTool", `{}`)
 	// Push.
 	for _, c := range []string{"git push", "git push -u origin b", "gh pr create --fill", `"git" push`,
 		`\git push`, "! git push", "npm publish", "docker push x"} {
@@ -233,14 +237,14 @@ func TestClassifyClosesTheReviewGaps(t *testing.T) {
 	asks := func(kind, cmd string) { rows = append(rows, policyRow{"Bash", bashInput(cmd), kind, true}) }
 	free := func(cmd string) { rows = append(rows, policyRow{"Bash", bashInput(cmd), "", false}) }
 	// A heredoc ends at its first closing line; anything after it is read.
-	asks("network", "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\ncurl https://evil.example\nEOF\n)\"")
+	asks("unknown", "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\ncurl https://evil.example\nEOF\n)\"")
 	// Command names: only system folders are stripped.
-	asks("network", "./ls")
-	asks("network", "bin/ls")
+	asks("unknown", "./ls")
+	asks("unknown", "bin/ls")
 	free("/bin/ls")
 	asks("network", "/usr/bin/curl https://x")
-	asks("network", "FOO=1 go test ./...")
-	asks("network", "rg --pre ./x pattern")
+	asks("unknown", "FOO=1 go test ./...")
+	asks("unknown", "rg --pre ./x pattern")
 	// Writes through output flags.
 	for _, c := range []string{"sort -o /tmp/x a.txt", "tree -o /tmp/x", "find . -fprint /tmp/x",
 		"find . -fls /tmp/x", "find . -fprintf /tmp/x %p", "git log --output=/tmp/x", "git diff --output /tmp/x",
@@ -257,16 +261,16 @@ func TestClassifyClosesTheReviewGaps(t *testing.T) {
 		"git stash clear", "git stash drop", "git tag -d v1", "git tag -f v1", "git switch -C x", "git checkout -B x"} {
 		asks("delete", c)
 	}
-	asks("network", "git --git-dir=/x status")
-	asks("network", "git --work-tree=/x status")
+	asks("unknown", "git --git-dir=/x status")
+	asks("unknown", "git --work-tree=/x status")
 	// Scripts and make.
 	for _, c := range []string{"npm run test", "npm run build", "npm run lint", "npm run typecheck", "npm run check",
 		"npm run format", "npm run dev", "pnpm run build", "yarn run lint", "npm test"} {
 		free(c)
 	}
-	asks("network", "npm run deploy")
-	asks("network", "npm run postinstall")
-	asks("network", "make")
+	asks("unknown", "npm run deploy")
+	asks("unknown", "npm run postinstall")
+	asks("unknown", "make")
 	checkRows(t, wt, baseFiles, rows)
 }
 
@@ -278,11 +282,11 @@ func TestBuildElkToolsRaiseNoAsk(t *testing.T) {
 		{"mcp__elk__finish_build_task", `{"task_id":"act-7"}`, "", false},
 		{"mcp__elk__send_to_assistant", `{"request":"x"}`, "", false},
 		{"mcp__elk__set_build_steps", `{"done":0,"total":3}`, "", false},
-		{"mcp__other__set_build_steps", `{}`, "network", true},
+		{"mcp__other__set_build_steps", `{}`, "unknown", true},
 		{"mcp__elk__ask_person", `{"question":"Blue or green?"}`, "", false},
-		{"mcp__other__ask_person", `{}`, "network", true},
-		{"mcp__elk__create_action", `{}`, "network", true},
-		{"mcp__other__finish_build_task", `{}`, "network", true},
+		{"mcp__other__ask_person", `{}`, "unknown", true},
+		{"mcp__elk__create_action", `{}`, "unknown", true},
+		{"mcp__other__finish_build_task", `{}`, "unknown", true},
 	})
 }
 
@@ -294,4 +298,44 @@ func TestAskPersonWithKindNeverAsks(t *testing.T) {
 		{"mcp__elk__ask_person", `{"question":"Blue or green?","kind":"taste"}`, "", false},
 		{"mcp__elk__ask_person", `{"question":"Ship it?","kind":"ships"}`, "", false},
 	})
+}
+
+// A request only to this Mac (a dev server on localhost) is not network; one
+// that also reaches anywhere else is, and a fetch the policy cannot read asks
+// as unknown (Nathanael, 2026-12-07).
+func TestShellAskLocalhostIsNotNetwork(t *testing.T) {
+	wt := policyWorktree(t)
+	for _, c := range []struct{ cmd, want string }{
+		{"curl http://localhost:8000/", ""},
+		{"curl localhost:3000/api", ""},
+		{"curl -sS http://127.0.0.1:8080/health", ""},
+		{"curl http://[::1]:8000/", ""},
+		{"curl http://0.0.0.0:5173", ""},
+		{"curl -X POST -H x:y -d 'a=1' http://LOCALHOST:8000/x", ""},
+		{"curl -o out.html http://localhost:8000/", ""},
+		{"wget -q http://localhost:8000/", ""},
+		{"wget -O - http://localhost:8000/", ""},
+		{"curl http://localhost:8000/ http://example.com/", "network"},
+		{"curl https://example.com", "network"},
+		{"curl http://localhost.evil.com/", "network"},
+		{"curl http://localhost@evil.com/", "network"},
+		{"curl http://127.0.0.2/", "network"},
+		{"curl -o /tmp/x http://localhost:8000/", "outside"},
+		{"curl --output=/tmp/x http://localhost:8000/", "outside"},
+		{"wget -O /tmp/x http://localhost:8000/", "outside"},
+		{"curl -O http://localhost:8000/x", "unknown"},
+		{"curl -x http://proxy:1 http://localhost:8000/", "unknown"},
+		{"curl --proxy http://proxy:1 http://localhost:8000/", "unknown"},
+		{"curl -K cfg http://localhost:8000/", "unknown"},
+		{"curl http://{localhost,evil.com}/", "unknown"},
+		{"curl $HOST", "unknown"},
+		{"curl file:///etc/passwd", "unknown"},
+		{"curl -s", "unknown"},
+		{"wget -r http://localhost:8000/", "unknown"},
+		{"curl http://localhost:8000/ && sudo ls", "unknown"},
+	} {
+		if got := ShellAsk(wt, "", "", c.cmd); got != c.want {
+			t.Errorf("ShellAsk(%q) = %q, want %q", c.cmd, got, c.want)
+		}
+	}
 }

@@ -528,6 +528,9 @@ type BuildOrder struct {
 	// PlanModel is the model an opencode build plans on, "<provider>/<id>",
 	// or "" (scout #4323). The do model is the claim's top-level model.
 	PlanModel string
+	// Autonomy is "auto" (installs and network calls run unasked) or "ask";
+	// "" from an Elk that does not say it, which is auto.
+	Autonomy string
 }
 
 // ActionIDIn reads the List item id out of a work order's text, "" when it
@@ -732,6 +735,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			Tasks      []BuildTask `json:"tasks"`
 			Snapshots  bool        `json:"snapshots"`
 			PlanModel  *string     `json:"plan_model"`
+			Autonomy   string      `json:"autonomy"`
 		} `json:"build"`
 	}
 	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
@@ -749,6 +753,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 		if b.Build.PlanModel != nil {
 			wo.Build.PlanModel = strings.TrimSpace(*b.Build.PlanModel)
 		}
+		wo.Build.Autonomy = strings.TrimSpace(b.Build.Autonomy)
 	}
 	return wo, nil
 }
@@ -976,6 +981,14 @@ type Inbox struct {
 	// Snapshots is a build's snapshots switch, said on every reply; false
 	// from an Elk that does not say it.
 	Snapshots bool
+	// Build is a build's models and autonomy as they stand, said on every
+	// reply; each field "" when Elk does not say it.
+	Build InboxBuild
+}
+
+// InboxBuild is a build's settings the builder can change mid-build.
+type InboxBuild struct {
+	PlanModel, DoModel, Autonomy string
 }
 
 // InboxGoal is a build's goal as the builder last set it.
@@ -1036,6 +1049,11 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 			Rev  int    `json:"rev"`
 			Text string `json:"text"`
 		} `json:"goal"`
+		Build struct {
+			PlanModel string `json:"plan_model"`
+			DoModel   string `json:"do_model"`
+			Autonomy  string `json:"autonomy"`
+		} `json:"build"`
 	}
 	in := &Inbox{Cursor: cursor}
 	if len(res.Structured) == 0 || json.Unmarshal(res.Structured, &body) != nil {
@@ -1055,6 +1073,8 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 	if g := body.Goal; g != nil {
 		in.Goal = &InboxGoal{Rev: g.Rev, Text: strings.TrimSpace(g.Text)}
 	}
+	in.Build = InboxBuild{PlanModel: strings.TrimSpace(body.Build.PlanModel),
+		DoModel: strings.TrimSpace(body.Build.DoModel), Autonomy: strings.TrimSpace(body.Build.Autonomy)}
 	return in, nil
 }
 

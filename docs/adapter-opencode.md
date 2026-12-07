@@ -51,6 +51,16 @@ Launch: `opencode acp`, env below, cwd = worktree.
 - Trap: the `model` config option keeps reporting the default `model` in
   either mode, and no update names the model a turn used. Rein reports the
   model from the mode it set, not from OpenCode's events.
+- **Switching the model mid-session works** (2026-12-07, `model-switch`):
+  `session/set_config_option {configId: "model"}` between prompts, and the
+  next prompt runs on it, read from the session store. The set model then
+  wins over `agent.build.model` for build turns. **A loaded session keeps the
+  model it last ran on**, not the config's default: `session/load` reports
+  it as the `model` option's `currentValue`, so the adapter sets the do model
+  before a build prompt whenever OpenCode has another. A switch the builder
+  makes in Elk (run_inbox's `build.do_model`) restarts the session between
+  turns on a config that names the new model, with its output limit and its
+  provider's key, then loads it and sets the model.
 - Set an output limit per model:
   `provider.openrouter.models.<id>.limit.output`. Without it OpenCode asks
   for the model's whole allowance (65,536 and 131,072 tokens here), and
@@ -98,7 +108,40 @@ Launch: `opencode acp`, env below, cwd = worktree.
 - `Timeouts.Idle`: a turn with no event from OpenCode for that long, with no
   ask open, is cancelled and the session ends timed out, as a Claude build's.
 - A message sent mid-turn waits and runs as the next turn (steer `no`).
-- Goals are not available: OpenCode has no goal mode.
+- The plan step's message says building starts automatically after it, and
+  not to ask questions or mention modes or agents: OpenCode's own plan-mode
+  text tells the agent to discuss the plan with the user and to ask them to
+  switch agents before building.
+- A shell ask whose command OpenCode does not show, a fetch, or any other
+  tool asks as `unknown`, `network` and `unknown`; only what the ask policy
+  reads as an install or a network call can run unasked on autonomy auto.
+
+## Goals: OpenCode's own `/goal` (2026-12-07)
+
+OpenCode 2.4.5 offers `goal` in `available_commands_update` ("keep working
+until an objective is met [pause|resume|clear]"). Probed against the real
+binary (`goal`, `goal-stop-load`):
+
+- `/goal <objective>` as a `session/prompt` answers `end_turn` at once, with
+  no usage, and starts the work **in the background**: none of it streams to
+  the client, and with no prompt open a shell ask hung until the process was
+  killed. So the adapter sends `/goal <objective>` and at once a plain
+  prompt ("Work toward the goal."), and the goal's work runs under that
+  prompt, streamed, asks included. The first step's own asks arrive with no
+  command (`rawInput` absent), so they reach the person as `unknown`.
+- When the agent stops, a reviewer checks the conversation against the
+  objective; if it is not met, OpenCode adds "Continue working toward the
+  active goal" and the agent carries on, **inside the same prompt**, which
+  returns only when the goal is met or the agent stops. The reviewer's notes
+  never reach the client, so an OpenCode goal raises no goal checks: the run
+  loop's two-hour cap and Stop bound it, never the 25-check cap.
+- Bare `/goal` says where the goal stands, as JSON-RPC error `-32603`:
+  `Goal achieved: …` (met), `Goal active: …` or `Goal paused: …` (open), or
+  the usage line alone (no goal). The adapter asks after every turn while a
+  goal is set.
+- `session/cancel` pauses the goal (`Goal paused`); nothing carried on in
+  the next 25 seconds. `session/load` of a session with a paused goal starts
+  nothing. `/goal clear` clears it.
 
 ## Events
 
@@ -111,7 +154,7 @@ All on `session/update`, by `sessionUpdate`:
 | `tool_call`, `tool_call_update` | title, kind (`execute`, ...), `rawInput` (`command`, `workdir`), status, `rawOutput.metadata.exit` |
 | `usage_update` | `used`, `size` (context), `cost {amount, currency}`, cumulative for the session |
 | `config_option_update` | the current `mode` and `model` |
-| `session_info_update`, `available_commands_update` | session title, slash commands |
+| `session_info_update`, `available_commands_update` | session title, slash commands (`goal`, `review`, `compact`, ...) |
 | `user_message_chunk` | replayed history after `session/load` |
 
 No `plan` update appeared, even in plan mode. Turn end is the

@@ -2,6 +2,7 @@ package claude
 
 import (
 	"encoding/json"
+	"net/url"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -16,8 +17,9 @@ import (
 //
 // It fails closed. A short list of local commands that read, build or test
 // inside the worktree runs free; edits and writes inside it run free; every
-// other call asks, with the kind that fits best and `network` when none
-// does. Known gap: go and swift builds may fetch modules they have not
+// other call asks, with the kind that fits best and `unknown` when none
+// does. `network` and `install` are only what the policy positively read as
+// one (a build on autonomy auto lets those run unasked), never its default. Known gap: go and swift builds may fetch modules they have not
 // cached, which is network the policy lets through as a build. A shell command the policy cannot read (a nested shell, a
 // substitution, a group, a wrapper, a redirect to a file, more than one line)
 // asks.
@@ -26,6 +28,8 @@ import (
 const (
 	askInstall = "install"
 	askNetwork = "network"
+	// askUnknown is what the policy cannot read or place: it always asks.
+	askUnknown = "unknown"
 	askPush    = "push"
 	askDelete  = "delete"
 	askOutside = "outside"
@@ -82,6 +86,8 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 	switch {
 	case freeTools[tool] || buildElkTools[tool]:
 		return "", false, ""
+	case tool == "WebFetch" || tool == "WebSearch":
+		return askNetwork, true, ""
 	case fileTools[tool] != "":
 		var in map[string]any
 		_ = json.Unmarshal(input, &in)
@@ -102,7 +108,7 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 		}
 		return kind, true, after
 	}
-	return askNetwork, true, ""
+	return askUnknown, true, ""
 }
 
 // allowed applies an asked call's directory (from classify), now that the
@@ -188,7 +194,9 @@ func (p *askPolicy) inside(cwd, f string) (string, bool) {
 
 // Ask precedence when one command holds several: the kind a person most
 // needs to hear about wins.
-var askRank = map[string]int{askPush: 5, askDelete: 4, askOutside: 3, askInstall: 2, askNetwork: 1}
+// askUnknown outranks install and network, so `npm install && sudo x` still
+// asks on autonomy auto.
+var askRank = map[string]int{askPush: 6, askDelete: 5, askOutside: 4, askUnknown: 3, askInstall: 2, askNetwork: 1}
 
 // command applies the policy to a shell command, segment by segment (split on
 // &&, ||, ;, | and &). Any segment that asks makes the whole command ask. It
@@ -202,7 +210,7 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 		return "", cwd
 	}
 	if strings.ContainsAny(cmd, "`\n(){}") || strings.Contains(cmd, "$(") {
-		return askNetwork, cwd
+		return askUnknown, cwd
 	}
 	// A stream sent to another stream writes no file. `&>` (both streams
 	// to a file) is one write, read as `>`, before & splits the command.
@@ -298,8 +306,100 @@ var installCommands = map[string]map[string]bool{
 	"gem":   {"install": true},
 }
 
-var networkCommands = map[string]bool{
-	"curl": true, "wget": true, "ssh": true, "scp": true, "rsync": true, "nc": true, "ftp": true, "telnet": true,
+// fetcher is a command that only fetches a URL, with every flag a build
+// passes it listed. A flag not listed (a config file, a cookie jar, a proxy,
+// a recursive download) may write or reach somewhere the policy cannot
+// place, and asks. ssh, scp, rsync and the rest run commands or copy files
+// somewhere else, and always ask.
+type fetcher struct {
+	bare   string          // short flags that take no value, as letters (`-sSL`)
+	long   map[string]bool // long flags that take no value
+	value  map[string]bool // flags whose value is data, a header, a method or a time
+	out    map[string]bool // flags whose value is the file written
+	writes bool            // with no output flag, writes a file in its directory
+}
+
+func set(names ...string) map[string]bool {
+	m := map[string]bool{}
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+var fetchers = map[string]fetcher{
+	"curl": {bare: "sSfLiIvk",
+		long: set("--silent", "--show-error", "--fail", "--location", "--include", "--head", "--verbose",
+			"--insecure", "--compressed"),
+		value: set("-X", "--request", "-H", "--header", "-d", "--data", "--data-raw", "--data-binary",
+			"--data-urlencode", "--json", "-m", "--max-time", "--connect-timeout", "-w", "--write-out",
+			"-A", "--user-agent", "--retry", "-u", "--user", "-e", "--referer"),
+		out: set("-o", "--output")},
+	"wget": {bare: "q", long: set("--quiet"), value: set("-T", "--timeout", "-t", "--tries"),
+		out: set("-O", "--output-document"), writes: true},
+}
+
+// localHosts are this Mac: a request only to them is not network.
+var localHosts = set("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+// fetch is a fetcher's command: free when every URL is on this Mac, network
+// when one is not, and at least what its output file asks.
+func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
+	kind, urls, wrote := "", 0, false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		flag, val, inline := strings.Cut(a, "=")
+		switch {
+		case f.out[flag] || f.value[flag]:
+			if !inline {
+				if i+1 == len(args) {
+					return askUnknown
+				}
+				i++
+				val = args[i]
+			}
+			if f.out[flag] {
+				kind, wrote = rankier(kind, p.write(cwd, val)), true
+			}
+		case f.long[a]:
+		case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.Trim(a[1:], f.bare) == "":
+		case strings.HasPrefix(a, "-"):
+			return askUnknown
+		default:
+			host, ok := urlHost(a)
+			if !ok {
+				return askUnknown
+			}
+			urls++
+			if !localHosts[host] {
+				kind = rankier(kind, askNetwork)
+			}
+		}
+	}
+	if urls == 0 {
+		return askUnknown
+	}
+	if f.writes && !wrote {
+		kind = rankier(kind, p.write(cwd, "index.html"))
+	}
+	return kind
+}
+
+// urlHost is the host an http(s) URL names, as curl reads one with no
+// scheme. A URL it cannot read (a glob, a variable, another scheme) is not ok.
+func urlHost(raw string) (string, bool) {
+	raw, ok := unquote(raw)
+	if !ok || strings.ContainsAny(raw, "{}$`*") {
+		return "", false
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", false
+	}
+	return strings.ToLower(u.Hostname()), true
 }
 
 // unreadable are commands whose real work is another command, and the
@@ -400,7 +500,7 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 	// A leading VAR=value sets the command's environment, which can change
 	// what any command does (PATH, NODE_OPTIONS, GIT_DIR).
 	if strings.Contains(words[0], "=") {
-		return askNetwork
+		return askUnknown
 	}
 	name, args := commandName(words[0]), words[1:]
 	sub := ""
@@ -409,13 +509,13 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 	}
 	switch {
 	case unreadable[name]:
-		return askNetwork
+		return askUnknown
 	case readOnly[name]:
 		return ""
 	case name == "rg":
 		for _, a := range args {
 			if a == "--pre" || strings.HasPrefix(a, "--pre=") {
-				return askNetwork // runs a program on every file
+				return askUnknown // runs a program on every file
 			}
 		}
 		return ""
@@ -439,8 +539,8 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		return askInstall
 	case installCommands[name] != nil && installCommands[name][sub]:
 		return askInstall
-	case networkCommands[name]:
-		return askNetwork
+	case fetchers[name].bare != "":
+		return p.fetch(fetchers[name], args, *cwd)
 	case name == "cd":
 		return p.cd(args, cwd)
 	case name == "git":
@@ -454,7 +554,7 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		if sub == "pr" && len(args) > 1 && args[1] == "create" {
 			return askPush
 		}
-		return askNetwork
+		return askUnknown
 	case name == "docker" && sub == "push":
 		return askPush
 	case (name == "npm" || name == "pnpm" || name == "yarn" || name == "bun") && sub == "publish":
@@ -499,12 +599,12 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 				continue
 			}
 			if !freeTargets[a] {
-				return askNetwork
+				return askUnknown
 			}
 			targets++
 		}
 		if targets == 0 {
-			return askNetwork
+			return askUnknown
 		}
 		return ""
 	case name == "find":
@@ -513,7 +613,7 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 			case "-delete":
 				return askDelete
 			case "-exec", "-execdir", "-ok", "-okdir":
-				return askNetwork
+				return askUnknown
 			}
 		}
 		if out, ok := flagValue(args, "-fprint", "-fprint0", "-fls", "-fprintf"); ok {
@@ -532,7 +632,7 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 	case name == "rm" || name == "rmdir" || name == "unlink" || name == "truncate":
 		return p.remove(args, *cwd)
 	}
-	return askNetwork
+	return askUnknown
 }
 
 // cd moves the shell, asking when it leaves the worktree.
@@ -606,7 +706,7 @@ func classifyGit(args []string) string {
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		if args[0] == "-C" || args[0] == "-c" || strings.HasPrefix(args[0], "--git-dir") ||
 			strings.HasPrefix(args[0], "--work-tree") {
-			return askNetwork
+			return askUnknown
 		}
 		args = args[1:]
 	}
@@ -660,10 +760,12 @@ func classifyGit(args []string) string {
 		return ""
 	case "push":
 		return askPush
+	case "fetch", "pull", "ls-remote":
+		return askNetwork
 	case "clean", "rm", "restore":
 		return askDelete
 	}
-	return askNetwork
+	return askUnknown
 }
 
 // stripQuotedHeredocs replaces each `$(cat <<'TAG'` … `TAG` `)` with a plain

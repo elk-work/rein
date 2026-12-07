@@ -43,6 +43,9 @@ type buildElk struct {
 	// snapshots is the builder's snapshots switch, on the claim and on every
 	// run_inbox reply, as Elk says it.
 	snapshots bool
+	// autonomy is the build's on the claim: "ask" unless a test sets it, so
+	// the ask tests' installs still reach the builder.
+	autonomy string
 }
 
 func (b *buildElk) setSnapshots(on bool) {
@@ -77,18 +80,18 @@ func (b *buildElk) push(reply map[string]any) {
 }
 
 func (h *harness) buildElk(sessionID any) *buildElk {
-	b := &buildElk{}
+	b := &buildElk{autonomy: "ask"}
 	var once sync.Once
 	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
 		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
 		once.Do(func() {
 			b.mu.Lock()
-			snapshots := b.snapshots
+			snapshots, autonomy := b.snapshots, b.autonomy
 			b.mu.Unlock()
 			reply = elktest.Reply{Text: order("run-1"), Structured: map[string]any{
 				"run_id": "run-1",
 				"build": map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID,
-					"snapshots": snapshots},
+					"snapshots": snapshots, "autonomy": autonomy},
 			}}
 		})
 		return reply
@@ -1540,5 +1543,47 @@ func TestAskPersonWithoutKindSendsNoNeeds(t *testing.T) {
 		if _, ok := c.Args["needs"]; ok {
 			t.Errorf("a %s report carried needs %v", c.Arg("kind"), c.Args["needs"])
 		}
+	}
+}
+
+// On autonomy auto an install or a network call is allowed at once and never
+// reaches the builder; a delete still asks. An inbox that says "ask" puts the
+// next install to the builder again, mid-build.
+func TestAutonomyAutoAllowsInstallsAndNetwork(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	b.autonomy = ""
+	ask := func(id, kind string) adapter.Event {
+		return adapter.Event{Kind: adapter.EventPermissionRequest, Permission: &adapter.PermissionRequest{
+			ID: id, Tool: "Bash", Kind: kind, Summary: kind + " " + id}}
+	}
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{ask("p1", "install")} }
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the install allowed", func() bool { return len(s.Responses()) == 1 })
+	_ = s.Emit(ask("p2", "network"))
+	waitFor(t, "the network call allowed", func() bool { return len(s.Responses()) == 2 })
+	for i, r := range s.Responses() {
+		if !r.Allow || r.ID != fmt.Sprintf("p%d", i+1) {
+			t.Errorf("response %d = %+v, want allowed", i, r)
+		}
+	}
+	_ = s.Emit(ask("p3", "delete"))
+	waitFor(t, "the delete asked", func() bool { return len(h.reports("ask")) == 1 })
+	if got := h.reports("ask"); got[0] != "delete p3" {
+		t.Errorf("asks = %q, want only the delete", got)
+	}
+	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "deny"}})
+	waitFor(t, "the delete answered", func() bool { return len(s.Responses()) == 3 })
+
+	b.push(map[string]any{"build": map[string]any{"autonomy": "ask"}})
+	waitFor(t, "the build record to say ask", func() bool {
+		blob, _ := os.ReadFile(filepath.Join(h.state(), "builds", "run-1.json"))
+		return strings.Contains(string(blob), `"autonomy": "ask"`)
+	})
+	_ = s.Emit(ask("p4", "install"))
+	waitFor(t, "the install asked", func() bool { return len(h.reports("ask")) == 2 })
+	if n := len(s.Responses()); n != 3 {
+		t.Errorf("responses = %d, want the install left to the builder", n)
 	}
 }

@@ -7,7 +7,7 @@
 // scenario: { "cwd": "<scratch git repo>", "config": {<opencode config>},
 //   "steps": [ {"prompt": "..."}, {"prompt": "...", "cancelAfterMs": 4000},
 //              {"mode": "plan"}, {"restart": true}, {"load": true},
-//              {"permission": "allow"|"reject"} ] }
+//              {"permission": "allow"|"reject"}, {"waitMs": 60000} ] }
 //
 // The key comes from Keychain (service elk-probe, account OPENROUTER_API_KEY)
 // and is replaced by <KEY> in every recorded line. The config home is a fresh
@@ -75,6 +75,7 @@ for (const step of sc.steps ?? []) {
   // OpenCode 2 takes mode and model as ACP config options, not set_mode/set_model.
   if (step.mode) await call("session/set_config_option", { sessionId, configId: "mode", value: step.mode });
   if (step.model) await call("session/set_config_option", { sessionId, configId: "model", value: step.model });
+  if (step.waitMs) await new Promise((r) => setTimeout(r, step.waitMs));
   if (step.restart) { child.kill("SIGTERM"); await new Promise((r) => setTimeout(r, 1500)); start(); await init(); }
   if (step.load) await call("session/load", { sessionId, cwd: sc.cwd, mcpServers: [] });
   if (step.prompt) {

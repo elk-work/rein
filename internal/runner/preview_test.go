@@ -127,7 +127,7 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 }
 
 func TestBuildRulesAskForCommitsAndPreview(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "")
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "")
 	for _, want := range []string{
 		"When there is something to see, keep the app's dev server running in the background from this folder, " +
 			"on localhost, and say so; the builder sees it in Preview.",
@@ -144,7 +144,7 @@ func TestBuildRulesAskForCommitsAndPreview(t *testing.T) {
 }
 
 func TestBuildSystemPromptNamesTools(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "")
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "")
 	for _, want := range []string{
 		"If something they ask belongs elsewhere, say so, then call send_to_assistant with one or two sentences and carry on here.",
 		"call finish_build_task",
