@@ -10,6 +10,7 @@ package opencode
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/secretenv"
 )
@@ -261,7 +263,11 @@ func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string, wrap func([]s
 	}
 	argv := []string{bin, "acp"}
 	sandboxed, why := false, ""
-	if w, caches, err := wrap(argv); err != nil {
+	if w, caches, err := wrap(argv); errors.Is(err, sandbox.ErrSymlinkRoot) {
+		// A linked worktree or root: no profile can hold it, and OpenCode
+		// does not run unsandboxed in its place.
+		return nil, fmt.Errorf("opencode: %w", err)
+	} else if err != nil {
 		why = err.Error()
 	} else if w != nil {
 		argv, env, sandboxed = w, mergeEnv(env, caches), true

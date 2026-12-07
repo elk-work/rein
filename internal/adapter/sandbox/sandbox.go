@@ -7,6 +7,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -52,6 +53,9 @@ func CacheEnv(cache string) map[string]string {
 // are resolved through symlinks (/tmp, /var); a path not there yet is taken
 // as given, resolved as far as it exists.
 func Profile(ctx context.Context, wt string, allow, deny []string) (string, error) {
+	if err := notLink(wt); err != nil {
+		return "", err
+	}
 	work, err := filepath.EvalSymlinks(wt)
 	if err != nil {
 		return "", err
@@ -83,10 +87,23 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 		return nil
 	}
 	temps := []string{"/private/tmp", os.TempDir()}
-	for _, p := range append(append(append([]string{work}, git...), temps...), allow...) {
+	roots := append(append([]string{work}, git...), allow...)
+	for _, p := range append(roots, temps...) {
 		if err := rule("allow", p); err != nil {
 			return "", err
 		}
+	}
+	// Each root itself stays put: what is under it is writable, but the root
+	// cannot be moved, removed or swapped for a link that the next profile
+	// would resolve through (the re-check of rein#129).
+	for _, p := range roots {
+		if strings.HasSuffix(p, "*") {
+			continue
+		}
+		if err := notLink(p); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "(deny file-write* (literal %s))\n", strconv.Quote(resolve(p)))
 	}
 	// The per-user temp and cache dirs, whatever TMPDIR says; the devices
 	// a shell and node open for writing.
@@ -107,6 +124,20 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 	// Finder, System Events) into doing what it may not.
 	b.WriteString("(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))\n")
 	return b.String(), nil
+}
+
+// ErrSymlinkRoot is a write root that is a symbolic link: the profile would
+// allow wherever it points, so no profile is written. A build in a linked
+// worktree does not start.
+var ErrSymlinkRoot = errors.New("sandbox: a write root is a symbolic link")
+
+// notLink fails when path itself is a symbolic link; a path not there yet,
+// or one below a link (/tmp, /var), passes.
+func notLink(path string) error {
+	if fi, err := os.Lstat(filepath.Clean(path)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s", ErrSymlinkRoot, path)
+	}
+	return nil
 }
 
 // Wrap is argv run under profile, once a trial run shows sandbox-exec is

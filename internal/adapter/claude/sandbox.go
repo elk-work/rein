@@ -37,7 +37,12 @@ func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string,
 		dirs = append(dirs, r)
 	}
 	for _, d := range dirs {
-		allow = append(allow, filepath.Join(home, ".claude", "projects", nonAlnum.ReplaceAllString(d, "-")))
+		// Made here: the profile pins each root, so the session cannot.
+		dir := filepath.Join(home, ".claude", "projects", nonAlnum.ReplaceAllString(d, "-"))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, nil, err
+		}
+		allow = append(allow, dir)
 	}
 	profile, err := sandbox.Profile(ctx, worktree, allow, nil)
 	if err != nil {

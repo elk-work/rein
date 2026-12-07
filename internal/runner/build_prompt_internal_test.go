@@ -190,7 +190,7 @@ func TestAskSentence(t *testing.T) {
 	askDescribeURL = srv.URL
 	redact := func(s string) string { return strings.ReplaceAll(s, "SECRET", "[redacted]") }
 	cmd := "cd /w && (nohup python3 -m http.server 8080 > /w/server.log 2>&1 &) ; curl -s -H 'x: SECRET' http://127.0.0.1:8080/"
-	run := &adapter.PermissionRequest{Kind: "unknown", Tool: "execute", Summary: cmd}
+	run := &adapter.PermissionRequest{Kind: "network", Tool: "execute", Summary: cmd}
 
 	// OpenCode: the model's sentence, then the command under it.
 	got := askSentence(t.Context(), run, "k-test", "A bakery site", redact)
@@ -202,10 +202,10 @@ func TestAskSentence(t *testing.T) {
 	}
 	// A reply that is not plain, a failure, or no key: the sentence by kind.
 	reply.Store("Runs `python3 -m http.server` in /w")
-	if got := askSentence(t.Context(), run, "k-test", "A bakery site", redact); got != "Run a command in this project." {
+	if got := askSentence(t.Context(), run, "k-test", "A bakery site", redact); got != "Look something up on the internet." {
 		t.Errorf("an unplain reply gave %q", got)
 	}
-	if got := askSentence(t.Context(), run, "wrong", "A bakery site", redact); got != "Run a command in this project." {
+	if got := askSentence(t.Context(), run, "wrong", "A bakery site", redact); got != "Look something up on the internet." {
 		t.Errorf("a refused call gave %q", got)
 	}
 	n := asked.Load()
@@ -216,7 +216,7 @@ func TestAskSentence(t *testing.T) {
 		t.Error("asked the model with no key")
 	}
 	// Claude Code: its own description, and no model call.
-	claude := &adapter.PermissionRequest{Kind: "unknown", Tool: "Bash", Summary: cmd, Plain: "start the preview and check the page loads"}
+	claude := &adapter.PermissionRequest{Kind: "install", Tool: "Bash", Summary: cmd, Plain: "start the preview and check the page loads"}
 	if got := askSentence(t.Context(), claude, "k-test", "x", redact); got != "Start the preview and check the page loads." {
 		t.Errorf("description gave %q", got)
 	}
@@ -226,15 +226,19 @@ func TestAskSentence(t *testing.T) {
 	// What leaves this Mac or the project, or deletes: the sentence by kind,
 	// never the agent's or the model's, and the command on the card itself.
 	n = asked.Load()
+	long := strings.Repeat("x", 300)
 	for kind, want := range map[string]string{"push": "Sends your work to GitHub.", "upload": "Sends files from this Mac to the internet.",
-		"outside": "Changes something outside this project.", "delete": "Deletes files that were here before this build."} {
-		p := &adapter.PermissionRequest{Kind: kind, Tool: "Bash", Summary: "git push origin main", Plain: "Save your progress"}
+		"outside": "Changes something outside this project.", "delete": "Deletes files that were here before this build.",
+		"unknown": "Run a command in this project."} {
+		p := &adapter.PermissionRequest{Kind: kind, Tool: "Bash", Summary: "git push origin main", Plain: "Save your progress",
+			Input: json.RawMessage(`{"command":"git add -A &&\ngit push origin main # ` + long + `"}`)}
 		got := askSentence(t.Context(), p, "k-test", "x", redact)
 		if got != want {
 			t.Errorf("%s: sentence %q, want %q", kind, got, want)
 		}
-		if body := askBody(got, p); body != want+"\ngit push origin main" {
-			t.Errorf("%s: body %q, want the command on the card", kind, body)
+		// The whole command on the card: no first-line or 200-character cut.
+		if body := askBody(got, p); body != want+"\ngit add -A && ⏎ git push origin main # "+long {
+			t.Errorf("%s: body %q, want the whole command on the card", kind, body)
 		}
 	}
 	if asked.Load() != n {
@@ -246,7 +250,7 @@ func TestAskSentence(t *testing.T) {
 	askDescribeURL = slow.URL
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if got := askSentence(ctx, run, "k-test", "x", redact); got != "Run a command in this project." {
+	if got := askSentence(ctx, run, "k-test", "x", redact); got != "Look something up on the internet." {
 		t.Errorf("a slow model gave %q", got)
 	}
 }

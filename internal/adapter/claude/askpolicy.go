@@ -118,9 +118,6 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 		_ = json.Unmarshal(input, &in)
 		kind, after := p.command(in.Command)
 		p.sends = p.sends || mayLeave(in.Command)
-		if kind == "" && p.sends {
-			kind = askUpload // a free command that ships something by name (indirect)
-		}
 		if kind == "" {
 			p.cwd = after
 			return "", false, ""
@@ -1022,6 +1019,7 @@ var sendFlags = set("-d", "--data", "--data-binary", "--data-raw", "--data-urlen
 // node -e) or a plainly named script that sends data is not seen, an
 // accepted limit (Nathanael wants autopilot).
 func mayLeave(cmd string) bool {
+	cmd = proseless(cmd)
 	if indirect(cmd) {
 		return true
 	}
@@ -1065,8 +1063,13 @@ var loopback = set("localhost", "127.0.0.1", "::1", "0.0.0.0")
 // leaveWords never count as local: `git push origin` names no host.
 func localOnly(cmd string) bool {
 	hosts := 0
-	for _, w := range shellWords(cmd) {
+	words := shellWords(cmd)
+	for i, w := range words {
 		var host string
+		prev := ""
+		if i > 0 {
+			prev = words[i-1]
+		}
 		switch {
 		case strings.Contains(w, "://"):
 			u, err := url.Parse(w)
@@ -1074,19 +1077,21 @@ func localOnly(cmd string) bool {
 				return false
 			}
 			host = u.Hostname()
-		case strings.HasPrefix(w, "-") || !strings.Contains(w, ":"):
+		case strings.HasPrefix(w, "-"):
 			continue
-		default:
+		case hostPort.MatchString(w):
 			// host:port[/path] or [::1]:port, as curl takes it; a header
 			// (Accept:json) has no port.
-			m := hostPort.FindStringSubmatch(w)
-			if m == nil {
-				continue
-			}
-			host = strings.Trim(m[1], "[]")
+			host = strings.Trim(hostPort.FindStringSubmatch(w)[1], "[]")
 			if i := strings.LastIndexByte(host, '@'); i >= 0 {
 				host = host[i+1:]
 			}
+		case strings.Contains(w, ".") && !strings.HasPrefix(w, "@") && !hostValueFlags[prev]:
+			// A host with no scheme or port (evil.example/x): curl takes it.
+			// A file sent with @, a header and an output file are not hosts.
+			host, _, _ = strings.Cut(w, "/")
+		default:
+			continue
 		}
 		if !loopback[strings.ToLower(host)] {
 			return false
@@ -1095,6 +1100,9 @@ func localOnly(cmd string) bool {
 	}
 	return hosts > 0
 }
+
+// hostValueFlags take a value that is not a host: a header, an output file.
+var hostValueFlags = set("-H", "--header", "-o", "--output", "-O", "--output-document")
 
 // leaveName is a script, target or file name that says it ships something.
 var leaveName = regexp.MustCompile(`(?i)deploy|publish|release|ship|push|upload|sync|prod`)
@@ -1131,8 +1139,16 @@ func indirect(cmd string) bool {
 			return ""
 		}
 		switch b := path.Base(w); {
-		case (b == "npm" || b == "pnpm" || b == "yarn" || b == "bun") && i+1 < len(words) && words[i+1] == "run":
-			if leaveName.MatchString(next(i + 2)) {
+		case b == "npm" || b == "pnpm" || b == "yarn" || b == "bun":
+			// `npm run x`, `npm run-script x`; yarn, pnpm and bun also run a
+			// script by its bare name (`yarn deploy`).
+			name := next(i + 1)
+			if name == "run" || name == "run-script" {
+				name = next(i + 2)
+			} else if b == "npm" {
+				name = ""
+			}
+			if leaveName.MatchString(name) {
 				return true
 			}
 		case b == "make" || b == "gmake":
@@ -1162,4 +1178,55 @@ func indirect(cmd string) bool {
 		}
 	}
 	return false
+}
+
+// messageFlag is a commit or tag message given on the command line: -m,
+// -am, --message, with its value.
+var messageFlag = regexp.MustCompile(`(^|\s)(-[A-Za-z]*m|--message)(=|\s+)("(?:[^"\\]|\\.)*"|'[^']*'|\S+)`)
+
+// heredocStart is a heredoc's opening, `<<TAG`, `<<-'TAG'`, `<< "TAG"`.
+var heredocStart = regexp.MustCompile(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?`)
+
+// proseless is a command line with its prose taken out for the word scans:
+// message flags' values and heredoc bodies, so "Add push notifications" in a
+// commit message is not a push. A value or body that runs a command ($(...)
+// or a backtick) stays.
+func proseless(cmd string) string {
+	runs := func(v string) bool { return strings.Contains(v, "$(") || strings.Contains(v, "`") }
+	cmd = messageFlag.ReplaceAllStringFunc(cmd, func(m string) string {
+		if runs(m) {
+			return m
+		}
+		lead := ""
+		if m != "" && (m[0] == ' ' || m[0] == '\t' || m[0] == '\n') {
+			lead = m[:1]
+		}
+		return lead + "MESSAGE"
+	})
+	for from := 0; ; {
+		loc := heredocStart.FindStringSubmatchIndex(cmd[from:])
+		if loc == nil {
+			return cmd
+		}
+		tag := cmd[from+loc[2] : from+loc[3]]
+		bodyAt := strings.IndexByte(cmd[from+loc[1]:], '\n')
+		if bodyAt < 0 {
+			return cmd
+		}
+		body := from + loc[1] + bodyAt + 1
+		end := strings.Index("\n"+cmd[body:], "\n"+tag+"\n")
+		if end < 0 {
+			if strings.HasSuffix("\n"+cmd[body:], "\n"+tag) {
+				end = len(cmd[body:]) - len(tag)
+			} else {
+				return cmd
+			}
+		}
+		if runs(cmd[body : body+end]) {
+			from = body + end
+			continue
+		}
+		cmd = cmd[:body] + cmd[body+end:]
+		from = body
+	}
 }

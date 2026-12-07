@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -49,7 +50,10 @@ func TestProfileWrites(t *testing.T) {
 
 	home, _ := os.UserHomeDir()
 	ctx := context.Background()
-	cache := filepath.Join(root, "caches") // Rein's own, as CacheDir is
+	cache := filepath.Join(root, "caches") // Rein's own, as CacheDir is, made first as the adapters do
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for k, v := range CacheEnv(cache) {
 		env = append(env, k+"="+v)
 	}
@@ -132,5 +136,75 @@ func TestProfileWrites(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(cache, "npm")); err != nil {
 			t.Errorf("npm did not use Rein's cache: %v", err)
 		}
+	}
+}
+
+// No write root can be moved, removed or swapped for a link the next profile
+// would resolve through; what is under it stays writable. A root that is a
+// link writes no profile.
+func TestRootsStayPut(t *testing.T) {
+	dir, err := os.MkdirTemp(".", ".sandbox-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, work, cache := filepath.Join(root, "main"), filepath.Join(root, "linked"), filepath.Join(root, "caches")
+	for _, args := range [][]string{{"init", "-q", main}, {"-C", main, "-c", "user.name=t", "-c", "user.email=t@x",
+		"commit", "-q", "--allow-empty", "-m", "i"}, {"-C", main, "worktree", "add", "-q", "-b", "b", work}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	profile, err := Profile(ctx, work, []string{cache}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git, _ := GitWritePaths(ctx, work)
+	elsewhere := filepath.Join(root, "elsewhere")
+	if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sh := func(script string) error {
+		argv, err := Wrap(ctx, profile, []string{"/bin/sh", "-c", script})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir = root
+		return cmd.Run()
+	}
+	for _, r := range append([]string{work, cache}, git...) {
+		if sh("touch "+r+"/child && rm "+r+"/child") != nil {
+			t.Errorf("%s: its children are not writable", r)
+		}
+		for _, script := range []string{"mv " + r + " " + r + ".moved", "rm -rf " + r + " && ln -s " + elsewhere + " " + r,
+			"ln -sfn " + elsewhere + " " + r + ".tmp && mv -f " + r + ".tmp " + r} {
+			_ = sh(script)
+			if fi, err := os.Lstat(r); err != nil || !fi.IsDir() {
+				t.Fatalf("%s: %q moved or relinked the root", r, script)
+			}
+		}
+	}
+	// A linked root, as a swapped one would be: no profile.
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Profile(ctx, work, []string{link}, nil); !errors.Is(err, ErrSymlinkRoot) {
+		t.Errorf("a linked cache root: %v, want ErrSymlinkRoot", err)
+	}
+	if err := os.Symlink(work, filepath.Join(root, "worklink")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Profile(ctx, filepath.Join(root, "worklink"), nil, nil); !errors.Is(err, ErrSymlinkRoot) {
+		t.Errorf("a linked worktree: %v, want ErrSymlinkRoot", err)
 	}
 }

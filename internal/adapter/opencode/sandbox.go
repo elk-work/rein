@@ -35,6 +35,10 @@ func (a *Adapter) sandboxWrap(ctx context.Context, spec adapter.RunSpec, root st
 		}
 		allow := []string{cache}
 		for _, d := range []string{"data", "state", "cache"} {
+			// Made here: the profile pins each root, so OpenCode cannot.
+			if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+				return nil, nil, err
+			}
 			allow = append(allow, filepath.Join(root, d))
 		}
 		profile, err := sandbox.Profile(ctx, spec.WorktreeDir, allow, nil)

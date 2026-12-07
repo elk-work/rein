@@ -29,19 +29,32 @@ var (
 const askDescribeTimeout = 3 * time.Second
 
 // shownKinds are the asks whose command the builder sees on the card itself,
-// under a sentence no agent wrote: what leaves this Mac or this project, or
-// deletes what was there (the security review of rein#129).
-var shownKinds = map[string]bool{"push": true, "upload": true, "outside": true, "delete": true}
+// whole, under a sentence no agent wrote: what leaves this Mac or this
+// project, deletes what was there, or cannot be read. Only install and
+// network carry the agent's or the model's sentence (the security reviews of
+// rein#129).
+var shownKinds = map[string]bool{"push": true, "upload": true, "outside": true, "delete": true, "unknown": true}
 
 // askBody is the ask as the builder reads it: the sentence, a blank line,
 // then the command, which the app puts under Details. For shownKinds there
 // is no blank line, so the app shows the command on the card.
 func askBody(sentence string, p *adapter.PermissionRequest) string {
-	sep := "\n\n"
 	if shownKinds[p.Kind] {
-		sep = "\n"
+		return sentence + "\n" + fullCommand(p)
 	}
-	return sentence + sep + orDefault(p.Summary, p.Tool)
+	return sentence + "\n\n" + orDefault(p.Summary, p.Tool)
+}
+
+// fullCommand is the call as a shell runs it, all of it on one line: the
+// input's command, never the one-line, 200-character summary, with each
+// newline shown as " ⏎ ".
+func fullCommand(p *adapter.PermissionRequest) string {
+	var in struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(p.Input, &in)
+	cmd := orDefault(in.Command, orDefault(p.Summary, p.Tool))
+	return strings.Join(strings.Split(strings.TrimSpace(strings.ReplaceAll(cmd, "\r\n", "\n")), "\n"), " ⏎ ")
 }
 
 // askSentence is the ask's plain sentence: for shownKinds always the one by

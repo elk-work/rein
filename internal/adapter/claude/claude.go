@@ -52,6 +52,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/power"
 )
 
@@ -492,9 +493,16 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if spec.Sandbox {
 		// Unavailable, or the profile does not start: as before, and the
 		// session says so (Sandboxed), so its asks go to the person.
-		if wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, argv); err == nil {
+		wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, argv)
+		switch {
+		case err == nil:
 			argv, env, s.sandboxed = wrapped, childEnv(env, caches), true
-		} else {
+		case errors.Is(err, sandbox.ErrSymlinkRoot):
+			// A linked worktree or root: no profile can hold it, and no
+			// session runs unsandboxed in its place.
+			s.cleanup()
+			return nil, fmt.Errorf("claude: %w", err)
+		default:
 			s.sandboxWhy = err.Error()
 		}
 	}

@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -101,5 +102,22 @@ func TestSandboxThatFailsFallsBack(t *testing.T) {
 	p := nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest).Permission
 	if p.Sandboxed || p.Unattended {
 		t.Errorf("ask = %+v, want neither sandboxed nor unattended", *p)
+	}
+}
+
+// A linked worktree is refused outright when the sandbox is asked for: no
+// profile can hold it, and the session does not run unsandboxed instead.
+func TestSandboxRefusesALinkedWorktree(t *testing.T) {
+	t.Setenv("REIN_HOME", t.TempDir())
+	real := policyWorktree(t)
+	link := filepath.Join(t.TempDir(), "wt")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	a := &Adapter{Binary: liveStub(t, ""), DisableWatchdog: true}
+	_, err := a.Start(t.Context(), adapter.RunSpec{WorktreeDir: link, Live: true, Sandbox: true, Prompt: "go",
+		PermissionMode: adapter.PermissionFull})
+	if !errors.Is(err, sandbox.ErrSymlinkRoot) {
+		t.Fatalf("Start = %v, want ErrSymlinkRoot", err)
 	}
 }
