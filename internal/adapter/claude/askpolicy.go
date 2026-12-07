@@ -146,12 +146,14 @@ func (p *askPolicy) write(cwd, f string) string {
 // guarded are the worktree's own files that decide what runs unasked:
 // Claude Code's settings, and git's records (hooks, config).
 func guarded(rel string) bool {
-	r := foldCase(rel)
+	// Case is folded on every system: a .GIT folder is the repository on a
+	// Mac, and asking for one elsewhere costs nothing.
+	r := strings.ToLower(rel)
 	return isClaudeSettings(rel) || r == ".git" || strings.HasPrefix(r, ".git/")
 }
 
 func isClaudeSettings(rel string) bool {
-	rel = foldCase(rel)
+	rel = strings.ToLower(rel)
 	return strings.HasPrefix(rel, ".claude/settings") && strings.HasSuffix(rel, ".json")
 }
 
@@ -468,7 +470,7 @@ func (p *askPolicy) fetchWrite(cwd, f string) string {
 		return k
 	}
 	if rel, in := p.inside(cwd, f); in {
-		for _, part := range strings.Split(foldCase(filepath.ToSlash(rel)), "/") {
+		for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(rel)), "/") {
 			if part == ".claude" || part == ".git" {
 				return askOutside
 			}
