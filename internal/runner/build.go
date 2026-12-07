@@ -129,7 +129,8 @@ type buildRecord struct {
 
 // autoAllowed is whether an ask runs without reaching the person, on
 // autonomy auto only. In the write sandbox: anything the adapter marked
-// unattended that neither pushes nor uploads (Nathanael, 2026-12-07).
+// unattended, which is all but a push or an upload that leaves this Mac
+// (Nathanael, 2026-12-07).
 // Outside it: an install or a network call the adapter's strict allowlist
 // marked unattended (internal/adapter/claude/unattended.go; Nathanael and
 // the security review of rein#128, 2026-12-07). Everything else asks.
@@ -138,7 +139,7 @@ func autoAllowed(autonomy string, p *adapter.PermissionRequest) bool {
 		return false
 	}
 	if p.Sandboxed {
-		return p.Kind != "push" && p.Kind != "upload"
+		return true // the adapter leaves a push or an upload off this Mac marked
 	}
 	return p.Kind == "install" || p.Kind == "network"
 }
@@ -326,10 +327,15 @@ const (
 
 // buildSystemPrompt is a build's standing instruction. Not prompt.md: a build
 // has no deliverable, no Elk tools and no landing step.
-func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string) string {
+func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed bool) string {
 	asks := "Installs, network calls, pushes and deleting files that existed before the build are put to the person first; " +
 		"if one is declined, carry on without it and say so."
-	if onAuto(autonomy) {
+	switch {
+	case onAuto(autonomy) && sandboxed:
+		asks = "You work in a sandbox where writes outside this project fail. " +
+			"Installs, builds, tests and checks run without asking. Do not try global installs or changes to the system; " +
+			"if one is truly needed, call ask_person and say why. Sending this Mac's files or data to a server is put to the person first."
+	case onAuto(autonomy):
 		asks = "Install what the work needs and make the network calls it needs without asking; " +
 			"deleting files that existed before the build is put to the person first, and if it is declined, " +
 			"carry on without it and say so. Sending this Mac's files or data to a server is put to the person first."
@@ -530,7 +536,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	spec := adapter.RunSpec{
 		RunID: runID, Auth: qr.q.Auth, AgentKind: qr.q.AgentKind,
-		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy),
+		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, sandboxFor(rec.Autonomy)),
 		PermissionMode: adapter.PermissionFull,
 		Model:          choice.Model, Effort: choice.Effort,
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
@@ -743,7 +749,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			return err
 		}
 		if sp.Sandbox && !sandboxed(s) {
-			qr.logf("build %s: the sandbox did not start on this Mac; its asks go to the builder as before", runID)
+			why := "the agent cannot run in it"
+			if sb, ok := s.(adapter.Sandboxed); ok && sb.SandboxFailure() != "" {
+				why = sb.SandboxFailure()
+			}
+			qr.logf("build %s: the sandbox did not start (%s); its asks go to the builder as before", runID, why)
 		}
 		sess, events = s, s.Events()
 		return nil
@@ -1186,8 +1196,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			if b := in.Build; b.Autonomy != "" && b.Autonomy != orDefault(rec.Autonomy, "auto") {
 				rec.Autonomy = b.Autonomy
-				spec.SystemPrompt = buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy) // for the next start
 				spec.Sandbox = sandboxFor(rec.Autonomy)
+				spec.SystemPrompt = buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, spec.Sandbox) // for the next start
 				wantSandbox = spec.Sandbox
 				qr.saveBuild(rec)
 				if !turn {

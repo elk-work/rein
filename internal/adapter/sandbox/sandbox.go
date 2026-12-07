@@ -101,7 +101,11 @@ func Wrap(ctx context.Context, profile string, argv []string) ([]string, error) 
 		return nil, fmt.Errorf("sandbox: not available on %s", runtime.GOOS)
 	}
 	if out, err := exec.CommandContext(ctx, Exe, "-p", profile, "/usr/bin/true").CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("sandbox: %s does not start with the profile: %w: %s", Exe, err, strings.TrimSpace(string(out)))
+		why := strings.Join(strings.Fields(string(out)), " ")
+		if len(why) > 300 {
+			why = why[:300] + "…"
+		}
+		return nil, fmt.Errorf("sandbox: %s does not start with the profile: %w: %s", Exe, err, why)
 	}
 	return append([]string{Exe, "-p", profile}, argv...), nil
 }

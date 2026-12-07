@@ -21,7 +21,7 @@ import (
 // the authority on code.
 func TestBuildPromptLayers(t *testing.T) {
 	wt := &worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}
-	got := buildSystemPrompt(wt, "Ship small. Ask Sarah about pricing copy.", "")
+	got := buildSystemPrompt(wt, "Ship small. Ask Sarah about pricing copy.", "", false)
 	rules := strings.Index(got, "Stay inside this camp")
 	camp := strings.Index(got, "## This camp\n\nShip small. Ask Sarah about pricing copy.")
 	repo := strings.Index(got, buildRepoAuthority)
@@ -34,7 +34,7 @@ func TestBuildPromptLayers(t *testing.T) {
 		}
 	}
 
-	if got := buildSystemPrompt(wt, "  ", ""); strings.Contains(got, "This camp") {
+	if got := buildSystemPrompt(wt, "  ", "", false); strings.Contains(got, "This camp") {
 		t.Errorf("no camp instructions, but a camp heading:\n%s", got)
 	}
 }
@@ -46,7 +46,7 @@ func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(agentsOnly, "AGENTS.md"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := buildSystemPrompt(&worktree.Worktree{Dir: agentsOnly}, "", ""); !strings.HasSuffix(got, buildReadAgentsMD) {
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: agentsOnly}, "", "", false); !strings.HasSuffix(got, buildReadAgentsMD) {
 		t.Errorf("AGENTS.md only: no pointer to it:\n%s", got)
 	}
 
@@ -56,10 +56,10 @@ func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := buildSystemPrompt(&worktree.Worktree{Dir: both}, "", ""); strings.Contains(got, buildReadAgentsMD) {
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: both}, "", "", false); strings.Contains(got, buildReadAgentsMD) {
 		t.Errorf("CLAUDE.md present: pointed at AGENTS.md anyway:\n%s", got)
 	}
-	if got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir()}, "", ""); strings.Contains(got, buildReadAgentsMD) {
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir()}, "", "", false); strings.Contains(got, buildReadAgentsMD) {
 		t.Errorf("no AGENTS.md: pointed at it anyway")
 	}
 }
@@ -67,7 +67,7 @@ func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
 // The prompt offers ask_person's kind, and names no runtime or provider:
 // any coding tool may be driving the build.
 func TestBuildPromptOffersKind(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "")
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false)
 	if !strings.Contains(got, "pass kind too") {
 		t.Errorf("the prompt does not offer kind:\n%s", got)
 	}
@@ -96,7 +96,7 @@ func TestBuildPromptOffersKind(t *testing.T) {
 func TestBuildPromptFollowsAutonomy(t *testing.T) {
 	wt := &worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}
 	for _, autonomy := range []string{"", "auto"} {
-		got := buildSystemPrompt(wt, "", autonomy)
+		got := buildSystemPrompt(wt, "", autonomy, false)
 		if strings.Contains(got, "Installs, network calls") || !strings.Contains(got, "without asking") {
 			t.Errorf("autonomy %q: installs still go to the person first:\n%s", autonomy, got)
 		}
@@ -108,8 +108,21 @@ func TestBuildPromptFollowsAutonomy(t *testing.T) {
 			}
 		}
 	}
-	if got := buildSystemPrompt(wt, "", "ask"); !strings.Contains(got, "Installs, network calls, pushes and deleting files") {
+	if got := buildSystemPrompt(wt, "", "ask", false); !strings.Contains(got, "Installs, network calls, pushes and deleting files") {
 		t.Errorf("autonomy ask: installs are not put to the person:\n%s", got)
+	}
+	// In the sandbox: what fails, what runs, and that deletes no longer ask.
+	got := buildSystemPrompt(wt, "", "auto", true)
+	for _, want := range []string{"sandbox where writes outside this project fail",
+		"Installs, builds, tests and checks run without asking", "global installs",
+		"call ask_person", "Never push or open a pull request yourself",
+		"Sending this Mac's files or data to a server is put to the person first"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sandboxed auto: the prompt lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "deleting files that existed before the build") {
+		t.Errorf("sandboxed auto: deletes still go to the person:\n%s", got)
 	}
 }
 
@@ -130,8 +143,7 @@ func TestAutoAllowed(t *testing.T) {
 			t.Errorf("autoAllowed(%q, %+v) = %v, want %v", c.autonomy, *p, got, c.want)
 		}
 	}
-	// In the sandbox: every kind but push and upload, on auto, when the
-	// adapter marked it.
+	// In the sandbox: whatever the adapter marked, on auto.
 	for _, c := range []struct {
 		autonomy, kind string
 		unattended     bool
@@ -139,7 +151,9 @@ func TestAutoAllowed(t *testing.T) {
 	}{
 		{"auto", "unknown", true, true}, {"auto", "delete", true, true}, {"auto", "outside", true, true},
 		{"", "install", true, true}, {"auto", "unknown", false, false},
-		{"auto", "push", true, false}, {"auto", "upload", true, false},
+		// The adapter marks a push or an upload only when it stays on this
+		// Mac (a preview server's POST).
+		{"auto", "push", false, false}, {"auto", "upload", false, false}, {"auto", "upload", true, true},
 		{"ask", "unknown", true, false}, {"ask", "install", true, false},
 	} {
 		p := &adapter.PermissionRequest{Kind: c.kind, Unattended: c.unattended, Sandboxed: true}

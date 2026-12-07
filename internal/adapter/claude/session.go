@@ -35,7 +35,8 @@ type Session struct {
 
 	// sandboxed: the CLI runs under the write sandbox spec.Sandbox asked
 	// for, and so does every resume of it (argv carries sandbox-exec).
-	sandboxed bool
+	sandboxed  bool
+	sandboxWhy string // why not, when it was asked for
 
 	spec         adapter.RunSpec
 	cmd          *exec.Cmd

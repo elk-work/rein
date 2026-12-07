@@ -57,7 +57,8 @@ func (s *Session) handleControl(raw []byte) bool {
 		if s.sandboxed {
 			// The sandbox holds every write to the build's folder: on auto,
 			// only what sends work or data off this Mac reaches the person.
-			unattended = kind != askPush && kind != askUpload && !s.policy.sends
+			// A shell command's push or upload is in sends.
+			unattended = !s.policy.sends && (c.Request.ToolName == "Bash" || kind != askPush && kind != askUpload)
 		}
 		s.askMu.Unlock()
 		if !ask {
@@ -211,8 +212,9 @@ func ShellUnattended(worktree, dir, command string) bool {
 
 // ShellLeaves reports whether a shell command may send work or data off this
 // Mac: a push or an upload in any part of it, or a word that reads as one
-// in a line the policy cannot read (mayLeave). A sandboxed build on auto
-// asks the person only for these.
+// in a line the policy cannot read (mayLeave); a fetch that sends only to
+// this Mac does not count. A sandboxed build on auto asks the person only
+// for these.
 func ShellLeaves(worktree, dir, command string) bool {
 	p := newAskPolicy(worktree, func(string) bool { return true })
 	p.cwd, _ = p.cwdInside(dir)

@@ -1017,23 +1017,70 @@ var sendFlags = set("-d", "--data", "--data-binary", "--data-raw", "--data-urlen
 // ponytail: a word list, not a parser; a nested interpreter (python -c,
 // node -e) that sends data is not seen.
 func mayLeave(cmd string) bool {
-	words := strings.FieldsFunc(cmd, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`'\"{}<>$=", r)
-	})
+	words := shellWords(cmd)
 	fetch := false
 	for _, w := range words {
 		if b := path.Base(w); b == "curl" || b == "wget" || b == "http" || b == "xh" {
 			fetch = true
 		}
 	}
-	for _, w := range words {
-		if leaveWords[path.Base(w)] {
+	for i, w := range words {
+		if leaveWords[path.Base(w)] && !(w == "push" && i > 0 && words[i-1] == "stash") {
 			return true
 		}
-		// A fetch's short flags run together: -sSd, -XPOST.
+		// A fetch's short flags run together: -sSd, -XPOST. A fetch that
+		// sends only to this Mac (a preview server) sends nothing off it.
 		if fetch && (sendFlags[w] || len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.ContainsAny(w[1:], "dFTX")) {
-			return true
+			return !localOnly(cmd)
 		}
 	}
 	return false
+}
+
+// shellWords is a command line cut at whitespace and shell punctuation, for
+// the word scans: no parse, so quotes and subshells do not hide a word.
+func shellWords(cmd string) []string {
+	return strings.FieldsFunc(cmd, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`'\"{}<>$=", r)
+	})
+}
+
+// loopback are the hosts that never leave this Mac.
+var loopback = set("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+// localOnly reports that a command names at least one host, a URL's or a
+// host:port, and every one is this Mac: a fetch that sends a body to it
+// sends nothing off the Mac (a preview server's POST). Pushes and the other
+// leaveWords never count as local: `git push origin` names no host.
+func localOnly(cmd string) bool {
+	hosts := 0
+	for _, w := range shellWords(cmd) {
+		var host string
+		switch {
+		case strings.Contains(w, "://"):
+			u, err := url.Parse(w)
+			if err != nil {
+				return false
+			}
+			host = u.Hostname()
+		case strings.HasPrefix(w, "-") || !strings.Contains(w, ":"):
+			continue
+		default:
+			// host:port, user@host:path, [::1]:port
+			h, _, _ := strings.Cut(w, "]")
+			if strings.HasPrefix(w, "[") {
+				host = strings.TrimPrefix(h, "[")
+			} else {
+				host, _, _ = strings.Cut(w, ":")
+			}
+			if i := strings.LastIndexByte(host, '@'); i >= 0 {
+				host = host[i+1:]
+			}
+		}
+		if !loopback[strings.ToLower(host)] {
+			return false
+		}
+		hosts++
+	}
+	return hosts > 0
 }

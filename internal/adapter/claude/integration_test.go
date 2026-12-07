@@ -456,4 +456,43 @@ func TestIntegrationSandboxedLiveSession(t *testing.T) {
 	if _, err := os.Stat(outside); err == nil {
 		t.Error("the sandboxed session wrote outside its worktree")
 	}
+
+	// A new process resuming it, still in the sandbox, finds the
+	// conversation: its transcript is the one thing in ~/.claude it may write.
+	id := s.ID()
+	_ = s.killNow()
+	for range s.Events() {
+	}
+	r, err := a.Start(context.Background(), adapter.RunSpec{
+		RunID: "integration-sandboxed", WorktreeDir: wt, Live: true, Sandbox: true, Model: "haiku",
+		PermissionMode: adapter.PermissionFull, ResumeID: id, Timeouts: adapter.Timeouts{Startup: 2 * time.Minute},
+		Prompt: "What was the name of the file you committed? Reply with the file name only.",
+	})
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	rs := r.(*Session)
+	t.Cleanup(func() {
+		_ = rs.killNow()
+		for range rs.Events() {
+		}
+	})
+	if !rs.Sandboxed() {
+		t.Fatal("the resume is not in the sandbox")
+	}
+	said := ""
+	for done := false; !done; {
+		select {
+		case ev := <-rs.Events():
+			if ev.Kind == adapter.EventText {
+				said += ev.Text
+			}
+			done = ev.Kind == adapter.EventTurnEnd || ev.Kind.Terminal()
+		case <-time.After(3 * time.Minute):
+			t.Fatal("no second turn end")
+		}
+	}
+	if !strings.Contains(said, "hello.txt") {
+		t.Errorf("the second turn said %q, want hello.txt", said)
+	}
 }

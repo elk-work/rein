@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 )
 
 // Claude Code starts inside the profile, which keeps the person's own
@@ -34,14 +36,22 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "Claude Code") {
 		t.Fatalf("claude --version in the sandbox: %v %s", err, out)
 	}
+	// Opened for appending, nothing written: harmless if the sandbox fails.
 	home, _ := os.UserHomeDir()
-	settings := filepath.Join(home, ".claude", "settings.json")
-	sh, err := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", "echo >> " + settings})
-	if err != nil {
-		t.Fatal(err)
+	for _, f := range []string{".claude.json", ".claude/settings.json", ".claude/shell-snapshots/x"} {
+		sh, err := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", ": >> " + filepath.Join(home, f)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Command(sh[0], sh[1:]...).Run(); err == nil {
+			t.Errorf("the sandbox let a session write ~/%s", f)
+		}
 	}
-	if err := exec.Command(sh[0], sh[1:]...).Run(); err == nil {
-		t.Errorf("the sandbox let a session write %s", settings)
+	projects := filepath.Join(home, ".claude", "projects", nonAlnum.ReplaceAllString(wt, "-"))
+	t.Cleanup(func() { _ = os.RemoveAll(projects) })
+	sh, _ := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", "mkdir -p " + projects + " && : > " + projects + "/x.jsonl"})
+	if out, err := exec.Command(sh[0], sh[1:]...).CombinedOutput(); err != nil {
+		t.Errorf("the sandbox kept a session from its own transcripts: %v %s", err, out)
 	}
 }
 
@@ -68,5 +78,25 @@ func TestSandboxedSessionMarksItsAsks(t *testing.T) {
 		if !p.Sandboxed || p.Unattended != c.want || p.Plain != "Start the preview" {
 			t.Errorf("%s: ask = %+v, want sandboxed, unattended %v, plain", c.command, *p, c.want)
 		}
+	}
+}
+
+// A profile sandbox-exec refuses: the session starts as before, says it is
+// not sandboxed and why, and its asks are not marked for the sandbox.
+func TestSandboxThatFailsFallsBack(t *testing.T) {
+	defer func(w func(context.Context, string, []string) ([]string, error)) { wrapSandbox = w }(wrapSandbox)
+	wrapSandbox = func(ctx context.Context, _ string, argv []string) ([]string, error) {
+		return sandbox.Wrap(ctx, "(version 1)\n(not-a-rule)", argv)
+	}
+	s := startLive(t, liveStub(t, `echo '`+canUse("r1", "(python3 -m http.server &)")+`'`), adapter.RunSpec{Sandbox: true})
+	if s.Sandboxed() || s.argv[0] == sandbox.Exe {
+		t.Fatalf("sandboxed %v argv %q, want the CLI as before", s.Sandboxed(), s.argv[0])
+	}
+	if why := s.SandboxFailure(); !strings.Contains(why, "does not start with the profile") || !strings.Contains(why, "not-a-rule") {
+		t.Errorf("SandboxFailure = %q, want sandbox-exec's own reason", why)
+	}
+	p := nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest).Permission
+	if p.Sandboxed || p.Unattended {
+		t.Errorf("ask = %+v, want neither sandboxed nor unattended", *p)
 	}
 }

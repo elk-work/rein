@@ -210,7 +210,10 @@ is push or upload, or any part of the command is one, or a word scan of a
 line the policy cannot read finds one (`git push`, `gh`, `scp`, `rsync`,
 `ssh`, `curl -d/-F/-T/-X`, `npm publish` and the like). The rank of kinds
 does not hide one: `rm x && curl -T f host` reads as a delete and still
-asks. Network stays open: reads, fetches and installs reach the internet as
+asks. A fetch that sends a body only to this Mac is not an upload: when
+every URL or host:port in the command is `localhost`, `127.0.0.1`, `::1` or
+`0.0.0.0`, `curl -X POST http://127.0.0.1:8080/x` runs unasked. A push never
+counts as local, and `git stash push` is not a push. Network stays open: reads, fetches and installs reach the internet as
 before, and pushing and uploading remain the ask policy's job.
 
 The profile is `(allow default)`, then `(deny file-write*)`, then writes
@@ -233,13 +236,16 @@ allowed only to:
 - the agent's own state. OpenCode: its `data`, `state` and `cache` homes
   under Rein's OpenCode root, never its `config` home (Rein makes the empty
   `config/opencode` folder it wants at start) or `runs/`, which hold what it
-  may do. Claude Code: `~/.claude.json` and the files it writes beside it,
-  and in `~/.claude` only its own bookkeeping (`projects`, `sessions`,
-  `session-env`, `shell-snapshots`, `todos`, `file-history`, `debug`,
-  `plans`, `statsig`, `telemetry`, `cache`, `paste-cache`, `tasks`, `ide`,
-  `backups`, `stats-cache.json`); never the person's settings, `CLAUDE.md`,
-  hooks, commands, agents, skills or plugins, which their own sessions read
-  outside any sandbox.
+  may do. Claude Code: only this worktree's transcripts,
+  `~/.claude/projects/<the worktree's path, every non-alphanumeric
+  character a dash>`, which a resume reads. Not `~/.claude.json` (it holds
+  the person's MCP servers) and nothing else in `~/.claude` (settings,
+  hooks, shell snapshots and memory their own sessions read outside any
+  sandbox). Verified with 2.1.337: a session starts, runs Bash, commits, and
+  a new process resumes it, with only that writable. `CLAUDE_CONFIG_DIR`
+  would move all of Claude Code's state to a Rein folder, but a session
+  started with it is "Not logged in": the login is in the keychain under the
+  default folder.
 
 Then denied again, last so they win: the worktree's own `.git` (a linked
 worktree's pointer file) and `.claude`, and Rein's own temp dirs
@@ -260,8 +266,9 @@ worktree fails.
 
 If `sandbox-exec` is missing or does not start with the profile (a trial
 run of `/usr/bin/true` under it, before the agent), the agent starts as
-before, the session reports that it is not sandboxed, the run loop logs one
-line, and the strict allowlist below decides. Nothing is ever answered as
+before, the session reports that it is not sandboxed and why
+(`SandboxFailure`: sandbox-exec's own stderr, trimmed), the run loop logs
+that in one line, and the strict allowlist below decides. Nothing is ever answered as
 sandboxed unless the session really is. A build switched to ask keeps a
 sandboxed session where it is (everything asks there); a build switched to
 auto whose session is not sandboxed restarts it in the sandbox at the next
@@ -269,13 +276,13 @@ turn boundary, as a model switch does.
 
 Limits: the sandbox bounds writes, not reads, the network or IPC. A command
 the policy cannot read that sends data through a program the word scan
-does not know (`python -c`, `node -e`) runs unasked. `~/.claude.json`
-stays writable, and it holds the person's MCP servers. A tool that starts
+does not know (`python -c`, `node -e`) runs unasked. A tool that starts
 its own sandbox (`swift build`, some browsers) may fail inside this one,
 and so does anything that writes outside the list (a global install,
 `brew install`, Go's `~/go/pkg/sumdb`, Gradle, Xcode's DerivedData): it
-runs unasked and fails. The word scan errs toward asking: `git stash push`
-and `curl -X`/`-d` against localhost ask.
+runs unasked and fails. The build's prompt says so: it works in a sandbox
+where writes outside the project fail, installs and checks run unasked, and
+a global install or system change goes through `ask_person`.
 
 ## Asks in plain words (2026-12-07)
 

@@ -319,6 +319,9 @@ type sandboxSession struct{ *Session }
 // Sandboxed implements [adapter.Sandboxed].
 func (s sandboxSession) Sandboxed() bool { return s.spec.Sandbox }
 
+// SandboxFailure implements [adapter.Sandboxed].
+func (s sandboxSession) SandboxFailure() string { return "" }
+
 // LiveSessions implements [adapter.LiveCapable].
 func (a *Adapter) LiveSessions() bool { return true }
 

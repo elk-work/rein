@@ -333,9 +333,11 @@ type TurnStopper interface {
 }
 
 // Sandboxed is a live session that reports whether its agent really runs
-// under the write sandbox RunSpec.Sandbox asked for.
+// under the write sandbox RunSpec.Sandbox asked for, and when it was asked
+// for and does not, why.
 type Sandboxed interface {
 	Sandboxed() bool
+	SandboxFailure() string
 }
 
 // GoalSetter is a live session that can pursue a goal by itself, across

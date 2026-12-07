@@ -493,6 +493,8 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		// session says so (Sandboxed), so its asks go to the person.
 		if wrapped, err := sandboxArgv(ctx, spec.WorktreeDir, argv); err == nil {
 			argv, s.sandboxed = wrapped, true
+		} else {
+			s.sandboxWhy = err.Error()
 		}
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)

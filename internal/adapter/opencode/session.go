@@ -787,7 +787,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	if s.proc.sandboxed {
 		// The sandbox holds every write to the build's folder: on auto,
 		// only what sends work or data off this Mac reaches the person.
-		unattended = kind != "push" && kind != "upload" && !leaves
+		unattended = !leaves && (tc.Kind == "execute" || kind != "push" && kind != "upload")
 	}
 	s.mu.Lock()
 	s.asks[string(id)] = p.Options

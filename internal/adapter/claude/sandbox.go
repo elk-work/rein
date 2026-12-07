@@ -4,38 +4,47 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"github.com/elk-work/rein/internal/adapter/sandbox"
 )
 
-// claudeState is what Claude Code writes in ~/.claude, found by running a
-// session in the sandbox and listing what changed (2.1.337: projects,
-// sessions, session-env, shell-snapshots), and the rest of its own
-// bookkeeping. Never the person's settings, CLAUDE.md, hooks, commands,
-// agents, skills or plugins: their own sessions read those outside any
-// sandbox.
-var claudeState = []string{"projects", "sessions", "session-env", "shell-snapshots", "todos", "file-history",
-	"debug", "plans", "statsig", "telemetry", "cache", "paste-cache", "tasks", "ide", "backups", "stats-cache.json"}
-
-// sandboxArgv is argv under the write sandbox, with Claude Code's own state
-// writable: claudeState, and ~/.claude.json with the files it writes beside
-// it. Verified with 2.1.337: a session starts, runs its Bash and Write
-// tools, and commits.
+// sandboxArgv is argv under the write sandbox. Of Claude Code's own state
+// it may write only this worktree's transcripts, ~/.claude/projects/<the
+// worktree's path with every other character a dash>, which a resume reads.
+// Not ~/.claude.json (the person's MCP servers), and nothing else in
+// ~/.claude (settings, hooks, shell snapshots their own sessions source).
+// CLAUDE_CONFIG_DIR would move all of it, but logs Claude Code out: its
+// login is in the keychain under the default folder. Verified with 2.1.337:
+// a session starts, runs Bash, commits and resumes with only this.
 func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	allow := append(sandbox.Caches(home), filepath.Join(home, ".claude.json")+"*")
-	for _, n := range claudeState {
-		allow = append(allow, filepath.Join(home, ".claude", n))
+	allow := sandbox.Caches(home)
+	dirs := []string{worktree}
+	if r, err := filepath.EvalSymlinks(worktree); err == nil && r != worktree {
+		dirs = append(dirs, r)
+	}
+	for _, d := range dirs {
+		allow = append(allow, filepath.Join(home, ".claude", "projects", nonAlnum.ReplaceAllString(d, "-")))
 	}
 	profile, err := sandbox.Profile(ctx, worktree, allow, nil)
 	if err != nil {
 		return nil, err
 	}
-	return sandbox.Wrap(ctx, profile, argv)
+	return wrapSandbox(ctx, profile, argv)
 }
+
+// nonAlnum is what Claude Code turns into dashes in a project's folder name.
+var nonAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
+
+// wrapSandbox is sandbox.Wrap; a test swaps in a profile that fails.
+var wrapSandbox = sandbox.Wrap
 
 // Sandboxed implements [adapter.Sandboxed].
 func (s *Session) Sandboxed() bool { return s.sandboxed }
+
+// SandboxFailure implements [adapter.Sandboxed].
+func (s *Session) SandboxFailure() string { return s.sandboxWhy }

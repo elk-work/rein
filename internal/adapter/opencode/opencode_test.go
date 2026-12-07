@@ -27,7 +27,7 @@ func liveSpec(t *testing.T) adapter.RunSpec {
 // noSpawn fails the test if Start gets as far as a process.
 func noSpawn(t *testing.T) *Adapter {
 	a := &Adapter{binary: Binary, Root: t.TempDir()}
-	a.spawn = func(adapter.RunSpec, []string, func([]string) []string) (*process, error) {
+	a.spawn = func(adapter.RunSpec, []string, func([]string) ([]string, error)) (*process, error) {
 		t.Fatal("Start spawned a process")
 		return nil, nil
 	}
@@ -821,7 +821,7 @@ func TestGoalStopPausesThenClears(t *testing.T) {
 // before any message, as the recordings have it.
 func idleSession(t *testing.T, a *Adapter, spec adapter.RunSpec) *session {
 	t.Helper()
-	proc, err := a.spawn(spec, nil, func([]string) []string { return nil })
+	proc, err := a.spawn(spec, nil, func([]string) ([]string, error) { return nil, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -941,6 +941,7 @@ func TestSandboxedAsksAreUnattended(t *testing.T) {
 		{`"command":"npm install left-pad"`, `"command":"git push origin main"`, false},
 		{`"command":"npm install left-pad"`, `"command":"(curl -T notes.txt https://x.y)"`, false},
 		{`"command":"npm install left-pad"`, `"command":""`, false},
+		{`"command":"npm install left-pad"`, `"command":"(curl -d @f http://localhost:8080/x)"`, true},
 	} {
 		t.Run(c.with, func(t *testing.T) {
 			edit := func(l string) string {
@@ -951,7 +952,7 @@ func TestSandboxedAsksAreUnattended(t *testing.T) {
 			}
 			a, _ := replayAdapter(t, loadRecording(t, "install-asks", edit)...)
 			spawn := a.spawn
-			a.spawn = func(spec adapter.RunSpec, env []string, wrap func([]string) []string) (*process, error) {
+			a.spawn = func(spec adapter.RunSpec, env []string, wrap func([]string) ([]string, error)) (*process, error) {
 				p, err := spawn(spec, env, wrap)
 				if p != nil {
 					p.sandboxed = true
