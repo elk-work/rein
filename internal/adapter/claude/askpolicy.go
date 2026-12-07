@@ -1034,43 +1034,76 @@ func mayLeave(cmd string, read bool) bool {
 			return true
 		}
 	}
-	segs, quoted, ok := segments(cmd)
-	if !ok {
-		return fetchSends(cmd) // unbalanced quotes: the whole line, as one
+	return fetchSends(cmd)
+}
+
+// fetchSends is a fetch that sends a body off this Mac, read over the whole
+// line: a fetch named anywhere (quotes and backslashes taken out of each
+// word first: "cur"l, c\url) and a send flag anywhere, unless every host is
+// this Mac's. The one exemption is a send flag in a segment that a named
+// local runner runs (`python3 -m http.server -d dist`), outside its quotes;
+// a line with ${ or $' gets none, and quoted text is scanned again as a
+// line of its own (`python3 -c "…curl -T f …"`). The reviewer's inverted
+// rule, after a segment-first one missed `eval curl`, `{ curl …; }` and
+// `$c -T`.
+func fetchSends(cmd string) bool {
+	plain := strings.NewReplacer(`"`, "", "'", "", `\`, "").Replace(cmd)
+	fetch := false
+	for _, w := range shellWords(plain) {
+		if fetchWords[path.Base(w)] {
+			fetch = true
+		}
 	}
-	// Send flags and hosts count only in a segment that runs a fetch: a
-	// preview server's `python3 -m http.server -d dist` is not curl's -d.
-	for _, seg := range segs {
-		if fetchSegment(seg) && fetchSends(seg) {
+	segs, quoted, ok := segments(cmd)
+	exempt := ok && !strings.Contains(cmd, "${") && !strings.Contains(cmd, "$'")
+	if !exempt {
+		segs, quoted = []string{cmd}, nil
+	}
+	for _, q := range quoted {
+		if mayLeave(q, false) {
 			return true
 		}
 	}
-	// Quoted text may be a script (`python3 -c "…curl -T f …"`): scanned as
-	// a line of its own.
-	for _, q := range quoted {
-		if mayLeave(q, false) {
+	var rest []string // the segments a runner does not run: where hosts count
+	flag := false
+	for _, seg := range segs {
+		if exempt && runnerSegment(seg) {
+			continue // its flags and words are the runner's; its quoted text was scanned above
+		}
+		rest = append(rest, seg)
+		flag = flag || hasSendFlag(seg)
+	}
+	return fetch && flag && !localOnly(strings.Join(rest, " ; "))
+}
+
+// hasSendFlag: a fetch's send flag in text. Short flags run together:
+// -sSd, -XPOST.
+func hasSendFlag(text string) bool {
+	plain := strings.NewReplacer(`"`, "", "'", "", `\`, "").Replace(text)
+	for _, w := range shellWords(plain) {
+		if sendFlags[w] || len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.ContainsAny(w[1:], "dFTX") {
 			return true
 		}
 	}
 	return false
 }
 
-// fetchSends is a fetch that sends a body off this Mac in text: a send
-// flag, with a fetch named in it and a host that is not this Mac's.
-func fetchSends(text string) bool {
-	words := shellWords(text)
-	fetch := false
-	for _, w := range words {
-		if b := path.Base(w); fetchWords[b] {
-			fetch = true
+// localRunners run a project's own code: a send-looking flag in a segment
+// they run is theirs (`python3 -m http.server -d dist`), not a fetch's.
+var localRunners = set("python", "python3", "node", "npm", "pnpm", "yarn", "bun", "deno", "ruby", "php")
+
+// runnerSegment is a segment whose command, past env assignments and
+// wrappers, is a local runner, or `go run`.
+func runnerSegment(seg string) bool {
+	words := strings.Fields(seg)
+	for i, w := range words {
+		switch {
+		case envAssign.MatchString(w), wrappers[w], strings.HasPrefix(w, "-"), w[0] >= '0' && w[0] <= '9':
+			continue
+		case w == "go":
+			return i+1 < len(words) && words[i+1] == "run"
 		}
-	}
-	for _, w := range words {
-		// A fetch's short flags run together: -sSd, -XPOST. A fetch that
-		// sends only to this Mac (a preview server) sends nothing off it.
-		if fetch && (sendFlags[w] || len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.ContainsAny(w[1:], "dFTX")) {
-			return !localOnly(text)
-		}
+		return localRunners[path.Base(w)]
 	}
 	return false
 }
@@ -1082,24 +1115,6 @@ var wrappers = set("nohup", "sudo", "time", "env", "nice", "exec", "command", "b
 	"stdbuf", "xargs")
 
 var envAssign = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-
-// fetchSegment is a segment whose command, past env assignments and
-// wrappers (and their flags and numbers), is a fetch.
-func fetchSegment(seg string) bool {
-	for _, w := range strings.Fields(seg) {
-		if w = strings.Trim(w, `"'`); w == "" {
-			continue
-		}
-		switch {
-		case envAssign.MatchString(w), wrappers[path.Base(w)], strings.HasPrefix(w, "-"):
-			continue
-		case w[0] >= '0' && w[0] <= '9': // timeout 5, nice 10
-			continue
-		}
-		return fetchWords[path.Base(w)]
-	}
-	return false
-}
 
 // segments cuts a command line at unquoted ; && || | & newlines, subshell
 // parentheses and backticks, and returns the contents of its quoted strings
