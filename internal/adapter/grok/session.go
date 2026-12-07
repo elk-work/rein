@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/acp"
 )
 
 // session is one `grok agent stdio` process running one ACP prompt turn.
@@ -23,7 +24,7 @@ type session struct {
 	a       *Adapter
 	spec    adapter.RunSpec
 	proc    *process
-	conn    *conn
+	conn    *acp.Conn
 	mode    permissionMode
 	servers []any
 	started time.Time
@@ -88,7 +89,7 @@ func (s *session) Telemetry() adapter.SessionTelemetry {
 func (s *session) settleRateLimit(ferr error) {
 	var fails []stopFailure
 	if h := s.proc.home; h != nil && h.stopFailureLog != "" {
-		_ = s.conn.close()
+		_ = s.conn.Close()
 		exited := make(chan struct{})
 		go func() { _ = s.proc.wait(); close(exited) }()
 		select {
@@ -115,7 +116,7 @@ func newSession(a *Adapter, spec adapter.RunSpec, proc *process, mode permission
 		a:       a,
 		spec:    spec,
 		proc:    proc,
-		conn:    newConn(proc.stdout, proc.stdin),
+		conn:    acp.NewConn(proc.stdout, proc.stdin),
 		mode:    mode,
 		servers: servers,
 		started: time.Now(),
@@ -129,10 +130,10 @@ func newSession(a *Adapter, spec adapter.RunSpec, proc *process, mode permission
 // loaded one. The prompt is *not* sent here — it runs for the whole turn, and
 // Start must return once the session is running.
 func (s *session) handshake(ctx context.Context) error {
-	go func() { _ = s.conn.serve(s) }()
+	go func() { _ = s.conn.Serve(s) }()
 
 	var initRes initializeResponse
-	if err := s.conn.call(ctx, methodInitialize, initializeParams{
+	if err := s.conn.Call(ctx, methodInitialize, initializeParams{
 		ProtocolVersion: protocolVersion,
 		// Rein offers the agent neither filesystem tool. An adapter that
 		// offered them would have to police the paths itself, and the sandbox
@@ -173,7 +174,7 @@ func (s *session) handshake(ctx context.Context) error {
 
 	meta := &sessionNewMeta{YoloMode: s.mode.yolo, Rules: s.spec.SystemPrompt}
 	var res sessionNewResponse
-	if err := s.conn.call(ctx, methodSessionNew, sessionNewParams{
+	if err := s.conn.Call(ctx, methodSessionNew, sessionNewParams{
 		Cwd: s.spec.WorktreeDir, MCPServers: s.servers, Meta: meta,
 	}, &res); err != nil {
 		return s.startupError("session/new", err)
@@ -203,7 +204,7 @@ func (s *session) loadSession(ctx context.Context) error {
 	s.replaying = true
 	s.mu.Unlock()
 
-	err := s.conn.call(ctx, methodSessionLoad, sessionLoadParams{
+	err := s.conn.Call(ctx, methodSessionLoad, sessionLoadParams{
 		SessionID: s.spec.ResumeID, Cwd: s.spec.WorktreeDir, MCPServers: s.servers,
 	}, nil)
 
@@ -230,7 +231,7 @@ func (s *session) startupError(stage string, err error) error {
 }
 
 func (s *session) abort() {
-	_ = s.conn.close()
+	_ = s.conn.Close()
 	s.proc.kill()
 	go func() {
 		_ = s.proc.wait()
@@ -275,7 +276,7 @@ func (s *session) prompt() {
 	s.mu.Unlock()
 
 	var res sessionPromptResponse
-	err := s.conn.call(context.Background(), methodSessionPrompt, sessionPromptParams{
+	err := s.conn.Call(context.Background(), methodSessionPrompt, sessionPromptParams{
 		SessionID: sid, Prompt: textPrompt(text),
 	}, &res)
 	if err != nil {
@@ -350,7 +351,7 @@ func (s *session) heartbeat(chunk string) {
 
 // ------------------------------------------------------- handler plumbing ---
 
-func (s *session) onNotification(method string, params json.RawMessage) {
+func (s *session) OnNotification(method string, params json.RawMessage) {
 	// Everything session/load replays before it returns is history, not news.
 	s.mu.Lock()
 	if s.replaying {
@@ -518,9 +519,9 @@ func (s *session) onUsage(u responseUsage, raw json.RawMessage) {
 	s.emit(adapter.Event{Kind: adapter.EventUsage, Usage: &inc, Raw: raw})
 }
 
-// onRequest implements [handler]. Every agent request is answered, including
+// OnRequest implements [acp.Handler]. Every agent request is answered, including
 // the refusals: an unanswered one leaves the turn waiting forever.
-func (s *session) onRequest(id json.RawMessage, method string, params json.RawMessage) {
+func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMessage) {
 	switch method {
 	case reqRequestPermission:
 		var p requestPermissionParams
@@ -529,7 +530,7 @@ func (s *session) onRequest(id json.RawMessage, method string, params json.RawMe
 	default:
 		s.emit(adapter.Event{Kind: adapter.EventProgress,
 			Text: "declined an unsupported agent request: " + method, Raw: params})
-		_ = s.conn.replyError(id, codeMethodNotFound, "rein: "+method+" is not implemented by this client")
+		_ = s.conn.ReplyError(id, acp.CodeMethodNotFound, "rein: "+method+" is not implemented by this client")
 	}
 }
 
@@ -581,14 +582,14 @@ func (s *session) answerPermission(id json.RawMessage, options []permissionOptio
 		want = []string{optAllowOnce, optAllowAlways}
 	}
 	if opt, ok := pickOption(options, want...); ok {
-		_ = s.conn.reply(id, requestPermissionResponse{
+		_ = s.conn.Reply(id, requestPermissionResponse{
 			Outcome: permissionOutcome{Outcome: outcomeSelected, OptionID: opt.OptionID}})
 		return
 	}
 	// No option of the kind we wanted. Cancelling is ACP's way of saying "no
 	// choice was made", and it is the safe answer in both directions: it never
 	// grants something by accident.
-	_ = s.conn.reply(id, requestPermissionResponse{Outcome: permissionOutcome{Outcome: outcomeCancelled}})
+	_ = s.conn.Reply(id, requestPermissionResponse{Outcome: permissionOutcome{Outcome: outcomeCancelled}})
 }
 
 // ------------------------------------------------------------- interface ---
@@ -664,7 +665,7 @@ func (s *session) Interrupt(ctx context.Context) error {
 
 	var err error
 	if sid != "" {
-		err = s.conn.notify(methodSessionCancel, sessionCancelParams{SessionID: sid})
+		err = s.conn.Notify(methodSessionCancel, sessionCancelParams{SessionID: sid})
 	}
 	go func() {
 		select {
@@ -840,7 +841,7 @@ func (s *session) finish(status adapter.ResultStatus, summary string, ferr error
 
 		close(s.done)
 
-		_ = s.conn.close()
+		_ = s.conn.Close()
 		go func() {
 			<-time.After(10 * time.Second)
 			s.proc.kill()

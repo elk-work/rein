@@ -212,6 +212,8 @@ owns getting these right:
 | permissions | `--permission-mode` + `--allowedTools` | `-s {read-only,workspace-write,danger-full-access}` — **not** `--full-auto`, which the binary rejects | ACP; `streaming-json` is read-only | `--approval-mode plan` (read_only) or `yolo` (full) | none: it runs the workflow's own steps and asks nothing |
 | resume | `--resume <id>` | `codex exec resume` | `--resume` | no — each run has its own private home | no — a check is run again, not resumed |
 
+OpenCode (`opencode`, live builds only, on the person's own provider keys) is `opencode acp` (ACP), permission mode `full` with every shell command asking and the live ask policy answering, and resume by `session/load`: [`adapter-opencode.md`](./adapter-opencode.md).
+
 ## Events
 
 `Event` is a tagged union: read `Kind`, then the field it populates. The set is
@@ -325,6 +327,7 @@ runs get.
 | codex | `{url}` | `bearer_token_env_var` | `{command, args, env_vars}` |
 | grok | ACP `{"type":"http"}` | refused — ACP headers are literal | refused — no stdio in `grok agent` |
 | gemini | `{"httpUrl"}` in the run's private settings | header `Bearer ${VAR}`, which Gemini CLI expands | `{command, args, env: {VAR: "${VAR}"}}` |
+| opencode | ACP `{"type":"http"}` in `session/new` and `session/load` | refused — ACP headers are literal | refused |
 
 ### The Elk run connector
 

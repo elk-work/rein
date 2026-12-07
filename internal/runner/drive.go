@@ -1810,12 +1810,13 @@ func (qr *queueRunner) usageSent(pending *elk.Usage) {
 
 // billing is how this queue's runs are paid for, as Elk's usage records name
 // it: "metered" on an API key (hosted mode, or a local queue on the person's
-// own key), "subscription" on the plan login Rein's start-up check verifies
+// own key, or opencode, which runs only on the person's provider keys),
+// "subscription" on the plan login Rein's start-up check verifies
 // for Claude Code, Codex and Grok. Any other kind says nothing, which Elk
 // records as unknown rather than a guess: Gemini CLI, for one, runs on a
 // Google key whose billing Rein cannot see.
 func (qr *queueRunner) billing() string {
-	if qr.r.opts.Hosted || qr.q.Auth == "api_key" {
+	if qr.r.opts.Hosted || qr.q.Auth == "api_key" || qr.q.AgentKind == opencodeKind {
 		return elk.BillingMetered
 	}
 	switch qr.q.AgentKind {
@@ -1829,6 +1830,11 @@ func (qr *queueRunner) billing() string {
 // an adapter reports only the model. A wrong guess is visible in Elk's own
 // pricing; a missing one silently drops the whole usage record.
 func (qr *queueRunner) provider(model string) string {
+	if qr.q.AgentKind == opencodeKind {
+		// opencode's models are "<provider>/<id>", and say it themselves.
+		p, _, _ := strings.Cut(model, "/")
+		return p
+	}
 	m := strings.ToLower(model)
 	switch {
 	case strings.Contains(m, "claude"):

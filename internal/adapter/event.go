@@ -147,6 +147,9 @@ type TurnEnd struct {
 	LimitUntil time.Time `json:"limit_until,omitempty"`
 	// Text is the turn's own closing words, the vendor's result text.
 	Text string `json:"text,omitempty"`
+	// Refused is a turn the model provider refused (out of credit, a key
+	// revoked); Text is the provider's own words.
+	Refused bool `json:"refused,omitempty"`
 	// Goal is the session's goal as the turn ended: "" when none was set
 	// (or it was cleared), "met", or "open" (still set: the turn was
 	// stopped, or ended for another reason).

@@ -16,6 +16,7 @@ import (
 	_ "github.com/elk-work/rein/internal/adapter/codex"
 	_ "github.com/elk-work/rein/internal/adapter/gemini"
 	_ "github.com/elk-work/rein/internal/adapter/grok"
+	_ "github.com/elk-work/rein/internal/adapter/opencode"
 )
 
 // Version is set at release time by -ldflags "-X main.Version=v0.1.0".

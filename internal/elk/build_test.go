@@ -36,6 +36,24 @@ func TestClaimRunReadsTheBuild(t *testing.T) {
 	}
 }
 
+// An opencode build's plan model rides the claim's build (scout #4323); the
+// do model stays the claim's top-level model.
+func TestClaimRunReadsThePlanModel(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("claim_run", elktest.Reply{Text: workOrder, Structured: map[string]any{
+		"run_id": "run-77", "model": "openrouter/amazon/ergo-1.0",
+		"build": map[string]any{"id": "bld-1", "branch": "b", "repository": "dummy",
+			"plan_model": " anthropic/claude-opus-5 "},
+	}})
+	wo, err := newClient(t, s).ClaimRun(context.Background(), elk.ClaimRequest{Queue: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wo.Build == nil || wo.Build.PlanModel != "anthropic/claude-opus-5" || wo.Model != "openrouter/amazon/ergo-1.0" {
+		t.Fatalf("build = %+v, model %q", wo.Build, wo.Model)
+	}
+}
+
 func TestRunInboxStopAndAnswer(t *testing.T) {
 	s := elktest.New(t, testToken)
 	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{

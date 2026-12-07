@@ -48,10 +48,13 @@ const QueueNameMaxRunes = 12
 // `gemini` is Google's Gemini CLI on the person's own Gemini API key
 // (internal/adapter/gemini; Casey's ruling, 2026-11-04).
 //
+// `opencode` is OpenCode, for live builds on the person's own OpenRouter,
+// OpenAI or Anthropic key (internal/adapter/opencode, ark:rein#168).
+//
 // `runner` is a queue that runs CI checks rather than a coding agent
 // (internal/adapter/check; Elk Scout #1163, a): its runs carry a check packet
 // naming a commit, a workflow file and a job.
-var AgentKinds = []string{"claude", "codex", "grok", "gemini", "runner", "other"}
+var AgentKinds = []string{"claude", "codex", "grok", "gemini", "opencode", "runner", "other"}
 
 // KnownAgentKind reports whether kind is one Elk will accept.
 func KnownAgentKind(kind string) bool {
@@ -522,6 +525,9 @@ type BuildOrder struct {
 	// Snapshots is the builder's switch for snapshots of the Preview
 	// (scout 0930); run_inbox says it again on every reply.
 	Snapshots bool
+	// PlanModel is the model an opencode build plans on, "<provider>/<id>",
+	// or "" (scout #4323). The do model is the claim's top-level model.
+	PlanModel string
 }
 
 // ActionIDIn reads the List item id out of a work order's text, "" when it
@@ -725,6 +731,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			GoalRev    int         `json:"goal_rev"`
 			Tasks      []BuildTask `json:"tasks"`
 			Snapshots  bool        `json:"snapshots"`
+			PlanModel  *string     `json:"plan_model"`
 		} `json:"build"`
 	}
 	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
@@ -739,6 +746,9 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			wo.Build.Goal = strings.TrimSpace(*b.Build.Goal)
 		}
 		wo.Build.GoalRev, wo.Build.Tasks, wo.Build.Snapshots = b.Build.GoalRev, b.Build.Tasks, b.Build.Snapshots
+		if b.Build.PlanModel != nil {
+			wo.Build.PlanModel = strings.TrimSpace(*b.Build.PlanModel)
+		}
 	}
 	return wo, nil
 }
