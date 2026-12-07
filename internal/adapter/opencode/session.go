@@ -339,10 +339,8 @@ func (s *session) turn(text, mode string) {
 		if err != nil {
 			// A provider's refusal (out of credit, a revoked key) is a
 			// JSON-RPC error on the prompt, and the session survives it. The
-			// person reads the provider's own words.
-			msg := strings.TrimPrefix(rpcErr.Message, "Internal error: ")
-			s.emit(adapter.Event{Kind: adapter.EventText, Text: msg})
-			te.Text = msg
+			// person reads the provider's own words, on the turn's end.
+			te.Text, te.Refused = strings.TrimPrefix(rpcErr.Message, "Internal error: "), true
 		} else {
 			s.reportUsage(res, s.modelFor(mode))
 			s.mu.Lock()

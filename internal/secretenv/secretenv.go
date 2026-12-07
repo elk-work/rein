@@ -101,6 +101,9 @@ var metered = []string{
 	"OPENAI_API_KEY",
 	"CODEX_API_KEY",
 	"XAI_API_KEY",
+	// OpenRouter's, for an opencode build on the person's own key
+	// (ProviderKeyNames), like the OpenAI and Anthropic keys above.
+	"OPENROUTER_API_KEY",
 	// Google's Gemini API keys, which Gemini CLI and the google-genai SDK
 	// both read. The gemini adapter runs on the person's own key by Casey's
 	// ruling of 2026-11-04, and is the one place one is ever handed to a
@@ -112,6 +115,16 @@ var metered = []string{
 	"CLAUDE_CODE_USE_BEDROCK",
 	"CLAUDE_CODE_USE_VERTEX",
 	"CLAUDE_CODE_USE_FOUNDRY",
+}
+
+// ProviderKeyNames is the key variable of each model provider an opencode
+// build runs on (ark:rein#168), by provider: the person's own keys, read from
+// the keychain for that build alone and handed over in RunSpec.ProviderKeys.
+// Each is metered, so no queue may name one and no run inherits one.
+var ProviderKeyNames = map[string]string{
+	"openrouter": "OPENROUTER_API_KEY",
+	"openai":     "OPENAI_API_KEY",
+	"anthropic":  "ANTHROPIC_API_KEY",
 }
 
 // Metered reports whether name is a variable that would move an agent off the

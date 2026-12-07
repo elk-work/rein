@@ -22,6 +22,7 @@ import (
 
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/config"
+	"github.com/elk-work/rein/internal/secretenv"
 )
 
 // Kind is the agent kind this adapter registers under.
@@ -36,11 +37,9 @@ const KeyService = "elk-secret"
 
 // KeyNames is each provider's key, by the variable OpenCode reads it from and
 // the secret's name in Rein's store (`rein secret set OPENROUTER_API_KEY`).
-var KeyNames = map[string]string{
-	"openrouter": "OPENROUTER_API_KEY",
-	"openai":     "OPENAI_API_KEY",
-	"anthropic":  "ANTHROPIC_API_KEY",
-}
+// The run loop reads the same table from internal/secretenv, which this
+// package cannot be imported beside in its tests.
+var KeyNames = secretenv.ProviderKeyNames
 
 // providerNames is what a person reads for each provider.
 var providerNames = map[string]string{"openrouter": "OpenRouter", "openai": "OpenAI", "anthropic": "Anthropic"}

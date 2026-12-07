@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -103,6 +104,12 @@ type buildRecord struct {
 	BaseRef  string `json:"base_ref,omitempty"`
 	ActionID string `json:"action_id,omitempty"`
 	Title    string `json:"title,omitempty"`
+	// Model and PlanModel are an opencode build's do and plan models, from
+	// the claim, kept for a resume; Cost is what its session has reported
+	// so far, the baseline a resumed session counts from.
+	Model     string  `json:"model,omitempty"`
+	PlanModel string  `json:"plan_model,omitempty"`
+	Cost      float64 `json:"cost,omitempty"`
 	// StartedAt is when this Mac began the build's run: what runs in its
 	// folder from then, with no terminal, is the build's to stop at its end.
 	StartedAt time.Time `json:"started_at,omitempty"`
@@ -401,6 +408,31 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		return err
 	}
 
+	// An opencode build runs on the models its claim names, never the
+	// queue's, and on the person's own key for each one's provider.
+	model, planModel := wo.Model, ""
+	if wo.Build != nil {
+		planModel = wo.Build.PlanModel
+	}
+	if rec != nil && model == "" {
+		model, planModel = rec.Model, rec.PlanModel
+	}
+	var providerKeys map[string]string
+	if qr.q.AgentKind == opencodeKind {
+		if !config.ValidModel(model) || planModel != "" && !config.ValidModel(planModel) {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "This build has no model."})
+			trouble("crashed", time.Time{})
+			return fmt.Errorf("opencode build with no usable model (%q, plan %q)", model, planModel)
+		}
+		keys, missing := qr.storedProviderKeys(planModel, model)
+		if missing != "" {
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Add your " + missing + " key to run this build."})
+			trouble("no_key", time.Time{})
+			return fmt.Errorf("%w: no %s key on this Mac", adapter.ErrNoProviderKey, missing)
+		}
+		providerKeys = keys
+	}
+
 	// The worktree: the record's, or a new one on the build's branch.
 	var wt *worktree.Worktree
 	if rec != nil {
@@ -429,7 +461,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		rec = &buildRecord{RunID: runID, BuildID: wo.Build.ID, SessionID: wo.Build.SessionID, WorktreeDir: wt.Dir,
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
 			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev,
-			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction, StartedAt: time.Now(), Tasks: wo.Build.Tasks}
+			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction, StartedAt: time.Now(), Tasks: wo.Build.Tasks,
+			Model: model, PlanModel: planModel}
 		// A goal set before a new build's first claim is taken from the
 		// inbox like any other. A build that already had a session (a
 		// Continue) keeps its old goal where it was, met or stopped: the
@@ -452,6 +485,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
 		Queue:    qr.q.Name, Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
 		Live: true, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir,
+	}
+	if qr.q.AgentKind == opencodeKind {
+		spec.Model, spec.PlanModel, spec.ProviderKeys = model, planModel, providerKeys
 	}
 	values := map[string]string{}
 	if qr.q.Scoped() {
@@ -503,7 +539,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 
 	// Asks and Changes leave the Mac, so a build's redactor also scans for
 	// common key formats whatever the queue holds (answer 6).
-	qr.redact.Store(secretenv.NewRedactor(qr.withOwnToken(values)).WithKeyScan())
+	// The provider keys too, armed before the session can say anything.
+	redactValues := maps.Clone(values)
+	if redactValues == nil {
+		redactValues = map[string]string{}
+	}
+	for p, k := range providerKeys {
+		redactValues[secretenv.ProviderKeyNames[p]] = k
+	}
+	qr.redact.Store(secretenv.NewRedactor(qr.withOwnToken(redactValues)).WithKeyScan())
 
 	// The inbox, polled beside the loop.
 	inbox := make(chan elk.Inbox)
@@ -627,9 +671,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		sp := spec
 		sp.Prompt = prompt
 		if resume {
-			sp.ResumeID = rec.SessionID
+			sp.ResumeID, sp.CostBaseline = rec.SessionID, rec.Cost
 		} else {
-			sp.SessionID = newSessionID()
+			sp.SessionID, rec.Cost = newSessionID(), 0
 		}
 		s, err := a.Start(ctx, sp)
 		if err != nil {
@@ -723,7 +767,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			return
 		}
 		resent = text
-		if err := start("", true); err != nil {
+		err := start("", true)
+		if errors.Is(err, adapter.ErrSessionNotFound) {
+			// The agent no longer has the session: a new one takes the message.
+			resent = ""
+			startFresh(text, true)
+			return
+		}
+		if err != nil {
 			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session stopped unexpectedly."})
 			trouble("crashed", time.Time{})
@@ -747,6 +798,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		if rec.SessionID != "" {
 			if err := start("", true); err != nil {
 				qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+				fresh = errors.Is(err, adapter.ErrSessionNotFound)
 			}
 		}
 		if rec.OpenAsk || rec.AskStep > 0 {
@@ -1071,6 +1123,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 			case adapter.EventUsage:
 				if u := ev.Usage; u != nil {
+					rec.Cost += u.CostUSD
 					pending.Add(elk.Usage{CostUSD: u.CostUSD, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
 						CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
 						ReasoningTokens: u.ReasoningTokens, Model: u.Model, Provider: qr.provider(u.Model), Billing: qr.billing()})
@@ -1106,6 +1159,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				if te.Stopped {
 					body = "Stopped"
 				}
+				if te.Refused {
+					// The provider refused the turn (out of credit, a key
+					// revoked): Needs you, in its own words.
+					body = orDefault(clip(qr.redactString(te.Text), 500), "The model provider refused this turn.")
+				}
 				if !te.LimitUntil.IsZero() {
 					// No resume until the builder says Try again.
 					body = "Your usage limit resets at " + te.LimitUntil.Local().Format("3:04 PM") + "."
@@ -1132,6 +1190,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 				if !te.LimitUntil.IsZero() {
 					trouble("limit", te.LimitUntil)
+				}
+				if te.Refused {
+					trouble("no_key", time.Time{})
 				}
 				endTurn()
 				if g := pendingGoal; g != "" {
@@ -1177,7 +1238,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				} else {
 					qr.logf("build %s: the session ended (%s: %s); resuming it", runID, ev.Kind, ev.Text)
 					autoResumed = true
-					err = start("", true)
+					if err = start("", true); errors.Is(err, adapter.ErrSessionNotFound) {
+						qr.logf("build %s: session %s is gone; the next message starts a new one", runID, rec.SessionID)
+						fresh, err = true, nil
+					}
 				}
 				if turn {
 					post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})

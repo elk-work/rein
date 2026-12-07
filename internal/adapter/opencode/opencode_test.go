@@ -523,7 +523,7 @@ func TestStopTurnKeepsSession(t *testing.T) {
 
 // TestProviderRefusalEndsTurnWithAsk: a provider's refusal (here OpenRouter's
 // 402) ends the turn with the provider's own words and leaves the session
-// open. The button on it is the run loop's (Task 3).
+// open. The run loop shows it as Needs you.
 func TestProviderRefusalEndsTurnWithAsk(t *testing.T) {
 	a, _ := replayAdapter(t, loadRecording(t, "provider-refusal", nil)...)
 	s, err := a.Start(t.Context(), liveSpec(t))
@@ -538,11 +538,11 @@ func TestProviderRefusalEndsTurnWithAsk(t *testing.T) {
 		}
 		evs := until(t, s, adapter.EventTurnEnd)
 		te := evs[len(evs)-1].TurnEnd
-		if !strings.HasPrefix(te.Text, "This request requires more credits") {
-			t.Errorf("turn end text = %q", te.Text)
+		if !te.Refused || !strings.HasPrefix(te.Text, "This request requires more credits") {
+			t.Errorf("turn end = %+v, want a refusal in the provider's words", te)
 		}
-		if k := kinds(evs); k[adapter.EventText] != 1 {
-			t.Errorf("the refusal was not said: %v", k)
+		if k := kinds(evs); k[adapter.EventText] != 0 {
+			t.Errorf("the refusal was said twice: %v", k)
 		}
 	}
 	closeSession(t, s)
