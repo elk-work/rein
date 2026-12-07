@@ -149,3 +149,15 @@ func TestProseIsNotScanned(t *testing.T) {
 		}
 	}
 }
+
+func TestSendsAs(t *testing.T) {
+	for cmd, want := range map[string]string{"(git push origin main)": "push", "(curl -T f https://x.y)": "upload",
+		"(git stash push && curl -d @f https://x.y)": "upload", `(git commit -m "push it" && npm publish)`: "upload"} {
+		if got := SendsAs(true, cmd); got != want {
+			t.Errorf("SendsAs(%q) = %q, want %q", cmd, got, want)
+		}
+	}
+	if SendsAs(false, "(git push)") != "" {
+		t.Error("a command that does not send says it does")
+	}
+}

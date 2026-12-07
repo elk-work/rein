@@ -73,7 +73,8 @@ func (s *Session) handleControl(raw []byte) bool {
 		s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: askSummary(c.Request.ToolName, c.Request.Input),
 			Permission: &adapter.PermissionRequest{ID: c.RequestID, Tool: c.Request.ToolName, Kind: kind,
 				Summary: askSummary(c.Request.ToolName, c.Request.Input), Input: c.Request.Input,
-				Unattended: unattended, Sandboxed: s.sandboxed, Plain: askPlain(c.Request.ToolName, c.Request.Input)}})
+				Unattended: unattended, Sandboxed: s.sandboxed, Plain: askPlain(c.Request.ToolName, c.Request.Input),
+				Sends: sendsAs(s.policy.sends, c.Request.Input)}})
 		return true
 	case "control_cancel_request":
 		s.askMu.Lock()
@@ -220,6 +221,29 @@ func ShellLeaves(worktree, dir, command string) bool {
 	p.cwd, _ = p.cwdInside(dir)
 	p.command(command)
 	return p.sends || mayLeave(command)
+}
+
+// SendsAs is what a command that sends does, for its card: "push" when it
+// pushes, else "upload"; "" when sends is false.
+func SendsAs(sends bool, command string) string {
+	if !sends {
+		return ""
+	}
+	words := shellWords(proseless(command))
+	for i, w := range words {
+		if w == "push" && (i == 0 || words[i-1] != "stash") {
+			return "push"
+		}
+	}
+	return "upload"
+}
+
+func sendsAs(sends bool, input json.RawMessage) string {
+	var in struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(input, &in)
+	return SendsAs(sends, in.Command)
 }
 
 // askPlain is the agent's own sentence for the call, when it wrote one: the

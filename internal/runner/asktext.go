@@ -30,16 +30,18 @@ const askDescribeTimeout = 3 * time.Second
 
 // shownKinds are the asks whose command the builder sees on the card itself,
 // whole, under a sentence no agent wrote: what leaves this Mac or this
-// project, deletes what was there, or cannot be read. Only install and
-// network carry the agent's or the model's sentence (the security reviews of
-// rein#129).
-var shownKinds = map[string]bool{"push": true, "upload": true, "outside": true, "delete": true, "unknown": true}
+// project, or deletes what was there. An unknown ask joins them by its effect
+// when its word scan says it sends (cardKind); one that does not takes the
+// sentence by kind with the command under Details. Only install and network
+// carry the agent's or the model's sentence (the security reviews of
+// rein#129, and Nathanael: "A user never wants to see this").
+var shownKinds = map[string]bool{"push": true, "upload": true, "outside": true, "delete": true}
 
 // askBody is the ask as the builder reads it: the sentence, a blank line,
 // then the command, which the app puts under Details. For shownKinds there
 // is no blank line, so the app shows the command on the card.
 func askBody(sentence string, p *adapter.PermissionRequest) string {
-	if shownKinds[p.Kind] {
+	if shownKinds[cardKind(p)] {
 		return sentence + "\n" + fullCommand(p)
 	}
 	return sentence + "\n\n" + orDefault(p.Summary, p.Tool)
@@ -62,8 +64,8 @@ func fullCommand(p *adapter.PermissionRequest) string {
 // description), else one from a cheap model on the build's OpenRouter key,
 // else the one by kind. Whatever is not plain is not used.
 func askSentence(ctx context.Context, p *adapter.PermissionRequest, key, about string, redact func(string) string) string {
-	if shownKinds[p.Kind] {
-		return askFallback(p.Kind)
+	if k := cardKind(p); shownKinds[k] || k == "unknown" {
+		return askFallback(k)
 	}
 	if s := plainSentence(p.Plain); s != "" {
 		return s
@@ -74,6 +76,15 @@ func askSentence(ctx context.Context, p *adapter.PermissionRequest, key, about s
 		}
 	}
 	return askFallback(p.Kind)
+}
+
+// cardKind is the kind the card speaks for: an unknown ask that sends, by
+// what it sends; any other, its own.
+func cardKind(p *adapter.PermissionRequest) string {
+	if p.Kind == "unknown" && p.Sends != "" {
+		return p.Sends
+	}
+	return p.Kind
 }
 
 // askFallback is the plain sentence by kind, when nothing better came.
@@ -91,6 +102,8 @@ func askFallback(kind string) string {
 		return "Deletes files that were here before this build."
 	case "outside":
 		return "Changes something outside this project."
+	case "unknown":
+		return "Elk wants your OK before running this."
 	}
 	return "Run a command in this project."
 }

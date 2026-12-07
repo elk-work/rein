@@ -78,6 +78,9 @@ func TestSandboxedSessionMarksItsAsks(t *testing.T) {
 			t.Fatalf("sandboxed %v argv %q, want the CLI under sandbox-exec", s.Sandboxed(), s.argv[:2])
 		}
 		p := nextEvent(t, s, 10*time.Second, adapter.EventPermissionRequest).Permission
+		if wantSends := map[bool]string{true: "", false: "push"}[c.want]; p.Sends != wantSends {
+			t.Errorf("%s: Sends = %q, want %q", c.command, p.Sends, wantSends)
+		}
 		if !p.Sandboxed || p.Unattended != c.want || p.Plain != "Start the preview" {
 			t.Errorf("%s: ask = %+v, want sandboxed, unattended %v, plain", c.command, *p, c.want)
 		}

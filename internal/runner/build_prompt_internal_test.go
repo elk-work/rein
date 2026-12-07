@@ -228,8 +228,7 @@ func TestAskSentence(t *testing.T) {
 	n = asked.Load()
 	long := strings.Repeat("x", 300)
 	for kind, want := range map[string]string{"push": "Sends your work to GitHub.", "upload": "Sends files from this Mac to the internet.",
-		"outside": "Changes something outside this project.", "delete": "Deletes files that were here before this build.",
-		"unknown": "Run a command in this project."} {
+		"outside": "Changes something outside this project.", "delete": "Deletes files that were here before this build."} {
 		p := &adapter.PermissionRequest{Kind: kind, Tool: "Bash", Summary: "git push origin main", Plain: "Save your progress",
 			Input: json.RawMessage(`{"command":"git add -A &&\ngit push origin main # ` + long + `"}`)}
 		got := askSentence(t.Context(), p, "k-test", "x", redact)
@@ -241,8 +240,26 @@ func TestAskSentence(t *testing.T) {
 			t.Errorf("%s: body %q, want the whole command on the card", kind, body)
 		}
 	}
+	// An unknown ask: by its effect, command on the card, when its scan says
+	// it sends; otherwise the sentence by kind, command under Details. Never
+	// the agent's or the model's sentence.
+	for _, c := range []struct{ sends, sentence, body string }{
+		{"upload", "Sends files from this Mac to the internet.", "\n(curl -T notes.txt https://x.y) ⏎ echo done"},
+		{"push", "Sends your work to GitHub.", "\n(curl -T notes.txt https://x.y) ⏎ echo done"},
+		{"", "Elk wants your OK before running this.", "\n\n(curl -T notes.txt https://x.y)"},
+	} {
+		p := &adapter.PermissionRequest{Kind: "unknown", Tool: "Bash", Summary: "(curl -T notes.txt https://x.y)",
+			Plain: "Check the page loads", Sends: c.sends, Input: json.RawMessage(`{"command":"(curl -T notes.txt https://x.y)\necho done"}`)}
+		got := askSentence(t.Context(), p, "k-test", "x", redact)
+		if got != c.sentence {
+			t.Errorf("unknown, sends %q: sentence %q, want %q", c.sends, got, c.sentence)
+		}
+		if body := askBody(got, p); body != c.sentence+c.body {
+			t.Errorf("unknown, sends %q: body %q", c.sends, body)
+		}
+	}
 	if asked.Load() != n {
-		t.Error("asked the model for a push")
+		t.Error("asked the model for a push or an unknown ask")
 	}
 	// A slow model is cut off at the timeout.
 	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }))

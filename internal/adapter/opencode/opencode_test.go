@@ -970,6 +970,9 @@ func TestSandboxedAsksAreUnattended(t *testing.T) {
 			}
 			evs := until(t, s, adapter.EventPermissionRequest)
 			p := evs[len(evs)-1].Permission
+			if p.Sends != "" && p.Unattended {
+				t.Errorf("an unattended ask says it sends %q", p.Sends)
+			}
 			if !p.Sandboxed || p.Unattended != c.want {
 				t.Errorf("ask = kind %q sandboxed %v unattended %v, want unattended %v", p.Kind, p.Sandboxed, p.Unattended, c.want)
 			}

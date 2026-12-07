@@ -331,13 +331,15 @@ build's title and goal, 3-second timeout; otherwise a sentence by kind
 ("Run a command in this project."). A sentence that is not plain (a path,
 a flag, a file name, too long) is not used.
 
-Asks that leave this Mac or the project, delete what was there, or cannot
-be read (kinds push, upload, outside, delete and unknown) always take the
-sentence by kind ("Sends your work to GitHub."), never the agent's or the
-model's, and their body has no blank line: `<sentence>\n<command>`, so the
-app shows the command on the card itself, whole (newlines shown as ` ⏎ `,
-no cut). Only install and network asks carry the agent's or the model's
-sentence.
+Asks that leave this Mac or the project, or delete what was there (kinds
+push, upload, outside and delete), always take the sentence by kind
+("Sends your work to GitHub."), never the agent's or the model's, and their
+body has no blank line: `<sentence>\n<command>`, so the app shows the
+command on the card itself, whole (newlines shown as ` ⏎ `, no cut). An
+unknown ask whose word scan says it sends is carded the same way, by its
+effect (push or upload, the request's `sends`); one that does not takes
+"Elk wants your OK before running this." with the command under Details.
+Only install and network asks carry the agent's or the model's sentence.
 
 ## The ask policy on autonomy auto: what it guards, and its limits
 

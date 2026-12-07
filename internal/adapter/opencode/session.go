@@ -757,6 +757,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	// sandboxed build on auto still asks about. A command it does not show
 	// might.
 	leaves := tc.Kind == "execute"
+	sends := "" // what a readable command that leaves does, for its card
 	switch tc.Kind {
 	case "execute":
 		var in struct{ Command, Workdir, Cwd string }
@@ -766,6 +767,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
 			unattended = claude.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
 			leaves = claude.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
+			sends = claude.SendsAs(leaves, in.Command)
 		}
 	case "fetch":
 		kind = "network"
@@ -796,7 +798,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	summary := orString(tc.Title, tc.Name)
 	s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: summary, Raw: params,
 		Permission: &adapter.PermissionRequest{ID: string(id), Tool: orString(tc.Name, tc.Kind), Kind: kind,
-			Summary: summary, Input: tc.RawInput, Unattended: unattended, Sandboxed: s.proc.sandboxed}})
+			Summary: summary, Input: tc.RawInput, Unattended: unattended, Sandboxed: s.proc.sandboxed, Sends: sends}})
 }
 
 // answer picks the once option of the kind wanted; with none, cancelled,

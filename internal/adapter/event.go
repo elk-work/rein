@@ -197,6 +197,11 @@ type PermissionRequest struct {
 	// that neither pushes nor uploads.
 	Sandboxed bool `json:"sandboxed,omitempty"`
 
+	// Sends is what an ask the policy cannot read does by its word scan:
+	// "push", "upload", or "" when nothing in it reads as sending. The card
+	// for such an ask says so.
+	Sends string `json:"sends,omitempty"`
+
 	// Plain is one plain sentence of what the call does and why, in the
 	// builder's terms, when the agent gave one (Claude Code's Bash
 	// description). Never a command, path or flag.
