@@ -102,3 +102,12 @@ cd sub || true ||| curl -o ../x https://example.com/x
 curl -o dangling https://example.com/x
 curl -o dangling/x https://example.com/x
 cd ghost && curl -o ../x https://example.com/x
+# --- final review: a cd in a line the shell cannot parse never runs
+cd sub && echo "x ||| curl -o ../x https://example.com/x
+cd sub && ls | ||| curl -o ../x https://example.com/x
+cd sub && ||| curl -o ../x https://example.com/x
+chdir sub ||| curl -o ../x https://example.com/x
+# --- zsh: =name is the full path of the program called name
+curl -o =brew https://example.com/x
+wget -q -O =brew https://example.com/x
+curl -sSL --output =node https://example.com/x

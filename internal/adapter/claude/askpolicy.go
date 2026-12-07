@@ -133,7 +133,7 @@ func (p *askPolicy) allowed(after string) {
 // except Claude Code's own settings, which decide what runs unasked.
 func (p *askPolicy) write(cwd, f string) string {
 	f, ok := unquote(f)
-	if !ok || strings.ContainsAny(f, "*?[{~$") {
+	if !ok || unplaceable(f) {
 		return askOutside
 	}
 	rel, in := p.inside(cwd, f)
@@ -820,7 +820,7 @@ func (p *askPolicy) allInside(args []string, cwd string) string {
 			continue
 		}
 		a, ok := unquote(a)
-		if !ok || strings.ContainsAny(a, "*?[{~$") {
+		if !ok || unplaceable(a) {
 			return askOutside
 		}
 		if rel, in := p.inside(cwd, a); !in || guarded(rel) {
@@ -840,7 +840,7 @@ func (p *askPolicy) remove(args []string, cwd string) string {
 		}
 		paths++
 		a, ok := unquote(a)
-		if !ok || strings.ContainsAny(a, "*?[{~$") {
+		if !ok || unplaceable(a) {
 			return askDelete
 		}
 		rel, in := p.inside(cwd, a)
@@ -983,4 +983,11 @@ func stripQuotedHeredocs(cmd string) string {
 		}
 		cmd = cmd[:i] + "HEREDOC" + rest[after+1:]
 	}
+}
+
+// unplaceable is a path the shell rewrites before the program sees it: a
+// glob, a home or variable expansion, or zsh's `=name`, which becomes the
+// full path of the program called name.
+func unplaceable(path string) bool {
+	return strings.ContainsAny(path, "*?[{~$") || strings.HasPrefix(path, "=")
 }

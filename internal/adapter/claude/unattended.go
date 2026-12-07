@@ -29,7 +29,9 @@ import (
 //     .claude folder.
 //
 // Anything else keeps its kind and asks.
-var safeWord = regexp.MustCompile(`^[A-Za-z0-9@._:/=+,%~^-]+$`)
+// A word may hold `=` but never start with it: zsh turns `=name` into the
+// full path of the program called name.
+var safeWord = regexp.MustCompile(`^[A-Za-z0-9@._:/+,%~^-][A-Za-z0-9@._:/=+,%~^-]*$`)
 
 // tool is one program's unattended form: its subcommands (nil for none),
 // its bare flags, and its flags that take a value, with the check on it.
@@ -283,7 +285,7 @@ func (p *askPolicy) remotes() map[string]bool {
 }
 
 // cdWords are the commands that move the shell.
-var cdWords = set("cd", "pushd", "popd")
+var cdWords = set("cd", "pushd", "popd", "chdir")
 
 // noteCd marks the session's folder uncertain after any cd but a plain one:
 // `cd <dir>` alone, or first in an `&&` chain, unquoted, into a folder that
@@ -305,7 +307,7 @@ func (p *askPolicy) noteCd(cmd string) {
 	first, _, _ := strings.Cut(cmd, "&&")
 	words := strings.Split(strings.Trim(first, " "), " ")
 	plain := cds == 1 && len(words) == 2 && words[0] == "cd" && !oddSpace(cmd) &&
-		safeWord.MatchString(words[1]) && !strings.HasPrefix(words[1], "~")
+		safeWord.MatchString(words[1]) && !strings.HasPrefix(words[1], "~") && readable(cmd)
 	if plain {
 		dir := words[1]
 		if !filepath.IsAbs(dir) {
@@ -318,4 +320,22 @@ func (p *askPolicy) noteCd(cmd string) {
 	if !plain {
 		p.uncertainCwd = true
 	}
+}
+
+// readable is a command whose every `&&` part is non-empty and made only of
+// plain words. A line the shell cannot parse (`cd sub && echo "x`) runs
+// nothing, its cd included, so the policy must not follow that cd.
+func readable(cmd string) bool {
+	for _, part := range strings.Split(cmd, "&&") {
+		words := strings.Fields(part)
+		if len(words) == 0 {
+			return false
+		}
+		for _, w := range words {
+			if !safeWord.MatchString(w) {
+				return false
+			}
+		}
+	}
+	return true
 }

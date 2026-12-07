@@ -292,3 +292,16 @@ func TestShellUnattendedDirectory(t *testing.T) {
 		}
 	}
 }
+
+// zsh expands `=name` to the full path of a program, so a write to one is
+// outside the worktree in either mode.
+func TestZshEqualsIsOutside(t *testing.T) {
+	wt := policyWorktree(t)
+	for _, c := range []string{"cp a =brew", "echo hi > =brew", "rm =brew", "tee =brew"} {
+		p := newAskPolicy(wt, func(string) bool { return false })
+		in, _ := json.Marshal(map[string]string{"command": c})
+		if _, ask, _ := p.classify("Bash", in); !ask {
+			t.Errorf("%q runs free; want an ask", c)
+		}
+	}
+}
