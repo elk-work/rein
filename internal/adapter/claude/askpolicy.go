@@ -1029,23 +1029,132 @@ func mayLeave(cmd string, read bool) bool {
 		return true
 	}
 	words := shellWords(cmd)
-	fetch := false
-	for _, w := range words {
-		if b := path.Base(w); b == "curl" || b == "wget" || b == "http" || b == "xh" {
-			fetch = true
-		}
-	}
 	for i, w := range words {
 		if leaveWords[path.Base(w)] && !(w == "push" && i > 0 && words[i-1] == "stash") {
 			return true
 		}
-		// A fetch's short flags run together: -sSd, -XPOST. A fetch that
-		// sends only to this Mac (a preview server) sends nothing off it.
-		if fetch && (sendFlags[w] || len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.ContainsAny(w[1:], "dFTX")) {
-			return !localOnly(cmd)
+	}
+	segs, quoted, ok := segments(cmd)
+	if !ok {
+		return fetchSends(cmd) // unbalanced quotes: the whole line, as one
+	}
+	// Send flags and hosts count only in a segment that runs a fetch: a
+	// preview server's `python3 -m http.server -d dist` is not curl's -d.
+	for _, seg := range segs {
+		if fetchSegment(seg) && fetchSends(seg) {
+			return true
+		}
+	}
+	// Quoted text may be a script (`python3 -c "…curl -T f …"`): scanned as
+	// a line of its own.
+	for _, q := range quoted {
+		if mayLeave(q, false) {
+			return true
 		}
 	}
 	return false
+}
+
+// fetchSends is a fetch that sends a body off this Mac in text: a send
+// flag, with a fetch named in it and a host that is not this Mac's.
+func fetchSends(text string) bool {
+	words := shellWords(text)
+	fetch := false
+	for _, w := range words {
+		if b := path.Base(w); fetchWords[b] {
+			fetch = true
+		}
+	}
+	for _, w := range words {
+		// A fetch's short flags run together: -sSd, -XPOST. A fetch that
+		// sends only to this Mac (a preview server) sends nothing off it.
+		if fetch && (sendFlags[w] || len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.ContainsAny(w[1:], "dFTX")) {
+			return !localOnly(text)
+		}
+	}
+	return false
+}
+
+var fetchWords = set("curl", "wget", "http", "xh")
+
+// wrappers run the command after them: skipped to find a segment's command.
+var wrappers = set("nohup", "sudo", "time", "env", "nice", "exec", "command", "builtin", "caffeinate", "timeout",
+	"stdbuf", "xargs")
+
+var envAssign = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// fetchSegment is a segment whose command, past env assignments and
+// wrappers (and their flags and numbers), is a fetch.
+func fetchSegment(seg string) bool {
+	for _, w := range strings.Fields(seg) {
+		if w = strings.Trim(w, `"'`); w == "" {
+			continue
+		}
+		switch {
+		case envAssign.MatchString(w), wrappers[path.Base(w)], strings.HasPrefix(w, "-"):
+			continue
+		case w[0] >= '0' && w[0] <= '9': // timeout 5, nice 10
+			continue
+		}
+		return fetchWords[path.Base(w)]
+	}
+	return false
+}
+
+// segments cuts a command line at unquoted ; && || | & newlines, subshell
+// parentheses and backticks, and returns the contents of its quoted strings
+// too. ok is false when a quote does not close. A redirect's & (2>&1, &>)
+// does not cut.
+func segments(cmd string) (segs, quoted []string, ok bool) {
+	var cur, q strings.Builder
+	var quote rune
+	flush := func() {
+		if t := strings.TrimSpace(cur.String()); t != "" {
+			segs = append(segs, t)
+		}
+		cur.Reset()
+	}
+	rs := []rune(cmd)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		switch {
+		case quote != 0:
+			if r == '\\' && quote == '"' && i+1 < len(rs) {
+				cur.WriteRune(r)
+				q.WriteRune(r)
+				i++
+				cur.WriteRune(rs[i])
+				q.WriteRune(rs[i])
+				continue
+			}
+			if r == quote {
+				quote = 0
+				quoted = append(quoted, q.String())
+				q.Reset()
+			} else {
+				q.WriteRune(r)
+			}
+			cur.WriteRune(r)
+		case r == '\\' && i+1 < len(rs):
+			cur.WriteRune(r)
+			i++
+			cur.WriteRune(rs[i])
+		case r == '\'' || r == '"':
+			quote = r
+			cur.WriteRune(r)
+		case r == '&' && (i > 0 && (rs[i-1] == '>' || rs[i-1] == '<') || i+1 < len(rs) && rs[i+1] == '>'):
+			cur.WriteRune(r)
+		case strings.ContainsRune(";&|()`\n", r):
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if quote != 0 {
+		return nil, nil, false
+	}
+	flush()
+	return segs, quoted, true
 }
 
 // shellWords is a command line cut at whitespace and shell punctuation, for
