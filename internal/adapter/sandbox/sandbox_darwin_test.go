@@ -181,6 +181,50 @@ func TestRootsStayPut(t *testing.T) {
 		cmd.Dir = root
 		return cmd.Run()
 	}
+	// packed-refs is allowed by exact name, never resolved: a link planted
+	// there does not carry the rule to its target.
+	common := filepath.Join(main, ".git")
+	target := filepath.Join(elsewhere, "target")
+	if err := os.Symlink(target, filepath.Join(common, "packed-refs")); err != nil {
+		t.Fatal(err)
+	}
+	planted, err := Profile(ctx, work, []string{cache}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(planted, target) {
+		t.Errorf("the profile names the planted link's target:\n%s", planted)
+	}
+	unplanted := profile
+	profile = planted
+	for _, script := range []string{"echo x > " + target, "echo x > " + filepath.Join(common, "packed-refs")} {
+		_ = sh(script)
+		if _, err := os.Stat(target); err == nil {
+			t.Fatalf("%q wrote the planted link's target", script)
+		}
+	}
+	if sh("echo x > "+filepath.Join(common, "packed-refs.lock")+" && rm "+filepath.Join(common, "packed-refs.lock")) != nil {
+		t.Error("packed-refs.lock is not writable")
+	}
+	if sh("echo x > "+filepath.Join(common, "packed-refs-evil")) == nil {
+		t.Error("a name that only starts with packed-refs is writable")
+	}
+	_ = os.Remove(filepath.Join(common, "packed-refs"))
+	profile = unplanted
+
+	// .claude or .git as a link would carry their deny elsewhere: no profile.
+	if err := os.MkdirAll(filepath.Join(work, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub", filepath.Join(work, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Profile(ctx, work, []string{cache}, nil); !errors.Is(err, ErrSymlinkRoot) {
+		t.Errorf("a linked .claude: %v, want ErrSymlinkRoot", err)
+	}
+	_ = os.Remove(filepath.Join(work, ".claude"))
+
+	// Then the roots themselves, destructively.
 	for _, r := range append([]string{work, cache}, git...) {
 		if sh("touch "+r+"/child && rm "+r+"/child") != nil {
 			t.Errorf("%s: its children are not writable", r)

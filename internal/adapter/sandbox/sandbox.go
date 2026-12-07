@@ -53,8 +53,12 @@ func CacheEnv(cache string) map[string]string {
 // are resolved through symlinks (/tmp, /var); a path not there yet is taken
 // as given, resolved as far as it exists.
 func Profile(ctx context.Context, wt string, allow, deny []string) (string, error) {
-	if err := notLink(wt); err != nil {
-		return "", err
+	// The worktree, and its .git and .claude, which are denied by path: a
+	// link there would carry the deny somewhere else.
+	for _, p := range []string{wt, filepath.Join(wt, ".git"), filepath.Join(wt, ".claude")} {
+		if err := notLink(p); err != nil {
+			return "", err
+		}
 	}
 	work, err := filepath.EvalSymlinks(wt)
 	if err != nil {
@@ -63,10 +67,6 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 	git, err := GitWritePaths(ctx, work)
 	if err != nil {
 		return "", err
-	}
-	if len(git) > 0 {
-		// A commit, and deleting a branch, lock and rewrite packed-refs.
-		git = append(git, filepath.Join(filepath.Dir(git[0]), "packed-refs")+"*")
 	}
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n(deny file-write*)\n")
@@ -92,6 +92,16 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 		if err := rule("allow", p); err != nil {
 			return "", err
 		}
+	}
+	if len(git) > 0 {
+		// A commit, and deleting a branch, lock and rewrite packed-refs:
+		// exactly these three names, never resolved (a link planted there
+		// must not move the rule), under the common dir, already resolved.
+		common := filepath.Dir(git[0])
+		if strings.ContainsAny(common, "\n\"\\") {
+			return "", fmt.Errorf("sandbox: cannot write a rule for %q", common)
+		}
+		fmt.Fprintf(&b, "(allow file-write* (regex #\"^%s/packed-refs(\\.lock|\\.new)?$\"))\n", regexp.QuoteMeta(common))
 	}
 	// Each root itself stays put: what is under it is writable, but the root
 	// cannot be moved, removed or swapped for a link that the next profile

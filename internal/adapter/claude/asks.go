@@ -219,8 +219,8 @@ func ShellUnattended(worktree, dir, command string) bool {
 func ShellLeaves(worktree, dir, command string) bool {
 	p := newAskPolicy(worktree, func(string) bool { return true })
 	p.cwd, _ = p.cwdInside(dir)
-	p.command(command)
-	return p.sends || mayLeave(command)
+	kind, _ := p.command(command)
+	return p.sends || mayLeave(command, kind != askUnknown)
 }
 
 // SendsAs is what a command that sends does, for its card: "push" when it
@@ -229,7 +229,7 @@ func SendsAs(sends bool, command string) string {
 	if !sends {
 		return ""
 	}
-	words := shellWords(proseless(command))
+	words := shellWords(proseless(command)) // a label only: a message saying push is not one
 	for i, w := range words {
 		if w == "push" && (i == 0 || words[i-1] != "stash") {
 			return "push"

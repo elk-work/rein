@@ -117,7 +117,7 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 		}
 		_ = json.Unmarshal(input, &in)
 		kind, after := p.command(in.Command)
-		p.sends = p.sends || mayLeave(in.Command)
+		p.sends = p.sends || mayLeave(in.Command, kind != askUnknown)
 		if kind == "" {
 			p.cwd = after
 			return "", false, ""
@@ -1018,8 +1018,13 @@ var sendFlags = set("-d", "--data", "--data-binary", "--data-raw", "--data-urlen
 // ponytail: a word list, not a parser; a nested interpreter (python -c,
 // node -e) or a plainly named script that sends data is not seen, an
 // accepted limit (Nathanael wants autopilot).
-func mayLeave(cmd string) bool {
-	cmd = proseless(cmd)
+func mayLeave(cmd string, read bool) bool {
+	if read {
+		// Prose comes out only of a line the policy read (git commit -m,
+		// the commit recipe's heredoc): in one it could not, a "message" may
+		// be a shell's script (bash -cm "git push").
+		cmd = proseless(cmd)
+	}
 	if indirect(cmd) {
 		return true
 	}
@@ -1077,6 +1082,10 @@ func localOnly(cmd string) bool {
 				return false
 			}
 			host = u.Hostname()
+		case numericHost.MatchString(w):
+			// 2130706433, 0x7f000001: an address with no dots, which curl
+			// takes and this check cannot place.
+			return false
 		case strings.HasPrefix(w, "-"):
 			continue
 		case hostPort.MatchString(w):
@@ -1100,6 +1109,9 @@ func localOnly(cmd string) bool {
 	}
 	return hosts > 0
 }
+
+// numericHost is an IPv4 address written as one number, decimal or hex.
+var numericHost = regexp.MustCompile(`^([0-9]{8,}|0[xX][0-9a-fA-F]+)(:[0-9]+)?(/.*)?$`)
 
 // hostValueFlags take a value that is not a host: a header, an output file.
 var hostValueFlags = set("-H", "--header", "-o", "--output", "-O", "--output-document")
@@ -1193,6 +1205,7 @@ var heredocStart = regexp.MustCompile(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?
 // or a backtick) stays.
 func proseless(cmd string) string {
 	runs := func(v string) bool { return strings.Contains(v, "$(") || strings.Contains(v, "`") }
+	cmd = stripQuotedHeredocs(cmd) // the commit recipe's $(cat <<'EOF' … EOF)
 	cmd = messageFlag.ReplaceAllStringFunc(cmd, func(m string) string {
 		if runs(m) {
 			return m

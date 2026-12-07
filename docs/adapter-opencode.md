@@ -223,12 +223,16 @@ case, as part of a word: `build:prod`); a `./x` script, or one run with
 `sh`/`bash`/`zsh`, whose file name has one; and any git subcommand git
 does not have (an alias). The scan only decides whether an ask the policy
 already raises is answered unasked: a command the policy runs free
-(`grep -rn push src`, `git log --grep upload`) stays free. Before the scan,
-message values (`-m`, `-am`, `--message`) and heredoc bodies are taken
-out, unless they run a command (`$(...)`, a backtick), so `git commit -m
-"Add push notifications"` is not a push. A word with a dot and no scheme
+(`grep -rn push src`, `git log --grep upload`) stays free. On a line the
+policy read (`git commit -m`, Claude Code's `$(cat <<'EOF' … EOF)` commit
+recipe), message values (`-m`, `-am`, `--message`) and heredoc bodies come
+out before the scan, unless they run a command (`$(...)`, a backtick), so
+`git commit -m "Add push notifications"` is not a push. A line it could not
+read is scanned whole: there a "message" may be a shell's script (`bash
+-cm "git push"`), so a subshell'd commit with "push" in its message asks. A word with a dot and no scheme
 (`evil.example/x`) counts as a host for the local check, unless it starts
-with `@` or follows `-H`/`-o`. Accepted limit: a nested
+with `@` or follows `-H`/`-o`, and an address written as one number
+(`2130706433`, `0x7f000001`) is never local. Accepted limit: a nested
 interpreter (`python -c`, `node -e`) or a plainly named script that sends
 data runs unasked. Network stays open: reads, fetches and installs reach
 the internet as before.
@@ -238,7 +242,9 @@ allowed only to:
 
 - the build's worktree;
 - the git storage a commit needs: the shared `objects`, `refs`, `logs/refs`
-  and `packed-refs*` of the repository's common dir, and the worktree's own
+  of the repository's common dir, and exactly its `packed-refs`,
+  `packed-refs.lock` and `packed-refs.new` (by name, never resolved, so a
+  link planted there does not move the rule), and the worktree's own
   git dir (`<common>/worktrees/<name>`: its index and HEAD). Never the
   common dir's `config` or `hooks`, which Rein's own git and the person's
   read outside any sandbox;
@@ -278,7 +284,8 @@ Rein's cache, Claude Code's transcript folder, OpenCode's homes) is denied
 as a literal path: what is under it is writable, but the root cannot be
 moved, removed or swapped for a symbolic link that the next profile would
 resolve through. Rein makes each root before the agent starts. A root
-that is already a symbolic link writes no profile, and a sandboxed build
+that is already a symbolic link writes no profile, nor does a worktree
+whose `.git` or `.claude` is one (their denies would land on the target), and a sandboxed build
 in a linked worktree does not start at all, rather than run unsandboxed.
 AppleEvents are denied (`appleevent-send`, and the
 `com.apple.coreservices.appleevents` service): a build cannot script
@@ -336,8 +343,9 @@ push, upload, outside and delete), always take the sentence by kind
 ("Sends your work to GitHub."), never the agent's or the model's, and their
 body has no blank line: `<sentence>\n<command>`, so the app shows the
 command on the card itself, whole (newlines shown as ` ⏎ `, no cut). An
-unknown ask whose word scan says it sends is carded the same way, by its
-effect (push or upload, the request's `sends`); one that does not takes
+ask of any other kind whose word scan says it sends (an unknown line, or a
+`network` one that posts) is carded the same way, by its effect (push or
+upload, the request's `sends`); an unknown one that does not takes
 "Elk wants your OK before running this." with the command under Details.
 Only install and network asks carry the agent's or the model's sentence.
 

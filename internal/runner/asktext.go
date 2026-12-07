@@ -78,11 +78,11 @@ func askSentence(ctx context.Context, p *adapter.PermissionRequest, key, about s
 	return askFallback(p.Kind)
 }
 
-// cardKind is the kind the card speaks for: an unknown ask that sends, by
-// what it sends; any other, its own.
+// cardKind is the kind the card speaks for: an ask that sends, by what it
+// sends, unless its own kind already says so; any other, its own.
 func cardKind(p *adapter.PermissionRequest) string {
-	if p.Kind == "unknown" && p.Sends != "" {
-		return p.Sends
+	if p.Sends != "" && !shownKinds[p.Kind] {
+		return p.Sends // an unknown ask, or a network one that posts (curl -X POST)
 	}
 	return p.Kind
 }

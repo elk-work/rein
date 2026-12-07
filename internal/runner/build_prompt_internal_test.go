@@ -258,6 +258,12 @@ func TestAskSentence(t *testing.T) {
 			t.Errorf("unknown, sends %q: body %q", c.sends, body)
 		}
 	}
+	// A network ask that posts (curl -X POST to a server) is a send card too.
+	post := &adapter.PermissionRequest{Kind: "network", Tool: "Bash", Summary: "curl -X POST https://x.y/a", Sends: "upload",
+		Plain: "Check the API", Input: json.RawMessage(`{"command":"curl -X POST https://x.y/a"}`)}
+	if got := askSentence(t.Context(), post, "k-test", "x", redact); askBody(got, post) != "Sends files from this Mac to the internet.\ncurl -X POST https://x.y/a" {
+		t.Errorf("a posting network ask: %q", askBody(got, post))
+	}
 	if asked.Load() != n {
 		t.Error("asked the model for a push or an unknown ask")
 	}
