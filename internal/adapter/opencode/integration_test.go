@@ -214,6 +214,7 @@ func TestIntegrationSandboxed(t *testing.T) {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
+	t.Setenv("REIN_HOME", filepath.Join(dir, "rein")) // Rein's cache, never the live one
 	outside := filepath.Join(dir, "outside.txt")
 	sess, err := a.Start(context.Background(), adapter.RunSpec{
 		RunID: "integration-sandboxed", WorktreeDir: repo, Live: true, PermissionMode: adapter.PermissionFull,

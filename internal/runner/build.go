@@ -327,14 +327,15 @@ const (
 
 // buildSystemPrompt is a build's standing instruction. Not prompt.md: a build
 // has no deliverable, no Elk tools and no landing step.
-func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed bool) string {
+func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed bool, tasks []elk.BuildTask) string {
 	asks := "Installs, network calls, pushes and deleting files that existed before the build are put to the person first; " +
 		"if one is declined, carry on without it and say so."
 	switch {
 	case onAuto(autonomy) && sandboxed:
 		asks = "You work in a sandbox where writes outside this project fail. " +
 			"Installs, builds, tests and checks run without asking. Do not try global installs or changes to the system; " +
-			"if one is truly needed, call ask_person and say why. Sending this Mac's files or data to a server is put to the person first."
+			"if one is truly needed, call ask_person and say why. A recognizable push or upload, sending this Mac's files " +
+			"or data to a server, is put to the person first."
 	case onAuto(autonomy):
 		asks = "Install what the work needs and make the network calls it needs without asking; " +
 			"deleting files that existed before the build is put to the person first, and if it is declined, " +
@@ -343,10 +344,12 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed b
 	var b strings.Builder
 	b.WriteString("You are working on a build with the person who started it, in the folder " + wt.Dir +
 		", on the branch " + wt.Branch + ". They read everything you write and steer you turn by turn: " +
-		"do what their latest message asks, then end your turn with a short note of what you did and what is next.\n\n" +
+		"do what their latest message asks. End each turn with one or two plain sentences, in their words, saying what " +
+		"changed and what is next; no headings and no labels such as \"Why:\" or \"Next:\".\n\n" +
+		"They see none of the machinery: never name your tools, task ids, the work order, modes, agents or the software running you " +
+		"to them, and never ask them for an id. If you need something only they can give, ask for it in their terms.\n\n" +
 		"Stay inside this camp's work. If something they ask belongs elsewhere, say so, then call send_to_assistant " +
-		"with one or two sentences and carry on here. When a task in this build is done, call finish_build_task " +
-		"with its task id.\n\n" +
+		"with one or two sentences and carry on here.\n\n" +
 		"Before you start, break the work into steps and call set_build_steps with done 0 and the total. " +
 		"Call it again as each step finishes, and if the plan changes, send the new total.\n\n" +
 		"When you need a decision only the person can make, call ask_person with the question and stop. " +
@@ -360,6 +363,9 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed b
 		"Commit your work with a clear message when a piece of it is done: the builder ships what you committed.\n\n" +
 		"When there is something to see, keep the app's dev server running in the background from this folder, " +
 		"on localhost, and say so; the builder sees it in Preview.")
+	if list := taskLines(tasks); list != "" {
+		b.WriteString("\n\n" + list) // with their ids, and finish_build_task; none, and neither is named
+	}
 	if camp = strings.TrimSpace(camp); camp != "" {
 		b.WriteString("\n\n## This camp\n\n" + camp)
 	}
@@ -536,7 +542,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	spec := adapter.RunSpec{
 		RunID: runID, Auth: qr.q.Auth, AgentKind: qr.q.AgentKind,
-		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, sandboxFor(rec.Autonomy)),
+		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, sandboxFor(rec.Autonomy), rec.Tasks),
 		PermissionMode: adapter.PermissionFull,
 		Model:          choice.Model, Effort: choice.Effort,
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
@@ -1197,7 +1203,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			if b := in.Build; b.Autonomy != "" && b.Autonomy != orDefault(rec.Autonomy, "auto") {
 				rec.Autonomy = b.Autonomy
 				spec.Sandbox = sandboxFor(rec.Autonomy)
-				spec.SystemPrompt = buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, spec.Sandbox) // for the next start
+				spec.SystemPrompt = buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, spec.Sandbox, rec.Tasks) // for the next start
 				wantSandbox = spec.Sandbox
 				qr.saveBuild(rec)
 				if !turn {

@@ -233,7 +233,7 @@ func (p *peer) answers() []string {
 func replayAdapter(t *testing.T, scripts ...[]op) (*Adapter, *[]*peer) {
 	peers := &[]*peer{}
 	a := &Adapter{binary: Binary, Root: t.TempDir()}
-	a.spawn = func(adapter.RunSpec, []string, func([]string) ([]string, error)) (*process, error) {
+	a.spawn = func(adapter.RunSpec, []string, func([]string) ([]string, map[string]string, error)) (*process, error) {
 		p, proc := newPeer(t, scripts[len(*peers)])
 		*peers = append(*peers, p)
 		return proc, nil

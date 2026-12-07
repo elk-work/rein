@@ -1571,7 +1571,7 @@ func TestAutonomyAutoAllowsInstallsAndNetwork(t *testing.T) {
 	}
 	_ = s.Emit(ask("p3", "delete"))
 	waitFor(t, "the delete asked", func() bool { return len(h.reports("ask")) == 1 })
-	if got := h.reports("ask"); got[0] != "Delete files in this project.\n\ndelete p3" {
+	if got := h.reports("ask"); got[0] != "Deletes files that were here before this build.\ndelete p3" {
 		t.Errorf("asks = %q, want only the delete", got)
 	}
 	b.push(map[string]any{"answer": map[string]any{"kind": "answer", "body": "deny"}})

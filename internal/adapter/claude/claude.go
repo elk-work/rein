@@ -488,18 +488,19 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	}
 
 	argv := append([]string{bin}, args...)
+	env := childEnv(spec.InheritedEnv(), spec.Env)
 	if spec.Sandbox {
 		// Unavailable, or the profile does not start: as before, and the
 		// session says so (Sandboxed), so its asks go to the person.
-		if wrapped, err := sandboxArgv(ctx, spec.WorktreeDir, argv); err == nil {
-			argv, s.sandboxed = wrapped, true
+		if wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, argv); err == nil {
+			argv, env, s.sandboxed = wrapped, childEnv(env, caches), true
 		} else {
 			s.sandboxWhy = err.Error()
 		}
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.WorktreeDir
-	cmd.Env = childEnv(spec.InheritedEnv(), spec.Env)
+	cmd.Env = env
 	setProcAttr(cmd)
 
 	stdin, err := cmd.StdinPipe()

@@ -118,6 +118,9 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 		_ = json.Unmarshal(input, &in)
 		kind, after := p.command(in.Command)
 		p.sends = p.sends || mayLeave(in.Command)
+		if kind == "" && p.sends {
+			kind = askUpload // a free command that ships something by name (indirect)
+		}
 		if kind == "" {
 			p.cwd = after
 			return "", false, ""
@@ -1011,12 +1014,17 @@ var sendFlags = set("-d", "--data", "--data-binary", "--data-raw", "--data-urlen
 	"--form-string", "-T", "--upload-file", "-X", "--request", "--post-data", "--post-file", "--body-data",
 	"--body-file", "--method")
 
-// mayLeave is a word scan for a push or an upload anywhere in a command
-// line, quoted, in a subshell or not: what a sandboxed build on auto still
-// asks about when the policy cannot read the line. It errs toward asking.
+// mayLeave is a word scan for a recognizable push or upload anywhere in a
+// command line, quoted, in a subshell or not, directly or through a script
+// or alias whose name says so (indirect): what a sandboxed build on auto
+// still asks about. It errs toward asking.
 // ponytail: a word list, not a parser; a nested interpreter (python -c,
-// node -e) that sends data is not seen.
+// node -e) or a plainly named script that sends data is not seen, an
+// accepted limit (Nathanael wants autopilot).
 func mayLeave(cmd string) bool {
+	if indirect(cmd) {
+		return true
+	}
 	words := shellWords(cmd)
 	fetch := false
 	for _, w := range words {
@@ -1045,6 +1053,9 @@ func shellWords(cmd string) []string {
 	})
 }
 
+// hostPort is a URL with no scheme: host:port, then a path or nothing.
+var hostPort = regexp.MustCompile(`^(\[[^\]]*\]|[^:/\[]+):[0-9]+(/|$)`)
+
 // loopback are the hosts that never leave this Mac.
 var loopback = set("localhost", "127.0.0.1", "::1", "0.0.0.0")
 
@@ -1066,13 +1077,13 @@ func localOnly(cmd string) bool {
 		case strings.HasPrefix(w, "-") || !strings.Contains(w, ":"):
 			continue
 		default:
-			// host:port, user@host:path, [::1]:port
-			h, _, _ := strings.Cut(w, "]")
-			if strings.HasPrefix(w, "[") {
-				host = strings.TrimPrefix(h, "[")
-			} else {
-				host, _, _ = strings.Cut(w, ":")
+			// host:port[/path] or [::1]:port, as curl takes it; a header
+			// (Accept:json) has no port.
+			m := hostPort.FindStringSubmatch(w)
+			if m == nil {
+				continue
 			}
+			host = strings.Trim(m[1], "[]")
 			if i := strings.LastIndexByte(host, '@'); i >= 0 {
 				host = host[i+1:]
 			}
@@ -1083,4 +1094,72 @@ func localOnly(cmd string) bool {
 		hosts++
 	}
 	return hosts > 0
+}
+
+// leaveName is a script, target or file name that says it ships something.
+var leaveName = regexp.MustCompile(`(?i)deploy|publish|release|ship|push|upload|sync|prod`)
+
+// gitCommands are git's own subcommands; any other is an alias or an
+// extension, which may run anything, so it asks.
+var gitCommands = set("add", "am", "archive", "bisect", "branch", "bundle", "checkout", "cherry-pick", "clean",
+	"clone", "commit", "describe", "diff", "fetch", "format-patch", "gc", "grep", "init", "log", "maintenance",
+	"merge", "mv", "notes", "pull", "rebase", "reset", "restore", "revert", "rm", "shortlog", "show",
+	"sparse-checkout", "stash", "status", "submodule", "switch", "tag", "worktree", "config", "mergetool",
+	"pack-refs", "prune", "reflog", "remote", "repack", "replace", "annotate", "blame", "count-objects", "fsck",
+	"help", "merge-tree", "rerere", "show-branch", "verify-commit", "verify-tag", "version", "whatchanged",
+	"apply", "checkout-index", "commit-graph", "commit-tree", "hash-object", "index-pack", "merge-file",
+	"mktag", "mktree", "read-tree", "symbolic-ref", "update-index", "update-ref", "write-tree", "cat-file",
+	"cherry", "diff-files", "diff-index", "diff-tree", "for-each-ref", "ls-files", "ls-remote", "ls-tree",
+	"merge-base", "name-rev", "rev-list", "rev-parse", "show-ref", "var", "check-attr", "check-ignore",
+	"check-ref-format", "column", "interpret-trailers", "patch-id", "stripspace", "range-diff", "difftool",
+	"lfs")
+
+// indirect is a push or an upload behind a name: a package script or make
+// target whose name says so, a script file whose name says so, or a git
+// subcommand git does not have (an alias).
+func indirect(cmd string) bool {
+	words := strings.FieldsFunc(cmd, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`'\"{}<>$", r)
+	})
+	for i, w := range words {
+		next := func(from int) string { // the first operand from words[from]
+			for j := from; j < len(words); j++ {
+				if !strings.HasPrefix(words[j], "-") && !strings.Contains(words[j], "=") {
+					return words[j]
+				}
+			}
+			return ""
+		}
+		switch b := path.Base(w); {
+		case (b == "npm" || b == "pnpm" || b == "yarn" || b == "bun") && i+1 < len(words) && words[i+1] == "run":
+			if leaveName.MatchString(next(i + 2)) {
+				return true
+			}
+		case b == "make" || b == "gmake":
+			for _, t := range words[i+1:] {
+				if !strings.HasPrefix(t, "-") && leaveName.MatchString(t) {
+					return true
+				}
+			}
+		case b == "sh" || b == "bash" || b == "zsh":
+			if leaveName.MatchString(path.Base(next(i + 1))) {
+				return true
+			}
+		case strings.HasPrefix(w, "./") && leaveName.MatchString(b):
+			return true
+		case b == "git":
+			// Past git's own options to its subcommand; -C and -c take a value.
+			j := i + 1
+			for j < len(words) && strings.HasPrefix(words[j], "-") {
+				if words[j] == "-C" || words[j] == "-c" {
+					j++
+				}
+				j++
+			}
+			if j < len(words) && !gitCommands[words[j]] {
+				return true
+			}
+		}
+	}
+	return false
 }

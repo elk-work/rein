@@ -17,12 +17,21 @@ import (
 // CLAUDE_CONFIG_DIR would move all of it, but logs Claude Code out: its
 // login is in the keychain under the default folder. Verified with 2.1.337:
 // a session starts, runs Bash, commits and resumes with only this.
-func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string, error) {
+// Package caches go to Rein's own (sandbox.CacheDir), through env, which
+// the session's environment must take on.
+func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string, map[string]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	allow := sandbox.Caches(home)
+	cache, err := sandbox.CacheDir()
+	if err == nil {
+		err = os.MkdirAll(cache, 0o700)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	allow := []string{cache}
 	dirs := []string{worktree}
 	if r, err := filepath.EvalSymlinks(worktree); err == nil && r != worktree {
 		dirs = append(dirs, r)
@@ -32,9 +41,10 @@ func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string,
 	}
 	profile, err := sandbox.Profile(ctx, worktree, allow, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return wrapSandbox(ctx, profile, argv)
+	wrapped, err := wrapSandbox(ctx, profile, argv)
+	return wrapped, sandbox.CacheEnv(cache), err
 }
 
 // nonAlnum is what Claude Code turns into dashes in a project's folder name.

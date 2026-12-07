@@ -16,21 +16,34 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/worktree"
 )
 
 // Exe is macOS's sandbox launcher.
 const Exe = "/usr/bin/sandbox-exec"
 
-// Caches are the package caches under home a build's installs write to,
-// whether or not they exist yet.
-func Caches(home string) []string {
-	var out []string
-	for _, p := range []string{".npm", ".cache", "Library/Caches", "Library/pnpm", "go/pkg/mod", ".cargo/registry",
-		".cargo/git", ".bun/install"} {
-		out = append(out, filepath.Join(home, p))
+// CacheDir is Rein's own shared package cache for sandboxed builds,
+// <rein home>/caches: a build writes there, never into the person's own
+// caches (~/.npm, ~/Library/Caches, ~/go/pkg/mod), which their unsandboxed
+// tools read.
+func CacheDir() (string, error) {
+	d, err := config.Dir()
+	if err != nil {
+		return "", err
 	}
-	return out
+	return filepath.Join(d, "caches"), nil
+}
+
+// CacheEnv points a build's package managers and build caches at cache.
+func CacheEnv(cache string) map[string]string {
+	env := map[string]string{}
+	for k, sub := range map[string]string{"npm_config_cache": "npm", "npm_config_store_dir": "pnpm",
+		"CARGO_HOME": "cargo", "GOMODCACHE": "go-mod", "GOCACHE": "go-build", "BUN_INSTALL_CACHE_DIR": "bun",
+		"PIP_CACHE_DIR": "pip", "UV_CACHE_DIR": "uv", "XDG_CACHE_HOME": "xdg"} {
+		env[k] = filepath.Join(cache, sub)
+	}
+	return env
 }
 
 // Profile is the SBPL for an agent working in wt: every write denied
@@ -90,6 +103,9 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 	for _, t := range temps {
 		fmt.Fprintf(&b, "(deny file-write* (regex #\"^%s/rein-\"))\n", regexp.QuoteMeta(resolve(t)))
 	}
+	// No AppleEvents: a sandboxed agent cannot script other apps (Terminal,
+	// Finder, System Events) into doing what it may not.
+	b.WriteString("(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))\n")
 	return b.String(), nil
 }
 

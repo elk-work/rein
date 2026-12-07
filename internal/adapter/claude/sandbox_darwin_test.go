@@ -16,6 +16,7 @@ import (
 // Claude Code starts inside the profile, which keeps the person's own
 // settings out of its reach.
 func TestClaudeStartsInTheSandbox(t *testing.T) {
+	t.Setenv("REIN_HOME", t.TempDir()) // Rein\'s cache, never the live one
 	bin, err := exec.LookPath("claude")
 	if err != nil {
 		t.Skip("claude is not on PATH")
@@ -24,7 +25,7 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 	if out, err := exec.Command("git", "init", "-q", wt).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)
 	}
-	argv, err := sandboxArgv(t.Context(), wt, []string{bin, "--version"})
+	argv, _, err := sandboxArgv(t.Context(), wt, []string{bin, "--version"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,7 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 	// Opened for appending, nothing written: harmless if the sandbox fails.
 	home, _ := os.UserHomeDir()
 	for _, f := range []string{".claude.json", ".claude/settings.json", ".claude/shell-snapshots/x"} {
-		sh, err := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", ": >> " + filepath.Join(home, f)})
+		sh, _, err := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", ": >> " + filepath.Join(home, f)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +50,7 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 	}
 	projects := filepath.Join(home, ".claude", "projects", nonAlnum.ReplaceAllString(wt, "-"))
 	t.Cleanup(func() { _ = os.RemoveAll(projects) })
-	sh, _ := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", "mkdir -p " + projects + " && : > " + projects + "/x.jsonl"})
+	sh, _, _ := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", "mkdir -p " + projects + " && : > " + projects + "/x.jsonl"})
 	if out, err := exec.Command(sh[0], sh[1:]...).CombinedOutput(); err != nil {
 		t.Errorf("the sandbox kept a session from its own transcripts: %v %s", err, out)
 	}
@@ -59,6 +60,7 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 // a resume, and marks its asks: anything but what sends work or data off this
 // Mac is unattended, and the Bash description is the ask's plain sentence.
 func TestSandboxedSessionMarksItsAsks(t *testing.T) {
+	t.Setenv("REIN_HOME", t.TempDir()) // Rein\'s cache, never the live one
 	ask := func(id, command, description string) string {
 		return `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"can_use_tool","tool_name":"Bash",` +
 			`"input":{"command":"` + command + `","description":"` + description + `"},"tool_use_id":"tu-` + id + `"}}`
@@ -84,6 +86,7 @@ func TestSandboxedSessionMarksItsAsks(t *testing.T) {
 // A profile sandbox-exec refuses: the session starts as before, says it is
 // not sandboxed and why, and its asks are not marked for the sandbox.
 func TestSandboxThatFailsFallsBack(t *testing.T) {
+	t.Setenv("REIN_HOME", t.TempDir()) // Rein\'s cache, never the live one
 	defer func(w func(context.Context, string, []string) ([]string, error)) { wrapSandbox = w }(wrapSandbox)
 	wrapSandbox = func(ctx context.Context, _ string, argv []string) ([]string, error) {
 		return sandbox.Wrap(ctx, "(version 1)\n(not-a-rule)", argv)

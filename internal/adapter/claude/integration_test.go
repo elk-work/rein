@@ -387,6 +387,7 @@ func TestIntegrationRunGetsExactlyThePacketsServers(t *testing.T) {
 // sandbox lets anything write.
 func TestIntegrationSandboxedLiveSession(t *testing.T) {
 	a := requireClaude(t)
+	t.Setenv("REIN_HOME", t.TempDir()) // Rein's cache, never the live one
 	dir, err := os.MkdirTemp(".", ".sandbox-it-")
 	if err != nil {
 		t.Fatal(err)

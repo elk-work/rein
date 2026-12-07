@@ -12,32 +12,40 @@ import (
 // sandboxWrap is how spawnProcess puts `opencode acp` under the write
 // sandbox when spec.Sandbox asks: OpenCode's data, state and cache homes
 // under root writable, never its config home or the run's config file
-// (runs/), which say what it may do. It returns nil and no error when the
-// sandbox is not asked for, and the reason when it does not start: OpenCode
-// then starts as before.
-func (a *Adapter) sandboxWrap(ctx context.Context, spec adapter.RunSpec, root string) func([]string) ([]string, error) {
-	return func(argv []string) ([]string, error) {
+// (runs/), which say what it may do, and the package caches pointed at
+// Rein's own (sandbox.CacheDir) through the env it returns. It returns nil
+// and no error when the sandbox is not asked for, and the reason when it
+// does not start: OpenCode then starts as before.
+func (a *Adapter) sandboxWrap(ctx context.Context, spec adapter.RunSpec, root string) func([]string) ([]string, map[string]string, error) {
+	return func(argv []string) ([]string, map[string]string, error) {
 		if !spec.Sandbox {
-			return nil, nil
-		}
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
+			return nil, nil, nil
 		}
 		// OpenCode makes its config folder at start and writes nothing in
 		// it (2.4.5): made here, where it may.
 		if err := os.MkdirAll(filepath.Join(root, "config", "opencode"), 0o700); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		allow := sandbox.Caches(home)
+		cache, err := sandbox.CacheDir()
+		if err == nil {
+			err = os.MkdirAll(cache, 0o700)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		allow := []string{cache}
 		for _, d := range []string{"data", "state", "cache"} {
 			allow = append(allow, filepath.Join(root, d))
 		}
 		profile, err := sandbox.Profile(ctx, spec.WorktreeDir, allow, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return sandbox.Wrap(ctx, profile, argv)
+		w, err := sandbox.Wrap(ctx, profile, argv)
+		// Package caches go to Rein's own; OpenCode keeps its own cache home.
+		env := sandbox.CacheEnv(cache)
+		delete(env, "XDG_CACHE_HOME")
+		return w, env, err
 	}
 }
 

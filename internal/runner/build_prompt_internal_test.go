@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/elk"
 	"github.com/elk-work/rein/internal/worktree"
 )
 
@@ -21,7 +22,7 @@ import (
 // the authority on code.
 func TestBuildPromptLayers(t *testing.T) {
 	wt := &worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}
-	got := buildSystemPrompt(wt, "Ship small. Ask Sarah about pricing copy.", "", false)
+	got := buildSystemPrompt(wt, "Ship small. Ask Sarah about pricing copy.", "", false, nil)
 	rules := strings.Index(got, "Stay inside this camp")
 	camp := strings.Index(got, "## This camp\n\nShip small. Ask Sarah about pricing copy.")
 	repo := strings.Index(got, buildRepoAuthority)
@@ -34,7 +35,7 @@ func TestBuildPromptLayers(t *testing.T) {
 		}
 	}
 
-	if got := buildSystemPrompt(wt, "  ", "", false); strings.Contains(got, "This camp") {
+	if got := buildSystemPrompt(wt, "  ", "", false, nil); strings.Contains(got, "This camp") {
 		t.Errorf("no camp instructions, but a camp heading:\n%s", got)
 	}
 }
@@ -46,7 +47,7 @@ func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(agentsOnly, "AGENTS.md"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := buildSystemPrompt(&worktree.Worktree{Dir: agentsOnly}, "", "", false); !strings.HasSuffix(got, buildReadAgentsMD) {
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: agentsOnly}, "", "", false, nil); !strings.HasSuffix(got, buildReadAgentsMD) {
 		t.Errorf("AGENTS.md only: no pointer to it:\n%s", got)
 	}
 
@@ -56,10 +57,10 @@ func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := buildSystemPrompt(&worktree.Worktree{Dir: both}, "", "", false); strings.Contains(got, buildReadAgentsMD) {
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: both}, "", "", false, nil); strings.Contains(got, buildReadAgentsMD) {
 		t.Errorf("CLAUDE.md present: pointed at AGENTS.md anyway:\n%s", got)
 	}
-	if got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir()}, "", "", false); strings.Contains(got, buildReadAgentsMD) {
+	if got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir()}, "", "", false, nil); strings.Contains(got, buildReadAgentsMD) {
 		t.Errorf("no AGENTS.md: pointed at it anyway")
 	}
 }
@@ -67,7 +68,7 @@ func TestBuildPromptPointsAtAgentsMD(t *testing.T) {
 // The prompt offers ask_person's kind, and names no runtime or provider:
 // any coding tool may be driving the build.
 func TestBuildPromptOffersKind(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false)
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false, nil)
 	if !strings.Contains(got, "pass kind too") {
 		t.Errorf("the prompt does not offer kind:\n%s", got)
 	}
@@ -96,7 +97,7 @@ func TestBuildPromptOffersKind(t *testing.T) {
 func TestBuildPromptFollowsAutonomy(t *testing.T) {
 	wt := &worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}
 	for _, autonomy := range []string{"", "auto"} {
-		got := buildSystemPrompt(wt, "", autonomy, false)
+		got := buildSystemPrompt(wt, "", autonomy, false, nil)
 		if strings.Contains(got, "Installs, network calls") || !strings.Contains(got, "without asking") {
 			t.Errorf("autonomy %q: installs still go to the person first:\n%s", autonomy, got)
 		}
@@ -108,15 +109,14 @@ func TestBuildPromptFollowsAutonomy(t *testing.T) {
 			}
 		}
 	}
-	if got := buildSystemPrompt(wt, "", "ask", false); !strings.Contains(got, "Installs, network calls, pushes and deleting files") {
+	if got := buildSystemPrompt(wt, "", "ask", false, nil); !strings.Contains(got, "Installs, network calls, pushes and deleting files") {
 		t.Errorf("autonomy ask: installs are not put to the person:\n%s", got)
 	}
 	// In the sandbox: what fails, what runs, and that deletes no longer ask.
-	got := buildSystemPrompt(wt, "", "auto", true)
-	for _, want := range []string{"sandbox where writes outside this project fail",
+	got := buildSystemPrompt(wt, "", "auto", true, nil)
+	for _, want := range []string{"sandbox where writes outside this project fail", "A recognizable push or upload",
 		"Installs, builds, tests and checks run without asking", "global installs",
-		"call ask_person", "Never push or open a pull request yourself",
-		"Sending this Mac's files or data to a server is put to the person first"} {
+		"call ask_person", "Never push or open a pull request yourself", "is put to the person first"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("sandboxed auto: the prompt lacks %q:\n%s", want, got)
 		}
@@ -223,6 +223,23 @@ func TestAskSentence(t *testing.T) {
 	if asked.Load() != n {
 		t.Error("asked the model for a call that had a description")
 	}
+	// What leaves this Mac or the project, or deletes: the sentence by kind,
+	// never the agent's or the model's, and the command on the card itself.
+	n = asked.Load()
+	for kind, want := range map[string]string{"push": "Sends your work to GitHub.", "upload": "Sends files from this Mac to the internet.",
+		"outside": "Changes something outside this project.", "delete": "Deletes files that were here before this build."} {
+		p := &adapter.PermissionRequest{Kind: kind, Tool: "Bash", Summary: "git push origin main", Plain: "Save your progress"}
+		got := askSentence(t.Context(), p, "k-test", "x", redact)
+		if got != want {
+			t.Errorf("%s: sentence %q, want %q", kind, got, want)
+		}
+		if body := askBody(got, p); body != want+"\ngit push origin main" {
+			t.Errorf("%s: body %q, want the command on the card", kind, body)
+		}
+	}
+	if asked.Load() != n {
+		t.Error("asked the model for a push")
+	}
 	// A slow model is cut off at the timeout.
 	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }))
 	defer slow.Close()
@@ -256,6 +273,29 @@ func TestPlainSentence(t *testing.T) {
 			if strings.Contains(s, "—") || strings.Contains(s, "Rein") || strings.Contains(s, "OpenCode") || strings.Contains(s, "runtime") {
 				t.Errorf("kind %q: %q is not plain", k, s)
 			}
+		}
+	}
+}
+
+// A live build leaked the machinery to the builder ("the work order doesn't
+// give a task id", "Next: ..."): the prompt forbids it, names finish_build_task
+// only with the build's tasks and their ids, and asks for a plain closing.
+func TestBuildPromptKeepsTheMachineryOut(t *testing.T) {
+	wt := &worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}
+	none := buildSystemPrompt(wt, "", "auto", true, nil)
+	if strings.Contains(none, "finish_build_task") || strings.Contains(none, "task id ") {
+		t.Errorf("a build with no tasks names finish_build_task:\n%s", none)
+	}
+	for _, want := range []string{"never name your tools, task ids, the work order, modes, agents or the software running you",
+		"never ask them for an id", "one or two plain sentences", "no labels such as \"Why:\" or \"Next:\""} {
+		if !strings.Contains(none, want) {
+			t.Errorf("the prompt lacks %q", want)
+		}
+	}
+	some := buildSystemPrompt(wt, "", "auto", true, []elk.BuildTask{{ID: "t-1", Ref: "#4", Title: "Add the menu", State: "active"}})
+	for _, want := range []string{"#4 Add the menu (task id t-1)", "call finish_build_task with its task id"} {
+		if !strings.Contains(some, want) {
+			t.Errorf("a build with tasks: the prompt lacks %q:\n%s", want, some)
 		}
 	}
 }

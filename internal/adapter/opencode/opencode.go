@@ -65,7 +65,7 @@ type Adapter struct {
 	Root string
 
 	// spawn starts `opencode acp`; a test swaps in a stand-in.
-	spawn func(spec adapter.RunSpec, env []string, wrap func([]string) ([]string, error)) (*process, error)
+	spawn func(spec adapter.RunSpec, env []string, wrap func([]string) ([]string, map[string]string, error)) (*process, error)
 }
 
 // New returns the OpenCode adapter.
@@ -254,17 +254,17 @@ type process struct {
 	kill       func()
 }
 
-func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string, wrap func([]string) ([]string, error)) (*process, error) {
+func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string, wrap func([]string) ([]string, map[string]string, error)) (*process, error) {
 	bin, err := a.resolveBinary()
 	if err != nil {
 		return nil, err
 	}
 	argv := []string{bin, "acp"}
 	sandboxed, why := false, ""
-	if w, err := wrap(argv); err != nil {
+	if w, caches, err := wrap(argv); err != nil {
 		why = err.Error()
 	} else if w != nil {
-		argv, sandboxed = w, true
+		argv, env, sandboxed = w, mergeEnv(env, caches), true
 	}
 	// Not a CommandContext: cancelling Start's ctx must not stop the session.
 	cmd := exec.Command(argv[0], argv[1:]...)

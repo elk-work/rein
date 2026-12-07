@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elk-work/rein/internal/elk"
 	"github.com/elk-work/rein/internal/worktree"
 )
 
@@ -127,7 +128,7 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 }
 
 func TestBuildRulesAskForCommitsAndPreview(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false)
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false, nil)
 	for _, want := range []string{
 		"When there is something to see, keep the app's dev server running in the background from this folder, " +
 			"on localhost, and say so; the builder sees it in Preview.",
@@ -144,7 +145,9 @@ func TestBuildRulesAskForCommitsAndPreview(t *testing.T) {
 }
 
 func TestBuildSystemPromptNamesTools(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false)
+	// finish_build_task only with tasks to finish (TestBuildPromptKeepsTheMachineryOut).
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false,
+		[]elk.BuildTask{{ID: "t-1", Title: "Add the menu"}})
 	for _, want := range []string{
 		"If something they ask belongs elsewhere, say so, then call send_to_assistant with one or two sentences and carry on here.",
 		"call finish_build_task",

@@ -68,3 +68,47 @@ func TestClassifySends(t *testing.T) {
 		t.Errorf("askPlain of a non-Bash call = %q", got)
 	}
 }
+
+// A push or an upload behind a name asks on sandboxed auto; ordinary scripts
+// stay free, and so does a nested interpreter (an accepted limit).
+func TestIndirectLeaves(t *testing.T) {
+	wt := policyWorktree(t)
+	for cmd, want := range map[string]bool{
+		"npm run deploy":                   true,
+		"pnpm run publish:docs":            true,
+		"yarn run Release":                 true,
+		"bun run --silent ship-it":         true,
+		"npm run build:prod":               true,
+		"npm run sync-assets":              true,
+		"make deploy":                      true,
+		"make -j4 upload-assets":           true,
+		"./deploy.sh":                      true,
+		"./scripts/push_site":              true,
+		"sh release.sh":                    true,
+		"bash -x scripts/publish.sh":       true,
+		"git p":                            true, // an alias
+		"git -C sub ship":                  true,
+		"git send-email x.patch":           true,
+		"npm run build":                    false,
+		"npm run test -- --watch=false":    false,
+		"pnpm run dev":                     false,
+		"make test":                        false,
+		"./build.sh":                       false,
+		"sh scripts/setup.sh":              false,
+		"git -C sub status":                false,
+		"git -c core.pager=cat log -1":     false,
+		"git stash push -m wip":            false,
+		"python3 -c 'import requests'":     false,
+		"node -e 'fetch(\"https://x.y\")'": false,
+	} {
+		if got := ShellLeaves(wt, "", cmd); got != want {
+			t.Errorf("ShellLeaves(%q) = %v, want %v", cmd, got, want)
+		}
+		// A free command that ships by name asks, as an upload.
+		if want {
+			if k := ShellAsk(wt, "", "", cmd); k == "" {
+				t.Errorf("ShellAsk(%q) runs free", cmd)
+			}
+		}
+	}
+}

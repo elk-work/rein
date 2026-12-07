@@ -49,7 +49,11 @@ func TestProfileWrites(t *testing.T) {
 
 	home, _ := os.UserHomeDir()
 	ctx := context.Background()
-	profile, err := Profile(ctx, work, Caches(home), nil)
+	cache := filepath.Join(root, "caches") // Rein's own, as CacheDir is
+	for k, v := range CacheEnv(cache) {
+		env = append(env, k+"="+v)
+	}
+	profile, err := Profile(ctx, work, []string{cache}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +100,16 @@ func TestProfileWrites(t *testing.T) {
 		{"echo x >> " + filepath.Join(main, ".git", "config"), false},
 		{"echo x > " + filepath.Join(main, "outside.txt"), false},
 		{"echo x > " + filepath.Join(tmp, "rein-"+probe), false},
+		// The person's own caches are not the build's.
+		{"mkdir -p " + filepath.Join(home, ".npm", probe), false},
+		{"echo x > " + filepath.Join(home, "Library", "Caches", probe), false},
+		// The tools a build leans on still run.
+		{"node -e \"require('fs').writeFileSync('n.txt', 'x')\"", true},
+		{"python3 -c 'import ssl, json, sqlite3' && python3 -m venv .venv", true},
+		{"(python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > pid) ; sleep 1; curl -sf http://127.0.0.1:8765/ >/dev/null; r=$?; kill $(cat pid); exit $r", true},
+		{"curl -sS https://example.invalid/ ; true", true},
+		// No AppleEvents: no scripting other apps.
+		{"osascript -e 'tell application \"Finder\" to get name of startup disk'", false},
 	} {
 		if err := sh(c.script); (err == nil) != c.ok {
 			t.Errorf("%s: ran = %v, want %v", c.script, err == nil, c.ok)
@@ -106,14 +120,17 @@ func TestProfileWrites(t *testing.T) {
 		t.Errorf("the sandboxed commit is not on the branch: %s", out)
 	}
 
-	// npm, offline: a project with no dependencies still writes its lock and
-	// its log under ~/.npm.
+	// npm, offline: a project with no dependencies still writes its lock, and
+	// its log goes to Rein's cache, not ~/.npm.
 	if _, err := exec.LookPath("npm"); err == nil {
 		if err := os.WriteFile(filepath.Join(work, "package.json"), []byte(`{"name":"probe","version":"1.0.0"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := sh("npm install --offline --no-audit --no-fund"); err != nil {
 			t.Errorf("npm install inside the sandbox: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cache, "npm")); err != nil {
+			t.Errorf("npm did not use Rein's cache: %v", err)
 		}
 	}
 }

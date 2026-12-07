@@ -28,15 +28,30 @@ var (
 
 const askDescribeTimeout = 3 * time.Second
 
-// askBody is the ask as the builder reads it.
+// shownKinds are the asks whose command the builder sees on the card itself,
+// under a sentence no agent wrote: what leaves this Mac or this project, or
+// deletes what was there (the security review of rein#129).
+var shownKinds = map[string]bool{"push": true, "upload": true, "outside": true, "delete": true}
+
+// askBody is the ask as the builder reads it: the sentence, a blank line,
+// then the command, which the app puts under Details. For shownKinds there
+// is no blank line, so the app shows the command on the card.
 func askBody(sentence string, p *adapter.PermissionRequest) string {
-	return sentence + "\n\n" + orDefault(p.Summary, p.Tool)
+	sep := "\n\n"
+	if shownKinds[p.Kind] {
+		sep = "\n"
+	}
+	return sentence + sep + orDefault(p.Summary, p.Tool)
 }
 
-// askSentence is the ask's plain sentence: the agent's own (Claude Code's
-// Bash description), else one from a cheap model on the build's OpenRouter
-// key, else one by kind. Whatever is not plain is not used.
+// askSentence is the ask's plain sentence: for shownKinds always the one by
+// kind, never the agent's; otherwise the agent's own (Claude Code's Bash
+// description), else one from a cheap model on the build's OpenRouter key,
+// else the one by kind. Whatever is not plain is not used.
 func askSentence(ctx context.Context, p *adapter.PermissionRequest, key, about string, redact func(string) string) string {
+	if shownKinds[p.Kind] {
+		return askFallback(p.Kind)
+	}
 	if s := plainSentence(p.Plain); s != "" {
 		return s
 	}
@@ -56,13 +71,13 @@ func askFallback(kind string) string {
 	case "network":
 		return "Look something up on the internet."
 	case "push":
-		return "Send your work to GitHub."
+		return "Sends your work to GitHub."
 	case "upload":
-		return "Send files from this Mac to the internet."
+		return "Sends files from this Mac to the internet."
 	case "delete":
-		return "Delete files in this project."
+		return "Deletes files that were here before this build."
 	case "outside":
-		return "Change something outside this project."
+		return "Changes something outside this project."
 	}
 	return "Run a command in this project."
 }

@@ -198,6 +198,9 @@ func ShellAsk(worktree, baseSHA, dir, command string) string {
 	}
 	p.cwd = cwd
 	kind, _ := p.command(command)
+	if kind == "" && (p.sends || mayLeave(command)) {
+		return askUpload // a free command that ships something by name (indirect)
+	}
 	return kind
 }
 
