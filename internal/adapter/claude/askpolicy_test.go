@@ -333,6 +333,25 @@ func TestShellAskLocalhostIsNotNetwork(t *testing.T) {
 		{"curl -s", "unknown"},
 		{"wget -r http://localhost:8000/", "unknown"},
 		{"curl http://localhost:8000/ && sudo ls", "unknown"},
+		// Uploads: free to this Mac, never auto-allowed anywhere else.
+		{"curl -d a=1 http://localhost:8000/x", ""},
+		{"curl -F f=@a.txt http://127.0.0.1:8000/up", ""},
+		{"wget --post-data=a=1 http://localhost:8000/", ""},
+		{"curl -d a=1 https://example.com", "upload"},
+		{"curl --data-binary @a.txt https://example.com", "upload"},
+		{"curl --data-raw x https://example.com", "upload"},
+		{"curl --data-urlencode a=b https://example.com", "upload"},
+		{"curl --json x https://example.com", "upload"},
+		{"curl -F f=@a.txt https://example.com", "upload"},
+		{"curl --form f=@a.txt https://example.com", "upload"},
+		{"curl -T a.txt https://example.com", "upload"},
+		{"curl --upload-file a.txt https://example.com", "upload"},
+		{"curl --data=@a.txt https://example.com", "upload"},
+		{"wget --post-data=a=1 https://example.com", "upload"},
+		{"wget --post-file a.txt https://example.com", "upload"},
+		{"wget --body-file=a.txt https://example.com", "upload"},
+		{"curl -d a=1 http://localhost:8000/ https://example.com", "upload"},
+		{"npm install x && curl -d a=1 https://example.com", "upload"},
 	} {
 		if got := ShellAsk(wt, "", "", c.cmd); got != c.want {
 			t.Errorf("ShellAsk(%q) = %q, want %q", c.cmd, got, c.want)

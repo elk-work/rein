@@ -111,7 +111,9 @@ Launch: `opencode acp`, env below, cwd = worktree.
 - The plan step's message says building starts automatically after it, and
   not to ask questions or mention modes or agents: OpenCode's own plan-mode
   text tells the agent to discuss the plan with the user and to ask them to
-  switch agents before building.
+  switch agents before building. A plan step that calls `ask_person` is not followed
+  by the go-ahead: the turn ends there, and the builder's answer runs as a
+  build turn on the do model.
 - A shell ask whose command OpenCode does not show, a fetch, or any other
   tool asks as `unknown`, `network` and `unknown`; only what the ask policy
   reads as an install or a network call can run unasked on autonomy auto.

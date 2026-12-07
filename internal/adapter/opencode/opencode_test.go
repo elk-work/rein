@@ -846,3 +846,44 @@ func TestGoalVerdict(t *testing.T) {
 		}
 	}
 }
+
+// A plan step that calls ask_person is not followed by the go-ahead: the turn
+// ends there, and the builder's answer runs as a build turn on the do model.
+func TestPlanThatAsksWaitsForTheAnswer(t *testing.T) {
+	asks := func(l string) string { return strings.ReplaceAll(l, `"name":"read"`, `"name":"elk_ask_person"`) }
+	a, peers := replayAdapter(t, loadRecording(t, "plan-then-build", asks)...)
+	spec := liveSpec(t)
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	p := (*peers)[0]
+	if n := len(p.sent(methodPrompt)); n != 1 {
+		t.Fatalf("prompts = %d, want the plan step alone", n)
+	}
+	for _, ev := range evs {
+		if ev.Kind == adapter.EventUsage && ev.Usage.Model != spec.PlanModel {
+			t.Errorf("plan step usage on %q", ev.Usage.Model)
+		}
+	}
+	if err := s.Send(t.Context(), "Use the short greeting."); err != nil {
+		t.Fatal(err)
+	}
+	evs = until(t, s, adapter.EventTurnEnd)
+	prompts := p.sent(methodPrompt)
+	if len(prompts) != 2 || strings.Contains(string(prompts[1].Params), goAhead) ||
+		!strings.Contains(string(prompts[1].Params), "Use the short greeting.") {
+		t.Errorf("prompts = %v, want the answer, not the go-ahead", prompts)
+	}
+	modes := p.sent(methodSetConfig)
+	if len(modes) != 2 || !strings.Contains(string(modes[1].Params), `"value":"build"`) {
+		t.Errorf("set_config_option calls = %v, want plan then build", modes)
+	}
+	for _, ev := range evs {
+		if ev.Kind == adapter.EventUsage && ev.Usage.Model != spec.Model {
+			t.Errorf("the answer's turn ran on %q, want the do model", ev.Usage.Model)
+		}
+	}
+	closeSession(t, s)
+}

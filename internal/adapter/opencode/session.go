@@ -148,7 +148,10 @@ type session struct {
 	goal      string
 	clearGoal bool
 	// hadGoal: this process set a goal, which OpenCode may still hold, met.
-	hadGoal     bool
+	hadGoal bool
+	// askedPerson: the step running now called ask_person, whose answer
+	// comes as the builder's next message.
+	askedPerson bool
 	lastEvent   time.Time
 	askOpen     bool
 	timedOut    string // why the watchdog ended the session
@@ -441,9 +444,12 @@ func (s *session) turn(text, mode, goal string) {
 			s.mu.Unlock()
 		}
 		s.mu.Lock()
-		if mode == planMode && err == nil && res.StopReason == "end_turn" && !s.stopping {
+		asked := s.askedPerson
+		s.askedPerson = false
+		if mode == planMode && err == nil && res.StopReason == "end_turn" && !s.stopping && !asked {
 			// The plan is made: the build agent carries it out, in the same
-			// turn as far as the runner knows.
+			// turn as far as the runner knows. A plan that asked the person
+			// waits for the answer instead, which runs as a build turn.
 			text, mode = goAhead, buildMode
 			s.mu.Unlock()
 			continue
@@ -699,6 +705,9 @@ func (s *session) OnNotification(method string, params json.RawMessage) {
 		s.flush()
 		s.mu.Lock()
 		s.tools[u.ToolCallID] = orString(u.Name, u.Title)
+		if strings.HasSuffix(orString(u.Name, u.Title), "ask_person") {
+			s.askedPerson = true
+		}
 		s.mu.Unlock()
 	case "tool_call_update":
 		s.mu.Lock()

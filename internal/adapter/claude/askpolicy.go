@@ -30,6 +30,8 @@ const (
 	askNetwork = "network"
 	// askUnknown is what the policy cannot read or place: it always asks.
 	askUnknown = "unknown"
+	// askUpload sends data from this Mac to a server: never run unasked.
+	askUpload  = "upload"
 	askPush    = "push"
 	askDelete  = "delete"
 	askOutside = "outside"
@@ -196,7 +198,8 @@ func (p *askPolicy) inside(cwd, f string) (string, bool) {
 // needs to hear about wins.
 // askUnknown outranks install and network, so `npm install && sudo x` still
 // asks on autonomy auto.
-var askRank = map[string]int{askPush: 6, askDelete: 5, askOutside: 4, askUnknown: 3, askInstall: 2, askNetwork: 1}
+var askRank = map[string]int{askPush: 7, askDelete: 6, askOutside: 5, askUnknown: 4, askUpload: 3, askInstall: 2,
+	askNetwork: 1}
 
 // command applies the policy to a shell command, segment by segment (split on
 // &&, ||, ;, | and &). Any segment that asks makes the whole command ask. It
@@ -316,6 +319,7 @@ type fetcher struct {
 	long   map[string]bool // long flags that take no value
 	value  map[string]bool // flags whose value is data, a header, a method or a time
 	out    map[string]bool // flags whose value is the file written
+	send   map[string]bool // flags that send data to the server (an upload)
 	writes bool            // with no output flag, writes a file in its directory
 }
 
@@ -331,26 +335,28 @@ var fetchers = map[string]fetcher{
 	"curl": {bare: "sSfLiIvk",
 		long: set("--silent", "--show-error", "--fail", "--location", "--include", "--head", "--verbose",
 			"--insecure", "--compressed"),
-		value: set("-X", "--request", "-H", "--header", "-d", "--data", "--data-raw", "--data-binary",
-			"--data-urlencode", "--json", "-m", "--max-time", "--connect-timeout", "-w", "--write-out",
+		value: set("-X", "--request", "-H", "--header", "-m", "--max-time", "--connect-timeout", "-w", "--write-out",
 			"-A", "--user-agent", "--retry", "-u", "--user", "-e", "--referer"),
-		out: set("-o", "--output")},
+		out: set("-o", "--output"),
+		send: set("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F", "--form",
+			"-T", "--upload-file")},
 	"wget": {bare: "q", long: set("--quiet"), value: set("-T", "--timeout", "-t", "--tries"),
-		out: set("-O", "--output-document"), writes: true},
+		out: set("-O", "--output-document"), send: set("--post-data", "--post-file", "--body-file"), writes: true},
 }
 
 // localHosts are this Mac: a request only to them is not network.
 var localHosts = set("localhost", "127.0.0.1", "::1", "0.0.0.0")
 
 // fetch is a fetcher's command: free when every URL is on this Mac, network
-// when one is not, and at least what its output file asks.
+// when one is not (upload when it also sends data), and at least what its
+// output file asks.
 func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
-	kind, urls, wrote := "", 0, false
+	kind, urls, wrote, sends, remote := "", 0, false, false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		flag, val, inline := strings.Cut(a, "=")
 		switch {
-		case f.out[flag] || f.value[flag]:
+		case f.out[flag] || f.value[flag] || f.send[flag]:
 			if !inline {
 				if i+1 == len(args) {
 					return askUnknown
@@ -361,6 +367,7 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 			if f.out[flag] {
 				kind, wrote = rankier(kind, p.write(cwd, val)), true
 			}
+			sends = sends || f.send[flag]
 		case f.long[a]:
 		case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.Trim(a[1:], f.bare) == "":
 		case strings.HasPrefix(a, "-"):
@@ -372,12 +379,18 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 			}
 			urls++
 			if !localHosts[host] {
-				kind = rankier(kind, askNetwork)
+				remote = true
 			}
 		}
 	}
 	if urls == 0 {
 		return askUnknown
+	}
+	switch {
+	case remote && sends:
+		kind = rankier(kind, askUpload)
+	case remote:
+		kind = rankier(kind, askNetwork)
 	}
 	if f.writes && !wrote {
 		kind = rankier(kind, p.write(cwd, "index.html"))

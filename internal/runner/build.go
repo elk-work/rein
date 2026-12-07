@@ -362,6 +362,8 @@ func askWhy(kind string) string {
 		return "Deletes files that were there before this build."
 	case "outside":
 		return "Works outside the build's folder."
+	case "upload":
+		return "Sends data from this Mac to a server."
 	case "unknown":
 		return "Elk can't check what this does before it runs."
 	}
