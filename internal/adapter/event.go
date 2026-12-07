@@ -192,6 +192,21 @@ type PermissionRequest struct {
 	// autonomy auto. False unless an adapter positively set it.
 	Unattended bool `json:"unattended,omitempty"`
 
+	// Sandboxed reports that the session runs under the write sandbox, and
+	// Unattended was set by that rule rather than by the allowlist: anything
+	// that neither pushes nor uploads.
+	Sandboxed bool `json:"sandboxed,omitempty"`
+
+	// Sends is what an ask the policy cannot read does by its word scan:
+	// "push", "upload", or "" when nothing in it reads as sending. The card
+	// for such an ask says so.
+	Sends string `json:"sends,omitempty"`
+
+	// Plain is one plain sentence of what the call does and why, in the
+	// builder's terms, when the agent gave one (Claude Code's Bash
+	// description). Never a command, path or flag.
+	Plain string `json:"plain,omitempty"`
+
 	// Withdrawn reports that the agent took back a request still open — an
 	// interrupt landed while it waited. Nothing answers it; it is closed.
 	Withdrawn bool `json:"withdrawn,omitempty"`

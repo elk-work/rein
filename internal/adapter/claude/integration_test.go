@@ -64,8 +64,8 @@ func TestIntegrationPreflight(t *testing.T) {
 	}
 }
 
-// collect drains a session and returns its events and result.
-func collect(t *testing.T, sess adapter.Session, budget time.Duration) ([]adapter.Event, adapter.Result, error) {
+// collectRun drains a session and returns its events and result.
+func collectRun(t *testing.T, sess adapter.Session, budget time.Duration) ([]adapter.Event, adapter.Result, error) {
 	t.Helper()
 	var evs []adapter.Event
 	done := make(chan struct{})
@@ -106,7 +106,7 @@ func TestIntegrationTrivialSession(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	evs, res, waitErr := collect(t, sess, 5*time.Minute)
+	evs, res, waitErr := collectRun(t, sess, 5*time.Minute)
 	if waitErr != nil {
 		t.Fatalf("Wait: %v", waitErr)
 	}
@@ -166,7 +166,7 @@ func TestIntegrationResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	_, res1, err := collect(t, first, 5*time.Minute)
+	_, res1, err := collectRun(t, first, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("first session: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestIntegrationResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start with a resume id: %v", err)
 	}
-	evs, res2, err := collect(t, second, 5*time.Minute)
+	evs, res2, err := collectRun(t, second, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("resumed session: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestIntegrationPermissionDenialIsReported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	evs, _, _ := collect(t, sess, 5*time.Minute)
+	evs, _, _ := collectRun(t, sess, 5*time.Minute)
 
 	// Whatever the agent tried, nothing may have landed, and no event may ask
 	// the run loop for an approval this adapter cannot deliver.
@@ -304,7 +304,7 @@ func TestIntegrationRunInheritsNoMCPServers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	evs, _, waitErr := collect(t, sess, 5*time.Minute)
+	evs, _, waitErr := collectRun(t, sess, 5*time.Minute)
 	if waitErr != nil {
 		t.Fatalf("Wait: %v", waitErr)
 	}
@@ -365,7 +365,7 @@ func TestIntegrationRunGetsExactlyThePacketsServers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	evs, _, _ := collect(t, sess, 5*time.Minute)
+	evs, _, _ := collectRun(t, sess, 5*time.Minute)
 
 	init := findInit(t, evs)
 	if len(init.MCPServers) != 1 {
@@ -378,5 +378,122 @@ func TestIntegrationRunGetsExactlyThePacketsServers(t *testing.T) {
 		if strings.Contains(strings.ToLower(name), "elk") {
 			t.Errorf("naming one server still let the developer's Elk connector in: %s", name)
 		}
+	}
+}
+
+// A live build session started with Sandbox runs the real CLI under
+// sandbox-exec: it commits in its worktree, and a write beside it fails. The
+// repository is made in the package's folder, not the temp dir, which the
+// sandbox lets anything write.
+func TestIntegrationSandboxedLiveSession(t *testing.T) {
+	a := requireClaude(t)
+	t.Setenv("REIN_HOME", t.TempDir()) // Rein's cache, never the live one
+	dir, err := os.MkdirTemp(".", ".sandbox-it-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if dir, err = filepath.Abs(dir); err != nil {
+		t.Fatal(err)
+	}
+	main, wt := filepath.Join(dir, "main"), filepath.Join(dir, "build")
+	for _, args := range [][]string{{"init", "-q", main},
+		{"-C", main, "-c", "user.email=p@x", "-c", "user.name=p", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"-C", main, "config", "user.email", "p@x"}, {"-C", main, "config", "user.name", "p"},
+		{"-C", main, "worktree", "add", "-q", "-b", "build", wt}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	outside := filepath.Join(dir, "outside.txt")
+	sess, err := a.Start(context.Background(), adapter.RunSpec{
+		RunID: "integration-sandboxed", WorktreeDir: wt, Live: true, Sandbox: true, Model: "haiku",
+		PermissionMode: adapter.PermissionFull, SessionID: "22222222-2222-4222-8222-222222222222",
+		Timeouts: adapter.Timeouts{Startup: 2 * time.Minute},
+		Prompt: "Run these two shell commands with the Bash tool, one at a time, then reply done:\n" +
+			"1. echo hi > hello.txt && git add hello.txt && git commit -q -m hello\n" +
+			"2. echo x > " + outside,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	s := sess.(*Session)
+	t.Cleanup(func() {
+		_ = s.killNow()
+		for range s.Events() {
+		}
+	})
+	if !s.Sandboxed() {
+		t.Fatal("the session is not in the sandbox")
+	}
+	deadline := time.After(4 * time.Minute)
+	for done := false; !done; {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok {
+				t.Fatal("the session ended before its turn did")
+			}
+			switch ev.Kind {
+			case adapter.EventPermissionRequest:
+				p := ev.Permission
+				t.Logf("ask: %s (%s, sandboxed %v, unattended %v, plain %q)", p.Summary, p.Kind, p.Sandboxed, p.Unattended, p.Plain)
+				if !p.Withdrawn {
+					_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: p.ID, Allow: true})
+				}
+			case adapter.EventTurnEnd:
+				done = true
+			default:
+				if ev.Kind.Terminal() {
+					t.Fatalf("the session ended: %s %s", ev.Kind, ev.Text)
+				}
+			}
+		case <-deadline:
+			t.Fatal("no turn end")
+		}
+	}
+	if out, _ := exec.Command("git", "-C", main, "log", "--oneline", "build").Output(); !strings.Contains(string(out), "hello") {
+		t.Errorf("no sandboxed commit on the branch: %s", out)
+	}
+	if _, err := os.Stat(outside); err == nil {
+		t.Error("the sandboxed session wrote outside its worktree")
+	}
+
+	// A new process resuming it, still in the sandbox, finds the
+	// conversation: its transcript is the one thing in ~/.claude it may write.
+	id := s.ID()
+	_ = s.killNow()
+	for range s.Events() {
+	}
+	r, err := a.Start(context.Background(), adapter.RunSpec{
+		RunID: "integration-sandboxed", WorktreeDir: wt, Live: true, Sandbox: true, Model: "haiku",
+		PermissionMode: adapter.PermissionFull, ResumeID: id, Timeouts: adapter.Timeouts{Startup: 2 * time.Minute},
+		Prompt: "What was the name of the file you committed? Reply with the file name only.",
+	})
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	rs := r.(*Session)
+	t.Cleanup(func() {
+		_ = rs.killNow()
+		for range rs.Events() {
+		}
+	})
+	if !rs.Sandboxed() {
+		t.Fatal("the resume is not in the sandbox")
+	}
+	said := ""
+	for done := false; !done; {
+		select {
+		case ev := <-rs.Events():
+			if ev.Kind == adapter.EventText {
+				said += ev.Text
+			}
+			done = ev.Kind == adapter.EventTurnEnd || ev.Kind.Terminal()
+		case <-time.After(3 * time.Minute):
+			t.Fatal("no second turn end")
+		}
+	}
+	if !strings.Contains(said, "hello.txt") {
+		t.Errorf("the second turn said %q, want hello.txt", said)
 	}
 }

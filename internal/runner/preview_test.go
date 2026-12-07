@@ -5,6 +5,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elk-work/rein/internal/elk"
 	"github.com/elk-work/rein/internal/worktree"
 )
 
@@ -108,7 +110,12 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 		t.Skip("python3 is not on PATH")
 	}
 	dir := t.TempDir()
-	cmd := exec.Command("python3", "-m", "http.server", "0", "--bind", "127.0.0.1")
+	// Not `python3 -m http.server`: its HTTPServer.server_bind calls
+	// socket.getfqdn between bind and listen, a reverse lookup that hangs on
+	// hosted macOS runners (CI, 2026-12-07: the socket sat bound, never
+	// listening, for the whole 20 s). TCPServer binds and listens at once.
+	cmd := exec.Command("python3", "-c", "import http.server as h, socketserver as s; "+
+		"s.TCPServer(('127.0.0.1', 0), h.SimpleHTTPRequestHandler).serve_forever()")
 	cmd.Dir = dir
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -120,14 +127,23 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the server in the worktree was never found")
+			procs, perr := worktree.ProcessesIn(dir)
+			ls, lerr := listeningOn(context.Background(), map[int]bool{cmd.Process.Pid: true})
+			var gets []string
+			for _, l := range ls {
+				ct, err := getContentType("http://" + l.host + ":" + strconv.Itoa(l.port) + "/")
+				gets = append(gets, fmt.Sprintf("%s:%d %q %v", l.host, l.port, ct, err))
+			}
+			raw, rerr := exec.Command("lsof", "-nP", "-a", "-iTCP", "-p", strconv.Itoa(cmd.Process.Pid), "-Fpn").CombinedOutput()
+			t.Fatalf("the server in the worktree was never found (pid %d; processes in %s: %q, %v; listening %+v %v; gets %q; lsof %q %v)",
+				cmd.Process.Pid, dir, procs, perr, ls, lerr, gets, raw, rerr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 }
 
 func TestBuildRulesAskForCommitsAndPreview(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "")
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false, nil)
 	for _, want := range []string{
 		"When there is something to see, keep the app's dev server running in the background from this folder, " +
 			"on localhost, and say so; the builder sees it in Preview.",
@@ -144,7 +160,9 @@ func TestBuildRulesAskForCommitsAndPreview(t *testing.T) {
 }
 
 func TestBuildSystemPromptNamesTools(t *testing.T) {
-	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "")
+	// finish_build_task only with tasks to finish (TestBuildPromptKeepsTheMachineryOut).
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false,
+		[]elk.BuildTask{{ID: "t-1", Title: "Add the menu"}})
 	for _, want := range []string{
 		"If something they ask belongs elsewhere, say so, then call send_to_assistant with one or two sentences and carry on here.",
 		"call finish_build_task",

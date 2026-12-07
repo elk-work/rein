@@ -74,6 +74,10 @@ type askPolicy struct {
 	uncertainCwd bool
 	// gitRemotes are the worktree's remotes, nil until read.
 	gitRemotes map[string]bool
+	// sends: the last call classified may send work or data off this Mac,
+	// a push or an upload in any part of it (mayLeave). A sandboxed build on
+	// auto asks the person for these alone; the rank keeps only the top kind.
+	sends bool
 }
 
 func newAskPolicy(worktree string, atBase func(string) bool) *askPolicy {
@@ -93,6 +97,7 @@ func classify(tool string, input json.RawMessage, worktree string, atBase func(s
 // one returns the directory it would leave the shell in, for [askPolicy.allowed]
 // once the builder lets it run.
 func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, ask bool, after string) {
+	p.sends = false
 	switch {
 	case freeTools[tool] || buildElkTools[tool]:
 		return "", false, ""
@@ -112,6 +117,7 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 		}
 		_ = json.Unmarshal(input, &in)
 		kind, after := p.command(in.Command)
+		p.sends = p.sends || mayLeave(in.Command, kind != askUnknown)
 		if kind == "" {
 			p.cwd = after
 			return "", false, ""
@@ -254,6 +260,7 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 		if askRank[k] > askRank[best] {
 			best = k
 		}
+		p.sends = p.sends || k == askPush || k == askUpload
 	}
 	return best, cwd
 }
@@ -992,4 +999,371 @@ func stripQuotedHeredocs(cmd string) string {
 // full path of the program called name.
 func unplaceable(path string) bool {
 	return strings.ContainsAny(path, "*?[{~$") || strings.HasPrefix(path, "=")
+}
+
+// leaveWords are programs and subcommands that send work or data off this
+// Mac, wherever they stand in a command line, read or not.
+var leaveWords = set("push", "publish", "upload", "scp", "sftp", "ftp", "rsync", "ssh", "nc", "ncat", "netcat",
+	"socat", "telnet", "gh", "rclone", "aws", "gsutil")
+
+// sendFlags are a fetch's flags that send a body.
+var sendFlags = set("-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--json", "-F", "--form",
+	"--form-string", "-T", "--upload-file", "-X", "--request", "--post-data", "--post-file", "--body-data",
+	"--body-file", "--method")
+
+// mayLeave is a word scan for a recognizable push or upload anywhere in a
+// command line, quoted, in a subshell or not, directly or through a script
+// or alias whose name says so (indirect): what a sandboxed build on auto
+// still asks about. It errs toward asking.
+// ponytail: a word list, not a parser; a nested interpreter (python -c,
+// node -e) or a plainly named script that sends data is not seen, an
+// accepted limit (Nathanael wants autopilot).
+func mayLeave(cmd string, read bool) bool {
+	if read {
+		// Prose comes out only of a line the policy read (git commit -m,
+		// the commit recipe's heredoc): in one it could not, a "message" may
+		// be a shell's script (bash -cm "git push").
+		cmd = proseless(cmd)
+	}
+	if indirect(cmd) {
+		return true
+	}
+	words := shellWords(cmd)
+	for i, w := range words {
+		if leaveWords[path.Base(w)] && !(w == "push" && i > 0 && words[i-1] == "stash") {
+			return true
+		}
+	}
+	return fetchSends(cmd)
+}
+
+// fetchSends is a fetch that sends a body off this Mac, read over the whole
+// line: a fetch named anywhere (quotes and backslashes taken out of each
+// word first: "cur"l, c\url) and a send flag anywhere, unless every host is
+// this Mac's. The one exemption is a send flag in a segment that a named
+// local runner runs (`python3 -m http.server -d dist`), outside its quotes;
+// a line with ${ or $' gets none, and quoted text is scanned again as a
+// line of its own (`python3 -c "…curl -T f …"`). The reviewer's inverted
+// rule, after a segment-first one missed `eval curl`, `{ curl …; }` and
+// `$c -T`.
+func fetchSends(cmd string) bool {
+	plain := strings.NewReplacer(`"`, "", "'", "", `\`, "").Replace(cmd)
+	fetch := false
+	for _, w := range shellWords(plain) {
+		if fetchWords[path.Base(w)] {
+			fetch = true
+		}
+	}
+	segs, quoted, ok := segments(cmd)
+	exempt := ok && !strings.Contains(cmd, "${") && !strings.Contains(cmd, "$'")
+	if !exempt {
+		segs, quoted = []string{cmd}, nil
+	}
+	for _, q := range quoted {
+		if mayLeave(q, false) {
+			return true
+		}
+	}
+	var rest []string // the segments a runner does not run: where hosts count
+	flag := false
+	for _, seg := range segs {
+		if exempt && runnerSegment(seg) {
+			continue // its flags and words are the runner's; its quoted text was scanned above
+		}
+		rest = append(rest, seg)
+		flag = flag || hasSendFlag(seg)
+	}
+	return fetch && flag && !localOnly(strings.Join(rest, " ; "))
+}
+
+// hasSendFlag: a fetch's send flag in text. Short flags run together:
+// -sSd, -XPOST.
+func hasSendFlag(text string) bool {
+	plain := strings.NewReplacer(`"`, "", "'", "", `\`, "").Replace(text)
+	for _, w := range shellWords(plain) {
+		if sendFlags[w] || len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.ContainsAny(w[1:], "dFTX") {
+			return true
+		}
+	}
+	return false
+}
+
+// localRunners run a project's own code: a send-looking flag in a segment
+// they run is theirs (`python3 -m http.server -d dist`), not a fetch's.
+var localRunners = set("python", "python3", "node", "npm", "pnpm", "yarn", "bun", "deno", "ruby", "php")
+
+// runnerSegment is a segment whose command, past env assignments and
+// wrappers, is a local runner, or `go run`.
+func runnerSegment(seg string) bool {
+	words := strings.Fields(seg)
+	for i, w := range words {
+		switch {
+		case envAssign.MatchString(w), wrappers[w], strings.HasPrefix(w, "-"), w[0] >= '0' && w[0] <= '9':
+			continue
+		case w == "go":
+			return i+1 < len(words) && words[i+1] == "run"
+		}
+		return localRunners[path.Base(w)]
+	}
+	return false
+}
+
+var fetchWords = set("curl", "wget", "http", "xh")
+
+// wrappers run the command after them: skipped to find a segment's command.
+var wrappers = set("nohup", "sudo", "time", "env", "nice", "exec", "command", "builtin", "caffeinate", "timeout",
+	"stdbuf", "xargs")
+
+var envAssign = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// segments cuts a command line at unquoted ; && || | & newlines, subshell
+// parentheses and backticks, and returns the contents of its quoted strings
+// too. ok is false when a quote does not close. A redirect's & (2>&1, &>)
+// does not cut.
+func segments(cmd string) (segs, quoted []string, ok bool) {
+	var cur, q strings.Builder
+	var quote rune
+	flush := func() {
+		if t := strings.TrimSpace(cur.String()); t != "" {
+			segs = append(segs, t)
+		}
+		cur.Reset()
+	}
+	rs := []rune(cmd)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		switch {
+		case quote != 0:
+			if r == '\\' && quote == '"' && i+1 < len(rs) {
+				cur.WriteRune(r)
+				q.WriteRune(r)
+				i++
+				cur.WriteRune(rs[i])
+				q.WriteRune(rs[i])
+				continue
+			}
+			if r == quote {
+				quote = 0
+				quoted = append(quoted, q.String())
+				q.Reset()
+			} else {
+				q.WriteRune(r)
+			}
+			cur.WriteRune(r)
+		case r == '\\' && i+1 < len(rs):
+			cur.WriteRune(r)
+			i++
+			cur.WriteRune(rs[i])
+		case r == '\'' || r == '"':
+			quote = r
+			cur.WriteRune(r)
+		case r == '&' && (i > 0 && (rs[i-1] == '>' || rs[i-1] == '<') || i+1 < len(rs) && rs[i+1] == '>'):
+			cur.WriteRune(r)
+		case strings.ContainsRune(";&|()`\n", r):
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if quote != 0 {
+		return nil, nil, false
+	}
+	flush()
+	return segs, quoted, true
+}
+
+// shellWords is a command line cut at whitespace and shell punctuation, for
+// the word scans: no parse, so quotes and subshells do not hide a word.
+func shellWords(cmd string) []string {
+	return strings.FieldsFunc(cmd, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`'\"{}<>$=", r)
+	})
+}
+
+// hostPort is a URL with no scheme: host:port, then a path or nothing.
+var hostPort = regexp.MustCompile(`^(\[[^\]]*\]|[^:/\[]+):[0-9]+(/|$)`)
+
+// loopback are the hosts that never leave this Mac.
+var loopback = set("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+// localOnly reports that a command names at least one host, a URL's or a
+// host:port, and every one is this Mac: a fetch that sends a body to it
+// sends nothing off the Mac (a preview server's POST). Pushes and the other
+// leaveWords never count as local: `git push origin` names no host.
+func localOnly(cmd string) bool {
+	hosts := 0
+	words := shellWords(cmd)
+	for i, w := range words {
+		var host string
+		prev := ""
+		if i > 0 {
+			prev = words[i-1]
+		}
+		switch {
+		case strings.Contains(w, "://"):
+			u, err := url.Parse(w)
+			if err != nil {
+				return false
+			}
+			host = u.Hostname()
+		case numericHost.MatchString(w):
+			// 2130706433, 0x7f000001: an address with no dots, which curl
+			// takes and this check cannot place.
+			return false
+		case strings.HasPrefix(w, "-"):
+			continue
+		case hostPort.MatchString(w):
+			// host:port[/path] or [::1]:port, as curl takes it; a header
+			// (Accept:json) has no port.
+			host = strings.Trim(hostPort.FindStringSubmatch(w)[1], "[]")
+			if i := strings.LastIndexByte(host, '@'); i >= 0 {
+				host = host[i+1:]
+			}
+		case strings.Contains(w, ".") && !strings.HasPrefix(w, "@") && !hostValueFlags[prev]:
+			// A host with no scheme or port (evil.example/x): curl takes it.
+			// A file sent with @, a header and an output file are not hosts.
+			host, _, _ = strings.Cut(w, "/")
+		default:
+			continue
+		}
+		if !loopback[strings.ToLower(host)] {
+			return false
+		}
+		hosts++
+	}
+	return hosts > 0
+}
+
+// numericHost is an IPv4 address written as one number, decimal or hex.
+var numericHost = regexp.MustCompile(`^([0-9]{8,}|0[xX][0-9a-fA-F]+)(:[0-9]+)?(/.*)?$`)
+
+// hostValueFlags take a value that is not a host: a header, an output file.
+var hostValueFlags = set("-H", "--header", "-o", "--output", "-O", "--output-document")
+
+// leaveName is a script, target or file name that says it ships something.
+var leaveName = regexp.MustCompile(`(?i)deploy|publish|release|ship|push|upload|sync|prod`)
+
+// gitCommands are git's own subcommands; any other is an alias or an
+// extension, which may run anything, so it asks.
+var gitCommands = set("add", "am", "archive", "bisect", "branch", "bundle", "checkout", "cherry-pick", "clean",
+	"clone", "commit", "describe", "diff", "fetch", "format-patch", "gc", "grep", "init", "log", "maintenance",
+	"merge", "mv", "notes", "pull", "rebase", "reset", "restore", "revert", "rm", "shortlog", "show",
+	"sparse-checkout", "stash", "status", "submodule", "switch", "tag", "worktree", "config", "mergetool",
+	"pack-refs", "prune", "reflog", "remote", "repack", "replace", "annotate", "blame", "count-objects", "fsck",
+	"help", "merge-tree", "rerere", "show-branch", "verify-commit", "verify-tag", "version", "whatchanged",
+	"apply", "checkout-index", "commit-graph", "commit-tree", "hash-object", "index-pack", "merge-file",
+	"mktag", "mktree", "read-tree", "symbolic-ref", "update-index", "update-ref", "write-tree", "cat-file",
+	"cherry", "diff-files", "diff-index", "diff-tree", "for-each-ref", "ls-files", "ls-remote", "ls-tree",
+	"merge-base", "name-rev", "rev-list", "rev-parse", "show-ref", "var", "check-attr", "check-ignore",
+	"check-ref-format", "column", "interpret-trailers", "patch-id", "stripspace", "range-diff", "difftool",
+	"lfs")
+
+// indirect is a push or an upload behind a name: a package script or make
+// target whose name says so, a script file whose name says so, or a git
+// subcommand git does not have (an alias).
+func indirect(cmd string) bool {
+	words := strings.FieldsFunc(cmd, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`'\"{}<>$", r)
+	})
+	for i, w := range words {
+		next := func(from int) string { // the first operand from words[from]
+			for j := from; j < len(words); j++ {
+				if !strings.HasPrefix(words[j], "-") && !strings.Contains(words[j], "=") {
+					return words[j]
+				}
+			}
+			return ""
+		}
+		switch b := path.Base(w); {
+		case b == "npm" || b == "pnpm" || b == "yarn" || b == "bun":
+			// `npm run x`, `npm run-script x`; yarn, pnpm and bun also run a
+			// script by its bare name (`yarn deploy`).
+			name := next(i + 1)
+			if name == "run" || name == "run-script" {
+				name = next(i + 2)
+			} else if b == "npm" {
+				name = ""
+			}
+			if leaveName.MatchString(name) {
+				return true
+			}
+		case b == "make" || b == "gmake":
+			for _, t := range words[i+1:] {
+				if !strings.HasPrefix(t, "-") && leaveName.MatchString(t) {
+					return true
+				}
+			}
+		case b == "sh" || b == "bash" || b == "zsh":
+			if leaveName.MatchString(path.Base(next(i + 1))) {
+				return true
+			}
+		case strings.HasPrefix(w, "./") && leaveName.MatchString(b):
+			return true
+		case b == "git":
+			// Past git's own options to its subcommand; -C and -c take a value.
+			j := i + 1
+			for j < len(words) && strings.HasPrefix(words[j], "-") {
+				if words[j] == "-C" || words[j] == "-c" {
+					j++
+				}
+				j++
+			}
+			if j < len(words) && !gitCommands[words[j]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// messageFlag is a commit or tag message given on the command line: -m,
+// -am, --message, with its value.
+var messageFlag = regexp.MustCompile(`(^|\s)(-[A-Za-z]*m|--message)(=|\s+)("(?:[^"\\]|\\.)*"|'[^']*'|\S+)`)
+
+// heredocStart is a heredoc's opening, `<<TAG`, `<<-'TAG'`, `<< "TAG"`.
+var heredocStart = regexp.MustCompile(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?`)
+
+// proseless is a command line with its prose taken out for the word scans:
+// message flags' values and heredoc bodies, so "Add push notifications" in a
+// commit message is not a push. A value or body that runs a command ($(...)
+// or a backtick) stays.
+func proseless(cmd string) string {
+	runs := func(v string) bool { return strings.Contains(v, "$(") || strings.Contains(v, "`") }
+	cmd = stripQuotedHeredocs(cmd) // the commit recipe's $(cat <<'EOF' … EOF)
+	cmd = messageFlag.ReplaceAllStringFunc(cmd, func(m string) string {
+		if runs(m) {
+			return m
+		}
+		lead := ""
+		if m != "" && (m[0] == ' ' || m[0] == '\t' || m[0] == '\n') {
+			lead = m[:1]
+		}
+		return lead + "MESSAGE"
+	})
+	for from := 0; ; {
+		loc := heredocStart.FindStringSubmatchIndex(cmd[from:])
+		if loc == nil {
+			return cmd
+		}
+		tag := cmd[from+loc[2] : from+loc[3]]
+		bodyAt := strings.IndexByte(cmd[from+loc[1]:], '\n')
+		if bodyAt < 0 {
+			return cmd
+		}
+		body := from + loc[1] + bodyAt + 1
+		end := strings.Index("\n"+cmd[body:], "\n"+tag+"\n")
+		if end < 0 {
+			if strings.HasSuffix("\n"+cmd[body:], "\n"+tag) {
+				end = len(cmd[body:]) - len(tag)
+			} else {
+				return cmd
+			}
+		}
+		if runs(cmd[body : body+end]) {
+			from = body + end
+			continue
+		}
+		cmd = cmd[:body] + cmd[body+end:]
+		from = body
+	}
 }

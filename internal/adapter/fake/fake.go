@@ -97,6 +97,10 @@ type Adapter struct {
 	// the test emits one ([Session.Emit]) or stops it.
 	Turn func(input string) []adapter.Event
 
+	// Sandbox makes a live session report [adapter.Sandboxed]: in the
+	// sandbox exactly when its spec asked for it.
+	Sandbox bool
+
 	mu       sync.Mutex
 	specs    []adapter.RunSpec
 	sessions []*Session
@@ -300,11 +304,23 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	}
 	if spec.Live {
 		go s.live(a.Turn)
+		if a.Sandbox {
+			return sandboxSession{s}, nil
+		}
 		return s, nil
 	}
 	go s.replay(script, result, a.WaitErr, a.Delay)
 	return s, nil
 }
+
+// sandboxSession is a live session that can run in the sandbox.
+type sandboxSession struct{ *Session }
+
+// Sandboxed implements [adapter.Sandboxed].
+func (s sandboxSession) Sandboxed() bool { return s.spec.Sandbox }
+
+// SandboxFailure implements [adapter.Sandboxed].
+func (s sandboxSession) SandboxFailure() string { return "" }
 
 // LiveSessions implements [adapter.LiveCapable].
 func (a *Adapter) LiveSessions() bool { return true }

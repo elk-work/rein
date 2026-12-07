@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 )
 
 // sandboxCommand wraps the entire agent, so tools and credential helpers inherit
@@ -50,7 +51,7 @@ func (h *privateHome) writeMacSandbox(ctx context.Context, spec adapter.RunSpec)
 	if err != nil {
 		return "", err
 	}
-	paths, err := gitWritePaths(ctx, work)
+	paths, err := sandbox.GitWritePaths(ctx, work)
 	if err != nil {
 		return "", err
 	}

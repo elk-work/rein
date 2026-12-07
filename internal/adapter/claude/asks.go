@@ -54,6 +54,12 @@ func (s *Session) handleControl(raw []byte) bool {
 		}
 		unattended := s.policy.unattended(c.Request.ToolName, c.Request.Input)
 		kind, ask, after := s.policy.classify(c.Request.ToolName, c.Request.Input)
+		if s.sandboxed {
+			// The sandbox holds every write to the build's folder: on auto,
+			// only what sends work or data off this Mac reaches the person.
+			// A shell command's push or upload is in sends.
+			unattended = !s.policy.sends && (c.Request.ToolName == "Bash" || kind != askPush && kind != askUpload)
+		}
 		s.askMu.Unlock()
 		if !ask {
 			s.writeControl(c.RequestID, allowBody(c.Request.Input), "")
@@ -67,7 +73,8 @@ func (s *Session) handleControl(raw []byte) bool {
 		s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: askSummary(c.Request.ToolName, c.Request.Input),
 			Permission: &adapter.PermissionRequest{ID: c.RequestID, Tool: c.Request.ToolName, Kind: kind,
 				Summary: askSummary(c.Request.ToolName, c.Request.Input), Input: c.Request.Input,
-				Unattended: unattended}})
+				Unattended: unattended, Sandboxed: s.sandboxed, Plain: askPlain(c.Request.ToolName, c.Request.Input),
+				Sends: sendsAs(s.policy.sends, c.Request.Input)}})
 		return true
 	case "control_cancel_request":
 		s.askMu.Lock()
@@ -202,6 +209,53 @@ func ShellUnattended(worktree, dir, command string) bool {
 	p := newAskPolicy(worktree, func(string) bool { return true })
 	cwd, in := p.cwdInside(dir)
 	return in && p.unattendedCommand(cwd, command)
+}
+
+// ShellLeaves reports whether a shell command may send work or data off this
+// Mac: a push or an upload in any part of it, or a word that reads as one
+// in a line the policy cannot read (mayLeave); a fetch that sends only to
+// this Mac does not count. A sandboxed build on auto asks the person only
+// for these.
+func ShellLeaves(worktree, dir, command string) bool {
+	p := newAskPolicy(worktree, func(string) bool { return true })
+	p.cwd, _ = p.cwdInside(dir)
+	kind, _ := p.command(command)
+	return p.sends || mayLeave(command, kind != askUnknown)
+}
+
+// SendsAs is what a command that sends does, for its card: "push" when it
+// pushes, else "upload"; "" when sends is false.
+func SendsAs(sends bool, command string) string {
+	if !sends {
+		return ""
+	}
+	words := shellWords(proseless(command)) // a label only: a message saying push is not one
+	for i, w := range words {
+		if w == "push" && (i == 0 || words[i-1] != "stash") {
+			return "push"
+		}
+	}
+	return "upload"
+}
+
+func sendsAs(sends bool, input json.RawMessage) string {
+	var in struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(input, &in)
+	return SendsAs(sends, in.Command)
+}
+
+// askPlain is the agent's own sentence for the call, when it wrote one: the
+// Bash tool's description. The runner checks it is plain before using it.
+func askPlain(tool string, input json.RawMessage) string {
+	var in struct {
+		Description string `json:"description"`
+	}
+	if tool == "Bash" {
+		_ = json.Unmarshal(input, &in)
+	}
+	return in.Description
 }
 
 // askSummary is the one line a person reads on the ask.

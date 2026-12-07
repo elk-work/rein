@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -126,12 +127,32 @@ type buildRecord struct {
 	Autonomy string `json:"autonomy,omitempty"`
 }
 
-// autoAllowed is whether an ask runs without reaching the person: on autonomy
-// auto, an install or a network call the adapter's strict allowlist marked
-// unattended (internal/adapter/claude/unattended.go). Everything else asks
-// (Nathanael and the security review of rein#128, 2026-12-07).
+// autoAllowed is whether an ask runs without reaching the person, on
+// autonomy auto only. In the write sandbox: anything the adapter marked
+// unattended, which is all but a push or an upload that leaves this Mac
+// (Nathanael, 2026-12-07).
+// Outside it: an install or a network call the adapter's strict allowlist
+// marked unattended (internal/adapter/claude/unattended.go; Nathanael and
+// the security review of rein#128, 2026-12-07). Everything else asks.
 func autoAllowed(autonomy string, p *adapter.PermissionRequest) bool {
-	return onAuto(autonomy) && p.Unattended && (p.Kind == "install" || p.Kind == "network")
+	if !onAuto(autonomy) || !p.Unattended {
+		return false
+	}
+	if p.Sandboxed {
+		return true // the adapter leaves a push or an upload off this Mac marked
+	}
+	return p.Kind == "install" || p.Kind == "network"
+}
+
+// sandboxFor is whether a build's agent starts under the write sandbox: on
+// autonomy auto, on a Mac. An adapter that cannot start it there starts it
+// as before, and says so (sandboxed).
+func sandboxFor(autonomy string) bool { return onAuto(autonomy) && runtime.GOOS == "darwin" }
+
+// sandboxed is whether a session's agent really runs in the write sandbox.
+func sandboxed(s adapter.Session) bool {
+	sb, ok := s.(adapter.Sandboxed)
+	return ok && sb.Sandboxed()
 }
 
 // onAuto is whether a build's autonomy is auto: "" (an Elk that does not say)
@@ -306,10 +327,16 @@ const (
 
 // buildSystemPrompt is a build's standing instruction. Not prompt.md: a build
 // has no deliverable, no Elk tools and no landing step.
-func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string) string {
+func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed bool, tasks []elk.BuildTask) string {
 	asks := "Installs, network calls, pushes and deleting files that existed before the build are put to the person first; " +
 		"if one is declined, carry on without it and say so."
-	if onAuto(autonomy) {
+	switch {
+	case onAuto(autonomy) && sandboxed:
+		asks = "You work in a sandbox where writes outside this project fail. " +
+			"Installs, builds, tests and checks run without asking. Do not try global installs or changes to the system; " +
+			"if one is truly needed, call ask_person and say why. A recognizable push or upload, sending this Mac's files " +
+			"or data to a server, is put to the person first."
+	case onAuto(autonomy):
 		asks = "Install what the work needs and make the network calls it needs without asking; " +
 			"deleting files that existed before the build is put to the person first, and if it is declined, " +
 			"carry on without it and say so. Sending this Mac's files or data to a server is put to the person first."
@@ -317,10 +344,12 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string) string {
 	var b strings.Builder
 	b.WriteString("You are working on a build with the person who started it, in the folder " + wt.Dir +
 		", on the branch " + wt.Branch + ". They read everything you write and steer you turn by turn: " +
-		"do what their latest message asks, then end your turn with a short note of what you did and what is next.\n\n" +
+		"do what their latest message asks. End each turn with one or two plain sentences, in their words, saying what " +
+		"changed and what is next; no headings and no labels such as \"Why:\" or \"Next:\".\n\n" +
+		"They see none of the machinery: never name your tools, task ids, the work order, modes, agents or the software running you " +
+		"to them, and never ask them for an id. If you need something only they can give, ask for it in their terms.\n\n" +
 		"Stay inside this camp's work. If something they ask belongs elsewhere, say so, then call send_to_assistant " +
-		"with one or two sentences and carry on here. When a task in this build is done, call finish_build_task " +
-		"with its task id.\n\n" +
+		"with one or two sentences and carry on here.\n\n" +
 		"Before you start, break the work into steps and call set_build_steps with done 0 and the total. " +
 		"Call it again as each step finishes, and if the plan changes, send the new total.\n\n" +
 		"When you need a decision only the person can make, call ask_person with the question and stop. " +
@@ -334,6 +363,9 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string) string {
 		"Commit your work with a clear message when a piece of it is done: the builder ships what you committed.\n\n" +
 		"When there is something to see, keep the app's dev server running in the background from this folder, " +
 		"on localhost, and say so; the builder sees it in Preview.")
+	if list := taskLines(tasks); list != "" {
+		b.WriteString("\n\n" + list) // with their ids, and finish_build_task; none, and neither is named
+	}
 	if camp = strings.TrimSpace(camp); camp != "" {
 		b.WriteString("\n\n## This camp\n\n" + camp)
 	}
@@ -349,23 +381,23 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// askWhy is the ask's second line, by kind.
+// askWhy is the ask's second line, by kind, in plain words.
 func askWhy(kind string) string {
 	switch kind {
 	case "install":
-		return "Installs a package from the internet."
+		return "Installs software from the internet."
 	case "network":
-		return "Reaches a server outside this Mac."
+		return "Goes on the internet."
 	case "push":
-		return "Sends your work to the remote repository."
+		return "Sends your work to GitHub."
 	case "delete":
-		return "Deletes files that were there before this build."
+		return "Deletes files that were here before this build."
 	case "outside":
-		return "Works outside the build's folder."
+		return "Works outside this project."
 	case "upload":
-		return "Sends data from this Mac to a server."
+		return "Sends files from this Mac to the internet."
 	case "unknown":
-		return "Elk can't check what this does before it runs."
+		return "Elk wants your OK before running this."
 	}
 	return ""
 }
@@ -510,12 +542,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	spec := adapter.RunSpec{
 		RunID: runID, Auth: qr.q.Auth, AgentKind: qr.q.AgentKind,
-		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy),
+		SystemPrompt:   buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, sandboxFor(rec.Autonomy), rec.Tasks),
 		PermissionMode: adapter.PermissionFull,
 		Model:          choice.Model, Effort: choice.Effort,
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
 		Queue:    qr.q.Name, Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
-		Live: true, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir,
+		Live: true, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir, Sandbox: sandboxFor(rec.Autonomy),
 	}
 	if qr.q.AgentKind == opencodeKind {
 		spec.Model, spec.PlanModel, spec.ProviderKeys = model, planModel, providerKeys
@@ -632,6 +664,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// is the last pair this Mac had no key for, said to the builder once.
 		wantModels    *[2]string
 		refusedModels [2]string
+		// wantSandbox: the builder switched the build to auto, and its
+		// session moves into the sandbox at the next turn boundary. Once: a
+		// sandbox that does not start is not tried at every turn.
+		wantSandbox bool
 	)
 	// A turn holds a slot and keeps the Mac awake, except while it waits on
 	// the builder's answer to an ask: then it holds neither.
@@ -717,6 +753,13 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		s, err := a.Start(ctx, sp)
 		if err != nil {
 			return err
+		}
+		if sp.Sandbox && !sandboxed(s) {
+			why := "the agent cannot run in it"
+			if sb, ok := s.(adapter.Sandboxed); ok && sb.SandboxFailure() != "" {
+				why = sb.SandboxFailure()
+			}
+			qr.logf("build %s: the sandbox did not start (%s); its asks go to the builder as before", runID, why)
 		}
 		sess, events = s, s.Events()
 		return nil
@@ -936,6 +979,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		rec.Shipping = false
 		qr.saveBuild(rec)
 	}
+	// restart resumes the session on spec as it now stands, between turns.
+	restart := func(why string) {
+		if sess == nil || rec.SessionID == "" {
+			return
+		}
+		qr.logf("build %s: %s; restarting its session", runID, why)
+		stopSession()
+		if err := start("", true); err != nil {
+			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
+			fresh = errors.Is(err, adapter.ErrSessionNotFound)
+		}
+	}
 	// switchModels moves an opencode build to the models the builder chose,
 	// between turns: a new do model restarts the session on a config that
 	// names it, with its provider's key, and the adapter sets it on the
@@ -959,18 +1014,24 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			return
 		}
-		restart := do != rec.Model
+		changed := do != rec.Model
 		rec.Model, rec.PlanModel = do, plan
 		spec.Model, spec.PlanModel, spec.ProviderKeys = do, plan, keys
 		redactKeys(keys)
 		qr.saveBuild(rec)
-		if restart && sess != nil && rec.SessionID != "" {
-			qr.logf("build %s: switching to %s; restarting its session", runID, do)
-			stopSession()
-			if err := start("", true); err != nil {
-				qr.logf("build %s: resuming session %s on %s: %v", runID, rec.SessionID, do, err)
-				fresh = errors.Is(err, adapter.ErrSessionNotFound)
-			}
+		if changed {
+			restart("switching to " + do)
+		}
+	}
+	// sandboxNow moves a build switched to auto into the write sandbox,
+	// between turns: a session that can run there and does not is restarted
+	// on the spec, which now asks for it. A switch to ask leaves a sandboxed
+	// session where it is: everything asks there anyway.
+	sandboxNow := func() {
+		want := wantSandbox
+		wantSandbox = false
+		if _, can := sess.(adapter.Sandboxed); want && can && spec.Sandbox && !sandboxed(sess) {
+			restart("autonomy is auto; moving it into the sandbox")
 		}
 	}
 	tick := time.NewTicker(buildTick)
@@ -1141,8 +1202,13 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			if b := in.Build; b.Autonomy != "" && b.Autonomy != orDefault(rec.Autonomy, "auto") {
 				rec.Autonomy = b.Autonomy
-				spec.SystemPrompt = buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy) // for the next start
+				spec.Sandbox = sandboxFor(rec.Autonomy)
+				spec.SystemPrompt = buildSystemPrompt(wt, rec.CampInstructions, rec.Autonomy, spec.Sandbox, rec.Tasks) // for the next start
+				wantSandbox = spec.Sandbox
 				qr.saveBuild(rec)
+				if !turn {
+					sandboxNow()
+				}
 			}
 			if b := in.Build; qr.q.AgentKind == opencodeKind && b.DoModel != "" {
 				if plan := orDefault(b.PlanModel, rec.PlanModel); b.DoModel != rec.Model || plan != rec.PlanModel {
@@ -1238,7 +1304,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				rec.OpenAsk = true
 				qr.saveBuild(rec)
 				giveSlot() // the builder may take a while
-				step := post(elk.Progress{Kind: elk.ProgressAsk, Body: orDefault(p.Summary, p.Tool), Why: askWhy(p.Kind)})
+				about := strings.TrimSpace(rec.Title + "\n" + rec.Goal)
+				sentence := askSentence(ctx, p, spec.ProviderKeys["openrouter"], about, qr.redactString)
+				step := post(elk.Progress{Kind: elk.ProgressAsk, Body: askBody(sentence, p), Why: askWhy(p.Kind)})
 				if step == 0 {
 					qr.logf("build %s: Elk did not say which step the ask landed on; its answer cannot be read", runID)
 				}
@@ -1291,6 +1359,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				endTurn()
 				switchModels()
+				sandboxNow()
 				if g := pendingGoal; g != "" {
 					pendingGoal = ""
 					startGoal(g)

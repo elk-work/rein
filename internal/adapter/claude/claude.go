@@ -52,6 +52,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/power"
 )
 
@@ -487,9 +488,27 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		return nil, err
 	}
 
-	cmd := exec.Command(bin, args...)
+	argv := append([]string{bin}, args...)
+	env := childEnv(spec.InheritedEnv(), spec.Env)
+	if spec.Sandbox {
+		// Unavailable, or the profile does not start: as before, and the
+		// session says so (Sandboxed), so its asks go to the person.
+		wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, argv)
+		switch {
+		case err == nil:
+			argv, env, s.sandboxed = wrapped, childEnv(env, caches), true
+		case errors.Is(err, sandbox.ErrSymlinkRoot):
+			// A linked worktree or root: no profile can hold it, and no
+			// session runs unsandboxed in its place.
+			s.cleanup()
+			return nil, fmt.Errorf("claude: %w", err)
+		default:
+			s.sandboxWhy = err.Error()
+		}
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.WorktreeDir
-	cmd.Env = childEnv(spec.InheritedEnv(), spec.Env)
+	cmd.Env = env
 	setProcAttr(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -513,7 +532,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	s.cmd = cmd
 	s.stdin = stdin
 	s.stderr = stderr
-	s.argv = append([]string{bin}, args...)
+	s.argv = argv // a resume keeps the sandbox
 
 	// The prompt is the first stdin message. A resume with no prompt is legal
 	// — the contract allows a spec with only a ResumeID — and simply carries

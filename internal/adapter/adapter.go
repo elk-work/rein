@@ -297,6 +297,12 @@ type RunSpec struct {
 	// picks its own.
 	PlanModel string
 
+	// Sandbox asks for the agent to be started under the macOS write sandbox
+	// (internal/adapter/sandbox): a build on autonomy auto. An adapter that
+	// cannot start it there starts it as before, and its session's
+	// [Sandboxed] says which happened.
+	Sandbox bool
+
 	// Timeouts bound the session. Zero values mean the adapter's default.
 	Timeouts Timeouts
 
@@ -324,6 +330,14 @@ type LiveCapable interface {
 // whose Stopped is true, and the session takes the next message as before.
 type TurnStopper interface {
 	StopTurn(ctx context.Context) error
+}
+
+// Sandboxed is a live session that reports whether its agent really runs
+// under the write sandbox RunSpec.Sandbox asked for, and when it was asked
+// for and does not, why.
+type Sandboxed interface {
+	Sandboxed() bool
+	SandboxFailure() string
 }
 
 // GoalSetter is a live session that can pursue a goal by itself, across

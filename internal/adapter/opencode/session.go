@@ -753,6 +753,11 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	// anything else, or a command it does not show (a goal's first step's
 	// asks come with no input), asks as unknown.
 	kind, unattended := "unknown", false
+	// leaves: the call may send work or data off this Mac, which a
+	// sandboxed build on auto still asks about. A command it does not show
+	// might.
+	leaves := tc.Kind == "execute"
+	sends := "" // what a readable command that leaves does, for its card
 	switch tc.Kind {
 	case "execute":
 		var in struct{ Command, Workdir, Cwd string }
@@ -761,6 +766,8 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 			dir := orString(in.Workdir, in.Cwd)
 			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
 			unattended = claude.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
+			leaves = claude.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
+			sends = claude.SendsAs(leaves, in.Command)
 		}
 	case "fetch":
 		kind = "network"
@@ -779,6 +786,11 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 		s.answer(id, p.Options, true)
 		return
 	}
+	if s.proc.sandboxed {
+		// The sandbox holds every write to the build's folder: on auto,
+		// only what sends work or data off this Mac reaches the person.
+		unattended = !leaves && (tc.Kind == "execute" || kind != "push" && kind != "upload")
+	}
 	s.mu.Lock()
 	s.asks[string(id)] = p.Options
 	s.askOpen = true
@@ -786,7 +798,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	summary := orString(tc.Title, tc.Name)
 	s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: summary, Raw: params,
 		Permission: &adapter.PermissionRequest{ID: string(id), Tool: orString(tc.Name, tc.Kind), Kind: kind,
-			Summary: summary, Input: tc.RawInput, Unattended: unattended}})
+			Summary: summary, Input: tc.RawInput, Unattended: unattended, Sandboxed: s.proc.sandboxed, Sends: sends}})
 }
 
 // answer picks the once option of the kind wanted; with none, cancelled,

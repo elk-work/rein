@@ -115,8 +115,10 @@ Launch: `opencode acp`, env below, cwd = worktree.
   by the go-ahead: the turn ends there, and the builder's answer runs as a
   build turn on the do model.
 - A shell ask whose command OpenCode does not show, a fetch, or any other
-  tool asks as `unknown`, `network` and `unknown`; only what the ask policy
-  reads as an install or a network call can run unasked on autonomy auto.
+  tool asks as `unknown`, `network` and `unknown`. On autonomy auto, in the
+  write sandbox, everything but a push or an upload runs unasked; outside
+  it, only what the ask policy reads as an install or a network call (see
+  "The ask policy on autonomy auto" below).
 
 ## Goals: OpenCode's own `/goal` (2026-12-07)
 
@@ -198,7 +200,172 @@ key from every relayed event before it leaves the Mac (Task 2,
 - The run connector's tools reaching OpenCode over MCP (Task 2's
   `TestBuildToolsReachOpenCode`).
 
+## Autonomy auto on a Mac: the write sandbox (2026-12-07)
+
+On macOS a build on autonomy auto starts its agent, the `opencode acp` or
+`claude` process the adapter spawns, under `/usr/bin/sandbox-exec` with a
+profile Rein writes for it (`internal/adapter/sandbox`). Every ask then runs
+without the builder **except a recognizable push or upload**: the ask policy's kind
+is push or upload, or any part of the command is one, or a word scan of a
+line the policy cannot read finds one (`git push`, `gh`, `scp`, `rsync`,
+`ssh`, `curl -d/-F/-T/-X`, `npm publish` and the like). The rank of kinds
+does not hide one: `rm x && curl -T f host` reads as a delete and still
+asks. A fetch that sends a body only to this Mac is not an upload: when
+every URL or host:port in the command is `localhost`, `127.0.0.1`, `::1` or
+`0.0.0.0`, `curl -X POST http://127.0.0.1:8080/x` runs unasked. A push never
+counts as local, and `git stash push` is not a push.
+
+A push or an upload behind a name is not answered unasked either, while
+ordinary scripts are: `npm|pnpm|yarn|bun run <script>`, `npm run-script`
+and the bare `yarn|pnpm|bun <script>`, or `make <target>`, whose name has
+deploy, publish, release, ship, push, upload, sync or prod in it (any
+case, as part of a word: `build:prod`); a `./x` script, or one run with
+`sh`/`bash`/`zsh`, whose file name has one; and any git subcommand git
+does not have (an alias). The scan only decides whether an ask the policy
+already raises is answered unasked: a command the policy runs free
+(`grep -rn push src`, `git log --grep upload`) stays free. On a line the
+policy read (`git commit -m`, Claude Code's `$(cat <<'EOF' … EOF)` commit
+recipe), message values (`-m`, `-am`, `--message`) and heredoc bodies come
+out before the scan, unless they run a command (`$(...)`, a backtick), so
+`git commit -m "Add push notifications"` is not a push. A line it could not
+read is scanned whole: there a "message" may be a shell's script (`bash
+-cm "git push"`), so a subshell'd commit with "push" in its message asks.
+A fetch is read over the whole line: curl or wget named anywhere (each
+word's quotes and backslashes taken out first, so `"cur"l`, `c\url`,
+`eval curl`, `$(which curl)`, `c=curl; $c` and `{ curl …; }` all count)
+and a send flag (`-d`, `-F`, `-T`, `-X`, `--data…`, `--upload-file`)
+anywhere is a send, unless every host is this Mac's. The one exemption: a
+send flag in a segment (cut at unquoted `;`, `&&`, `||`, `|`, `&`,
+newlines, parentheses and backticks) whose command, past env assignments
+and wrappers, is a named local runner (`python`, `python3`, `node`, `npm`,
+`pnpm`, `yarn`, `bun`, `deno`, `ruby`, `php`, `go run`; not `npx`): the
+preview `(nohup python3 -m http.server -d dist 8080 > log 2>&1 &) ; curl -s
+http://127.0.0.1:8080/` runs free. Quoted text is scanned again as a line
+of its own, so `python3 -c "…curl -T f https://x…"` asks. A line with `${`
+or `$'`, or whose quotes do not close, gets no exemption. A word with a dot and no scheme
+(`evil.example/x`) counts as a host for the local check, unless it starts
+with `@` or follows `-H`/`-o`, and an address written as one number
+(`2130706433`, `0x7f000001`) is never local. Accepted limit: a nested
+interpreter (`python -c`, `node -e`) or a plainly named script that sends
+data runs unasked. Network stays open: reads, fetches and installs reach
+the internet as before.
+
+The profile is `(allow default)`, then `(deny file-write*)`, then writes
+allowed only to:
+
+- the build's worktree;
+- the git storage a commit needs: the shared `objects`, `refs`, `logs/refs`
+  of the repository's common dir, and exactly its `packed-refs`,
+  `packed-refs.lock` and `packed-refs.new` (by name, never resolved, so a
+  link planted there does not move the rule), and the worktree's own
+  git dir (`<common>/worktrees/<name>`: its index and HEAD). Never the
+  common dir's `config` or `hooks`, which Rein's own git and the person's
+  read outside any sandbox;
+- the temp dirs: `$TMPDIR`, `/private/tmp`, and the per-user
+  `/private/var/folders/<x>/<y>/T` and `C`;
+- `/dev/null`, `/dev/zero`, `/dev/dtracehelper`, `/dev/ptmx`, `/dev/tty*`
+  and `/dev/fd`;
+- Rein's own shared package cache, `<REIN_HOME>/caches`, and none of the
+  person's (`~/.npm`, `~/.cache`, `~/Library/Caches`, `~/go/pkg/mod`,
+  `~/.cargo`, `~/.bun`), which their own tools read outside any sandbox.
+  The agent's environment points every package manager there:
+  `npm_config_cache` (`npm`), `npm_config_store_dir` (`pnpm`), `CARGO_HOME`
+  (`cargo`), `GOMODCACHE` (`go-mod`), `GOCACHE` (`go-build`),
+  `BUN_INSTALL_CACHE_DIR` (`bun`), `PIP_CACHE_DIR` (`pip`), `UV_CACHE_DIR`
+  (`uv`), and for Claude Code `XDG_CACHE_HOME` (`xdg`; OpenCode keeps its
+  own). git, curl, node and python (`venv`, `http.server`) need nothing in
+  `~/Library/Caches`: checked with the sandbox's denial log;
+- the agent's own state. OpenCode: its `data`, `state` and `cache` homes
+  under Rein's OpenCode root, never its `config` home (Rein makes the empty
+  `config/opencode` folder it wants at start) or `runs/`, which hold what it
+  may do. Claude Code: only this worktree's transcripts,
+  `~/.claude/projects/<the worktree's path, every non-alphanumeric
+  character a dash>`, which a resume reads. Not `~/.claude.json` (it holds
+  the person's MCP servers) and nothing else in `~/.claude` (settings,
+  hooks, shell snapshots and memory their own sessions read outside any
+  sandbox). Verified with 2.1.337: a session starts, runs Bash, commits, and
+  a new process resumes it, with only that writable. `CLAUDE_CONFIG_DIR`
+  would move all of Claude Code's state to a Rein folder, but a session
+  started with it is "Not logged in": the login is in the keychain under the
+  default folder.
+
+Then denied again, last so they win: the worktree's own `.git` (a linked
+worktree's pointer file) and `.claude`, and Rein's own temp dirs
+(`$TMPDIR/rein-*`, `/private/tmp/rein-*`), which hold sessions' settings
+and MCP configs. Every write root itself (the worktree, each git path,
+Rein's cache, Claude Code's transcript folder, OpenCode's homes) is denied
+as a literal path: what is under it is writable, but the root cannot be
+moved, removed or swapped for a symbolic link that the next profile would
+resolve through. Rein makes each root before the agent starts. A root
+that is already a symbolic link writes no profile, nor does a worktree
+whose `.git` or `.claude` is one (their denies would land on the target), and a sandboxed build
+in a linked worktree does not start at all, rather than run unsandboxed.
+AppleEvents are denied (`appleevent-send`, and the
+`com.apple.coreservices.appleevents` service): a build cannot script
+Finder, Terminal or System Events. `open` still launches apps and URLs
+through LaunchServices. The profile goes on the command line
+(`sandbox-exec -p`), never in a file the agent could rewrite before a
+resume, and a Claude Code resume keeps it.
+
+Verified on this Mac (`internal/adapter/sandbox/sandbox_darwin_test.go`,
+`TestIntegrationSandboxed`): writes inside the worktree, `git commit`,
+`git stash`, `curl -o` into the worktree and an offline `npm install` work;
+writes to `$HOME`, `/usr/local`, the worktree's `.claude/settings.local.json`
+and `.git`, the main checkout's `.git/config` and `.git/hooks`, and beside
+the worktree fail. OpenCode 2.4.5 (`TestIntegrationSandboxed`) and Claude
+Code 2.1.337 (`TestIntegrationSandboxedLiveSession`) run a real build turn
+inside it through the adapters: they commit, and a write beside the
+worktree fails.
+
+If `sandbox-exec` is missing or does not start with the profile (a trial
+run of `/usr/bin/true` under it, before the agent), the agent starts as
+before, the session reports that it is not sandboxed and why
+(`SandboxFailure`: sandbox-exec's own stderr, trimmed), the run loop logs
+that in one line, and the strict allowlist below decides. Nothing is ever answered as
+sandboxed unless the session really is. A build switched to ask keeps a
+sandboxed session where it is (everything asks there); a build switched to
+auto whose session is not sandboxed restarts it in the sandbox at the next
+turn boundary, as a model switch does.
+
+Limits: the sandbox bounds writes, not reads, the network or IPC. A command
+the policy cannot read that sends data through a program the word scan
+does not know (`python -c`, `node -e`) runs unasked. A tool that starts
+its own sandbox (`swift build`, some browsers) may fail inside this one,
+and so does anything that writes outside the list (a global install,
+`brew install`, Go's `~/go/pkg/sumdb`, Gradle, Xcode's DerivedData): it
+runs unasked and fails. The build's prompt says so: it works in a sandbox
+where writes outside the project fail, installs and checks run unasked, a
+recognizable push or upload is put to the person, and a global install or
+system change goes through `ask_person`. One shared cache serves every
+build on the Mac, so one build can leave a package in it for the next;
+npm, Go and cargo check what they read against lock files and checksums.
+
+## Asks in plain words (2026-12-07)
+
+An ask's body is `<sentence>\n\n<command or tool>`: the app shows the
+first paragraph and puts the rest under Details. The sentence says what
+and why in the builder's terms, never a command, path or flag: Claude
+Code's own Bash `description`; for OpenCode, one call to
+`anthropic/claude-haiku-5.5` on the build's own OpenRouter key with the
+build's title and goal, 3-second timeout; otherwise a sentence by kind
+("Run a command in this project."). A sentence that is not plain (a path,
+a flag, a file name, too long) is not used.
+
+Asks that leave this Mac or the project, or delete what was there (kinds
+push, upload, outside and delete), always take the sentence by kind
+("Sends your work to GitHub."), never the agent's or the model's, and their
+body has no blank line: `<sentence>\n<command>`, so the app shows the
+command on the card itself, whole (newlines shown as ` ⏎ `, no cut). An
+ask of any other kind whose word scan says it sends (an unknown line, or a
+`network` one that posts) is carded the same way, by its effect (push or
+upload, the request's `sends`); an unknown one that does not takes
+"Elk wants your OK before running this." with the command under Details.
+Only install and network asks carry the agent's or the model's sentence.
+
 ## The ask policy on autonomy auto: what it guards, and its limits
+
+Outside the write sandbox (any OS but macOS, or a sandbox that did not
+start), this is what decides.
 
 Two separate readings decide an ask. The ask policy
 (`internal/adapter/claude/askpolicy.go`, shared with Claude builds) says why

@@ -10,6 +10,7 @@ package opencode
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/secretenv"
 )
@@ -65,7 +67,7 @@ type Adapter struct {
 	Root string
 
 	// spawn starts `opencode acp`; a test swaps in a stand-in.
-	spawn func(spec adapter.RunSpec, env []string) (*process, error)
+	spawn func(spec adapter.RunSpec, env []string, wrap func([]string) ([]string, map[string]string, error)) (*process, error)
 }
 
 // New returns the OpenCode adapter.
@@ -223,7 +225,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		return nil, fmt.Errorf("opencode: writing its config: %w", err)
 	}
 
-	proc, err := a.spawn(spec, h.env(spec, keys))
+	proc, err := a.spawn(spec, h.env(spec, keys), a.sandboxWrap(ctx, spec, root))
 	if err != nil {
 		h.remove()
 		return nil, err
@@ -246,17 +248,32 @@ type process struct {
 	stdout io.Reader
 	home   *home
 	stderr *tail
-	wait   func() error
-	kill   func()
+	// sandboxed: it runs under the write sandbox (sandbox-exec); sandboxWhy
+	// is why not, when it was asked for.
+	sandboxed  bool
+	sandboxWhy string
+	wait       func() error
+	kill       func()
 }
 
-func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string) (*process, error) {
+func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string, wrap func([]string) ([]string, map[string]string, error)) (*process, error) {
 	bin, err := a.resolveBinary()
 	if err != nil {
 		return nil, err
 	}
+	argv := []string{bin, "acp"}
+	sandboxed, why := false, ""
+	if w, caches, err := wrap(argv); errors.Is(err, sandbox.ErrSymlinkRoot) {
+		// A linked worktree or root: no profile can hold it, and OpenCode
+		// does not run unsandboxed in its place.
+		return nil, fmt.Errorf("opencode: %w", err)
+	} else if err != nil {
+		why = err.Error()
+	} else if w != nil {
+		argv, env, sandboxed = w, mergeEnv(env, caches), true
+	}
 	// Not a CommandContext: cancelling Start's ctx must not stop the session.
-	cmd := exec.Command(bin, "acp")
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.WorktreeDir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
@@ -280,7 +297,7 @@ func (a *Adapter) spawnProcess(spec adapter.RunSpec, env []string) (*process, er
 	var waitErr error
 	done := make(chan struct{})
 	return &process{
-		stdin: stdin, stdout: stdout, stderr: t,
+		stdin: stdin, stdout: stdout, stderr: t, sandboxed: sandboxed, sandboxWhy: why,
 		wait: func() error {
 			once.Do(func() { waitErr = cmd.Wait(); close(done) })
 			<-done
