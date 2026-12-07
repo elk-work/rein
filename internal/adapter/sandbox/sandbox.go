@@ -27,7 +27,7 @@ const Exe = "/usr/bin/sandbox-exec"
 func Caches(home string) []string {
 	var out []string
 	for _, p := range []string{".npm", ".cache", "Library/Caches", "Library/pnpm", "go/pkg/mod", ".cargo/registry",
-		".cargo/git", ".bun", ".yarn"} {
+		".cargo/git", ".bun/install"} {
 		out = append(out, filepath.Join(home, p))
 	}
 	return out

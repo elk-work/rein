@@ -228,18 +228,23 @@ allowed only to:
   and `/dev/fd`;
 - the package caches: `~/.npm`, `~/.cache`, `~/Library/Caches` (pip's and
   Go's build cache among them), `~/Library/pnpm`, `~/go/pkg/mod`,
-  `~/.cargo/registry`, `~/.cargo/git`, `~/.bun`, `~/.yarn`;
+  `~/.cargo/registry`, `~/.cargo/git`, `~/.bun/install` (not the rest of
+  `~/.bun`, which holds the bun binary);
 - the agent's own state. OpenCode: its `data`, `state` and `cache` homes
-  under Rein's OpenCode root, never its `config` home or `runs/`, which
-  hold what it may do. Claude Code: `~/.claude` and `~/.claude.json` with
-  the files it writes beside it.
+  under Rein's OpenCode root, never its `config` home (Rein makes the empty
+  `config/opencode` folder it wants at start) or `runs/`, which hold what it
+  may do. Claude Code: `~/.claude.json` and the files it writes beside it,
+  and in `~/.claude` only its own bookkeeping (`projects`, `sessions`,
+  `session-env`, `shell-snapshots`, `todos`, `file-history`, `debug`,
+  `plans`, `statsig`, `telemetry`, `cache`, `paste-cache`, `tasks`, `ide`,
+  `backups`, `stats-cache.json`); never the person's settings, `CLAUDE.md`,
+  hooks, commands, agents, skills or plugins, which their own sessions read
+  outside any sandbox.
 
 Then denied again, last so they win: the worktree's own `.git` (a linked
-worktree's pointer file) and `.claude`; in `~/.claude`, the person's
-`settings.json`, `settings.local.json`, `CLAUDE.md`, `hooks`, `commands`,
-`agents`, `skills`, `plugins`, `output-styles` and `keybindings.json`; and
-Rein's own temp dirs (`$TMPDIR/rein-*`, `/private/tmp/rein-*`), which hold
-sessions' settings and MCP configs. The profile goes on the command line
+worktree's pointer file) and `.claude`, and Rein's own temp dirs
+(`$TMPDIR/rein-*`, `/private/tmp/rein-*`), which hold sessions' settings
+and MCP configs. The profile goes on the command line
 (`sandbox-exec -p`), never in a file the agent could rewrite before a
 resume, and a Claude Code resume keeps it.
 
@@ -248,8 +253,10 @@ Verified on this Mac (`internal/adapter/sandbox/sandbox_darwin_test.go`,
 `git stash`, `curl -o` into the worktree and an offline `npm install` work;
 writes to `$HOME`, `/usr/local`, the worktree's `.claude/settings.local.json`
 and `.git`, the main checkout's `.git/config` and `.git/hooks`, and beside
-the worktree fail. OpenCode 2.4.5 and Claude Code 2.1.337 start and work
-inside it.
+the worktree fail. OpenCode 2.4.5 (`TestIntegrationSandboxed`) and Claude
+Code 2.1.337 (`TestIntegrationSandboxedLiveSession`) run a real build turn
+inside it through the adapters: they commit, and a write beside the
+worktree fails.
 
 If `sandbox-exec` is missing or does not start with the profile (a trial
 run of `/usr/bin/true` under it, before the agent), the agent starts as
@@ -264,7 +271,11 @@ Limits: the sandbox bounds writes, not reads, the network or IPC. A command
 the policy cannot read that sends data through a program the word scan
 does not know (`python -c`, `node -e`) runs unasked. `~/.claude.json`
 stays writable, and it holds the person's MCP servers. A tool that starts
-its own sandbox (`swift build`, some browsers) may fail inside this one.
+its own sandbox (`swift build`, some browsers) may fail inside this one,
+and so does anything that writes outside the list (a global install,
+`brew install`, Go's `~/go/pkg/sumdb`, Gradle, Xcode's DerivedData): it
+runs unasked and fails. The word scan errs toward asking: `git stash push`
+and `curl -X`/`-d` against localhost ask.
 
 ## Asks in plain words (2026-12-07)
 

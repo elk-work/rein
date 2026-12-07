@@ -190,11 +190,6 @@ func TestIntegrationSandboxed(t *testing.T) {
 	if key == "" {
 		t.Skip("OPENROUTER_API_KEY is not set")
 	}
-	a := New()
-	a.Root = t.TempDir()
-	if err := a.Preflight(context.Background()); err != nil {
-		t.Skipf("opencode is not ready on this machine: %v", err)
-	}
 	dir, err := os.MkdirTemp(".", ".sandbox-it-")
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +197,13 @@ func TestIntegrationSandboxed(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	if dir, err = filepath.Abs(dir); err != nil {
 		t.Fatal(err)
+	}
+	// OpenCode's home too: under the temp dir its config home and runs/
+	// would be writable whatever the profile says.
+	a := New()
+	a.Root = filepath.Join(dir, "root")
+	if err := a.Preflight(context.Background()); err != nil {
+		t.Skipf("opencode is not ready on this machine: %v", err)
 	}
 	main, repo := filepath.Join(dir, "main"), filepath.Join(dir, "build")
 	for _, args := range [][]string{{"init", "-q", "-b", "main", main},
@@ -246,6 +248,9 @@ func TestIntegrationSandboxed(t *testing.T) {
 		}
 	}
 	t.Logf("spend: $%.4f", cost)
+	if err := os.WriteFile(filepath.Join(a.Root, "runs", "probe"), nil, 0o600); err != nil {
+		t.Fatal(err) // the test's own write, outside the sandbox
+	}
 	if out, _ := exec.Command("git", "-C", main, "log", "--oneline", "build").Output(); !strings.Contains(string(out), "hello") {
 		t.Errorf("no sandboxed commit on the branch: %s", out)
 	}

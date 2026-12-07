@@ -8,27 +8,29 @@ import (
 	"github.com/elk-work/rein/internal/adapter/sandbox"
 )
 
-// guardedState are the person's own Claude Code files a sandboxed session
-// may not change: their own sessions read them, outside any sandbox.
-var guardedState = []string{"settings.json", "settings.local.json", "CLAUDE.md", "hooks", "commands", "agents",
-	"skills", "plugins", "output-styles", "keybindings.json"}
+// claudeState is what Claude Code writes in ~/.claude, found by running a
+// session in the sandbox and listing what changed (2.1.337: projects,
+// sessions, session-env, shell-snapshots), and the rest of its own
+// bookkeeping. Never the person's settings, CLAUDE.md, hooks, commands,
+// agents, skills or plugins: their own sessions read those outside any
+// sandbox.
+var claudeState = []string{"projects", "sessions", "session-env", "shell-snapshots", "todos", "file-history",
+	"debug", "plans", "statsig", "telemetry", "cache", "paste-cache", "tasks", "ide", "backups", "stats-cache.json"}
 
 // sandboxArgv is argv under the write sandbox, with Claude Code's own state
-// writable (~/.claude, ~/.claude.json and the files it writes beside it)
-// but for guardedState. Verified with 2.1.337: a session starts, runs its
-// Bash tool and commits.
+// writable: claudeState, and ~/.claude.json with the files it writes beside
+// it. Verified with 2.1.337: a session starts, runs its Bash and Write
+// tools, and commits.
 func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	state := filepath.Join(home, ".claude")
-	allow := append(sandbox.Caches(home), state, filepath.Join(home, ".claude.json")+"*")
-	var deny []string
-	for _, n := range guardedState {
-		deny = append(deny, filepath.Join(state, n))
+	allow := append(sandbox.Caches(home), filepath.Join(home, ".claude.json")+"*")
+	for _, n := range claudeState {
+		allow = append(allow, filepath.Join(home, ".claude", n))
 	}
-	profile, err := sandbox.Profile(ctx, worktree, allow, deny)
+	profile, err := sandbox.Profile(ctx, worktree, allow, nil)
 	if err != nil {
 		return nil, err
 	}

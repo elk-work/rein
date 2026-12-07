@@ -23,6 +23,11 @@ func (a *Adapter) sandboxWrap(ctx context.Context, spec adapter.RunSpec, root st
 		if err != nil {
 			return nil
 		}
+		// OpenCode makes its config folder at start and writes nothing in
+		// it (2.4.5): made here, where it may.
+		if os.MkdirAll(filepath.Join(root, "config", "opencode"), 0o700) != nil {
+			return nil
+		}
 		allow := sandbox.Caches(home)
 		for _, d := range []string{"data", "state", "cache"} {
 			allow = append(allow, filepath.Join(root, d))
