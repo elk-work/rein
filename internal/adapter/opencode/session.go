@@ -229,10 +229,8 @@ func (s *session) startupError(stage string, err error) error {
 func (s *session) abort() {
 	_ = s.conn.Close()
 	s.proc.kill()
-	go func() {
-		_ = s.proc.wait()
-		s.proc.home.remove()
-	}()
+	s.proc.home.remove() // the session never started: nothing reads it
+	go func() { _ = s.proc.wait() }()
 }
 
 func (s *session) run() {

@@ -11,9 +11,10 @@ import (
 )
 
 // The generated OpenCode config and the child's environment
-// (docs/adapter-opencode.md). Every key below was used in the probe's
-// recordings against OpenCode 2.4.5; nothing unverified goes in the file,
-// because an unknown key is a config OpenCode may refuse to start on.
+// (docs/adapter-opencode.md). Every fixed key below was used in the probe's
+// recordings against OpenCode 2.4.5, because an unknown key is a config
+// OpenCode may refuse to start on. Not probed: a permission rule per denied
+// tool (DeniedTools, empty for builds).
 
 // outputLimit caps each model's output tokens. Without it OpenCode asks for
 // the model's whole allowance and OpenRouter reserves credit for it, refusing
