@@ -309,12 +309,19 @@ func (s *session) turn(text, mode string) {
 	for {
 		var res promptResult
 		var err error
+		skipped := false
 		if mode != s.mode {
 			if err = s.setConfig(context.Background(), "mode", mode); err == nil {
 				s.mode = mode
 			}
 		}
-		if err == nil {
+		// A Stop that landed while no prompt was running (between the plan
+		// step and the go-ahead, or before a queued message) has nothing to
+		// cancel: honour it here, before the next prompt starts work.
+		s.mu.Lock()
+		skipped = err == nil && s.stopping
+		s.mu.Unlock()
+		if err == nil && !skipped {
 			err = s.conn.Call(context.Background(), methodPrompt, map[string]any{
 				"sessionId": s.ID(), "prompt": []map[string]string{{"type": "text", "text": text}}}, &res)
 		}
@@ -340,8 +347,10 @@ func (s *session) turn(text, mode string) {
 			// A provider's refusal (out of credit, a revoked key) is a
 			// JSON-RPC error on the prompt, and the session survives it. The
 			// person reads the provider's own words, on the turn's end.
-			te.Text, te.Refused = strings.TrimPrefix(rpcErr.Message, "Internal error: "), true
-		} else {
+			// Only an error OpenCode marks as the provider's is a refusal;
+			// anything else ends the turn with its words.
+			te.Text, te.Refused = strings.TrimPrefix(rpcErr.Message, "Internal error: "), providerRefusal(rpcErr)
+		} else if !skipped {
 			s.reportUsage(res, s.modelFor(mode))
 			s.mu.Lock()
 			te.Text = s.lastText
@@ -504,7 +513,9 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	case "execute":
 		var in struct{ Command, Workdir, Cwd string }
 		_ = json.Unmarshal(tc.RawInput, &in)
-		kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, orString(in.Workdir, in.Cwd), in.Command)
+		if in.Command != "" { // unreadable: it stays "network" and asks
+			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, orString(in.Workdir, in.Cwd), in.Command)
+		}
 	case "edit":
 		kind = "outside"
 	}
@@ -754,4 +765,16 @@ func (s *session) exited() <-chan struct{} {
 	c := make(chan struct{})
 	go func() { _ = s.proc.wait(); close(c) }()
 	return c
+}
+
+// providerRefusal: OpenCode marks a model provider's own refusal (out of
+// credit, a revoked or missing key) with errorName "provider.*" or the
+// provider's HTTP status (provider-refusal.jsonl: provider.quota, 402).
+func providerRefusal(e *acp.RPCError) bool {
+	var d struct {
+		ErrorName string `json:"errorName"`
+		Status    int    `json:"status"`
+	}
+	_ = json.Unmarshal(e.Data, &d)
+	return strings.HasPrefix(d.ErrorName, "provider.") || d.Status == 401 || d.Status == 402 || d.Status == 403
 }

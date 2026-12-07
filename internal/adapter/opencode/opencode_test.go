@@ -648,3 +648,58 @@ func TestPinnedBinaryWinsOverPath(t *testing.T) {
 		t.Fatalf("without a pinned copy, resolveBinary = %q; want PATH's", got)
 	}
 }
+
+// TestNonProviderErrorIsNotRefusal: only an error OpenCode marks as the
+// provider's (errorName provider.*, or status 401/402/403) is a refusal; any
+// other failed prompt ends the turn with its words, not "add your key".
+func TestNonProviderErrorIsNotRefusal(t *testing.T) {
+	strip := func(l string) string {
+		return strings.ReplaceAll(l, `"errorName":"provider.quota","status":402`, `"errorName":"tool.crash"`)
+	}
+	a, _ := replayAdapter(t, loadRecording(t, "provider-refusal", strip)...)
+	s, err := a.Start(t.Context(), liveSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	te := evs[len(evs)-1].TurnEnd
+	if te.Refused {
+		t.Errorf("turn end = %+v, want no refusal for a non-provider error", te)
+	}
+	if !strings.HasPrefix(te.Text, "This request requires more credits") {
+		t.Errorf("turn end text = %q, want the error's words", te.Text)
+	}
+	closeSession(t, s)
+}
+
+// TestShellAskWithoutCommandAsks: a shell ask whose command cannot be read
+// reaches a person instead of running free.
+func TestShellAskWithoutCommandAsks(t *testing.T) {
+	rename := func(l string) string {
+		return strings.ReplaceAll(l, `"command":"npm install left-pad"`, `"cmd":"npm install left-pad"`)
+	}
+	a, peers := replayAdapter(t, loadRecording(t, "install-asks", rename)...)
+	s, err := a.Start(t.Context(), liveSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventPermissionRequest)
+	if p := evs[len(evs)-1].Permission; p.Kind != "network" {
+		t.Fatalf("ask = %+v, want it to reach a person as network", p)
+	}
+	if got := (*peers)[0].answers(); len(got) != 0 {
+		t.Errorf("answered before a person did: %v", got)
+	}
+	_ = s.Respond(t.Context(), adapter.PermissionResponse{ID: evs[len(evs)-1].Permission.ID, Allow: false})
+	until(t, s, adapter.EventTurnEnd)
+	closeSession(t, s)
+}
+
+// TestSmallModelIsTheDoModel: OpenCode's background calls (session titles)
+// run on the build's do model, never a model nobody chose.
+func TestSmallModelIsTheDoModel(t *testing.T) {
+	spec := liveSpec(t)
+	if got := buildConfig(spec)["small_model"]; got != spec.Model {
+		t.Errorf("small_model = %v, want %q", got, spec.Model)
+	}
+}

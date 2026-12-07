@@ -91,6 +91,9 @@ func buildConfig(spec adapter.RunSpec) map[string]any {
 		// OpenCode's own free models, otherwise the default with no key.
 		"disabled_providers": []string{"opencode"},
 		"model":              spec.Model,
+		// Titles and other background calls: the do model, never one
+		// OpenCode picks and bills on its own.
+		"small_model": spec.Model,
 		"agent": map[string]any{
 			"plan":  map[string]any{"model": plan},
 			"build": map[string]any{"model": spec.Model},
