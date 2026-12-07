@@ -138,14 +138,17 @@ type session struct {
 	preamble  string // the system prompt, for a new session's first turn
 	planFirst bool   // the next turn is a new build's first: it plans first
 	mode      string // the mode OpenCode was last set to
-	// model is the model OpenCode has for the session, as session/new or
-	// session/load said and the adapter last set it. A loaded session keeps
-	// the model it last ran on, whatever the config's default (model.jsonl).
+	// model is the model OpenCode has for the session, as session/new said
+	// and the adapter last set it; "" after session/load, since a loaded
+	// session keeps the model it last ran on, whatever the config's default
+	// (model-switch.jsonl), and a build prompt always sets it there.
 	model string
 	// goal is the goal this session set, "" for none; clearGoal is a
 	// ClearGoal that came mid-turn, for the turn's end.
-	goal        string
-	clearGoal   bool
+	goal      string
+	clearGoal bool
+	// hadGoal: this process set a goal, which OpenCode may still hold, met.
+	hadGoal     bool
 	lastEvent   time.Time
 	askOpen     bool
 	timedOut    string // why the watchdog ended the session
@@ -216,10 +219,9 @@ func (s *session) handshake(ctx context.Context) error {
 		s.mu.Lock()
 		s.id, s.replaying = s.spec.ResumeID, true
 		s.mu.Unlock()
-		var res sessionResult
+		// s.model stays "": the first build prompt sets the do model.
 		err := s.conn.Call(ctx, methodLoad, map[string]any{
-			"sessionId": s.spec.ResumeID, "cwd": s.spec.WorktreeDir, "mcpServers": s.servers}, &res)
-		s.model = res.option("model")
+			"sessionId": s.spec.ResumeID, "cwd": s.spec.WorktreeDir, "mcpServers": s.servers}, nil)
 		s.mu.Lock()
 		s.replaying = false
 		s.message.Reset()
@@ -270,6 +272,24 @@ func (r sessionResult) option(id string) string {
 		}
 	}
 	return ""
+}
+
+// prepare sets OpenCode's mode, and for a build prompt the do model, where
+// they are not what it has. Called only by the running turn.
+func (s *session) prepare(mode string) error {
+	if mode != s.mode {
+		if err := s.setConfig(context.Background(), "mode", mode); err != nil {
+			return err
+		}
+		s.mode = mode
+	}
+	if mode == buildMode && s.model != s.spec.Model {
+		if err := s.setConfig(context.Background(), "model", s.spec.Model); err != nil {
+			return err
+		}
+		s.model = s.spec.Model
+	}
+	return nil
 }
 
 func (s *session) setConfig(ctx context.Context, id, value string) error {
@@ -349,7 +369,16 @@ func (s *session) turn(text, mode, goal string) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
 	if goal != "" {
-		said, err := s.setGoal(goal)
+		// The goal's work starts the moment it is set: on the build agent
+		// and the do model, set first.
+		said, err := "", s.prepare(buildMode)
+		if err == nil {
+			said, err = s.setGoal(goal)
+		}
+		var rpcErr *acp.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code != acp.CodeRequestFailed {
+			said, err = strings.TrimPrefix(rpcErr.Message, "Internal error: "), nil
+		}
 		if err != nil {
 			s.mu.Lock()
 			s.inTurn = false
@@ -369,16 +398,7 @@ func (s *session) turn(text, mode, goal string) {
 		var res promptResult
 		var err error
 		skipped := false
-		if mode != s.mode {
-			if err = s.setConfig(context.Background(), "mode", mode); err == nil {
-				s.mode = mode
-			}
-		}
-		if err == nil && mode == buildMode && s.model != s.spec.Model {
-			if err = s.setConfig(context.Background(), "model", s.spec.Model); err == nil {
-				s.model = s.spec.Model
-			}
-		}
+		err = s.prepare(mode)
 		// A Stop that landed while no prompt was running (between the plan
 		// step and the go-ahead, or before a queued message) has nothing to
 		// cancel: honour it here, before the next prompt starts work.
@@ -438,6 +458,12 @@ func (s *session) turn(text, mode, goal string) {
 		s.mu.Unlock()
 		te.Goal = s.goalAtTurnEnd()
 		s.mu.Lock()
+		if len(s.queued) > 0 && !s.stopping { // sent while the goal was read
+			text, mode = strings.Join(s.queued, "\n\n"), buildMode
+			s.queued = nil
+			s.mu.Unlock()
+			continue
+		}
 		s.inTurn, s.stopping, s.queued, s.lastText = false, false, nil, ""
 		s.mu.Unlock()
 		s.emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: te.Text, TurnEnd: &te})
@@ -495,17 +521,17 @@ func (s *session) ClearGoal(ctx context.Context) error {
 	}
 	s.goal = ""
 	s.mu.Unlock()
+	// A goal a loaded session holds may be working in the background.
+	_ = s.conn.Notify(methodCancel, map[string]any{"sessionId": s.ID()})
 	_, err := s.command("/goal clear")
 	return err
 }
 
-// setGoal sets goal, replacing the session's own: OpenCode's refusal in its
-// words, or "" when it took it.
+// setGoal sets goal, first clearing whatever goal the session may hold (one
+// met earlier stays there as achieved; a loaded session's is unknown):
+// OpenCode's refusal in its words, or "" when it took it.
 func (s *session) setGoal(goal string) (refused string, err error) {
-	s.mu.Lock()
-	old := s.goal
-	s.mu.Unlock()
-	if old != "" {
+	if s.hadGoal || s.spec.ResumeID != "" {
 		if _, err := s.command("/goal clear"); err != nil {
 			return "", err
 		}
@@ -513,7 +539,7 @@ func (s *session) setGoal(goal string) (refused string, err error) {
 	said, err := s.command("/goal " + goal)
 	if err == nil && said == "" {
 		s.mu.Lock()
-		s.goal = goal
+		s.goal, s.hadGoal = goal, true
 		s.mu.Unlock()
 	}
 	return said, err

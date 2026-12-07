@@ -112,6 +112,7 @@ func TestAutoAllowed(t *testing.T) {
 	}{
 		{"", "install", true}, {"auto", "network", true}, {"auto", "delete", false}, {"auto", "outside", false},
 		{"auto", "push", false}, {"auto", "unknown", false}, {"ask", "install", false}, {"ask", "network", false},
+		{"manual", "install", false},
 	} {
 		if got := autoAllowed(c.autonomy, c.kind); got != c.want {
 			t.Errorf("autoAllowed(%q, %q) = %v, want %v", c.autonomy, c.kind, got, c.want)

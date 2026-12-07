@@ -131,8 +131,12 @@ type buildRecord struct {
 // Deleting what was there before, working outside the folder, pushing, and
 // anything the policy cannot read still ask (Nathanael, 2026-12-07).
 func autoAllowed(autonomy, kind string) bool {
-	return autonomy != "ask" && (kind == "install" || kind == "network")
+	return onAuto(autonomy) && (kind == "install" || kind == "network")
 }
+
+// onAuto is whether a build's autonomy is auto: "" (an Elk that does not say)
+// or "auto". Any other value asks.
+func onAuto(autonomy string) bool { return autonomy == "" || autonomy == "auto" }
 
 // taskLines is the build's task list as the session reads it, the work
 // order's own shape; "" for none.
@@ -305,7 +309,7 @@ const (
 func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string) string {
 	asks := "Installs, network calls, pushes and deleting files that existed before the build are put to the person first; " +
 		"if one is declined, carry on without it and say so."
-	if autonomy != "ask" {
+	if onAuto(autonomy) {
 		asks = "Install what the work needs and make the network calls it needs without asking; " +
 			"deleting files that existed before the build is put to the person first, and if it is declined, " +
 			"carry on without it and say so."
@@ -617,7 +621,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		lastShipStep string
 		// wantModels is an opencode build's plan and do model as the builder
 		// last chose them, waiting for the running turn to end; refusedModels
-		// is the last pair this Mac had no key for, said once.
+		// is the last pair this Mac had no key for, said to the builder once.
 		wantModels    *[2]string
 		refusedModels [2]string
 	)
@@ -931,7 +935,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	switchModels := func() {
 		m := wantModels
 		wantModels = nil
-		if m == nil || *m == refusedModels {
+		if m == nil {
 			return
 		}
 		plan, do := m[0], m[1]
@@ -941,8 +945,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		keys, missing := qr.storedProviderKeys(plan, do)
 		if missing != "" {
-			refusedModels = *m
-			post(elk.Progress{Kind: elk.ProgressStep, Body: "Add your " + missing + " key to switch this build to that model."})
+			if *m != refusedModels { // said once; tried again at the next word from Elk
+				refusedModels = *m
+				post(elk.Progress{Kind: elk.ProgressStep, Body: "Add your " + missing + " key to switch this build to that model."})
+			}
 			return
 		}
 		restart := do != rec.Model
