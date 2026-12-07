@@ -52,7 +52,7 @@ func TestIntegrationPlanThenBuild(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	models, texts, te := driveTurn(t, sess, key)
-	_ = sess.Interrupt(context.Background())
+	closeSession(t, sess)
 	if te == nil {
 		t.Fatal("no turn end")
 	}
@@ -133,7 +133,7 @@ func integrationStart(t *testing.T, spec adapter.RunSpec) (*Adapter, adapter.Ses
 func TestIntegrationGoal(t *testing.T) {
 	_, sess, key := integrationStart(t, adapter.RunSpec{RunID: "integration-goal",
 		Prompt: "Reply with just the word ready.", Model: "openrouter/amazon/ergo-1.0"})
-	defer sess.Interrupt(context.Background())
+	defer closeSession(t, sess)
 	if _, _, te := driveTurn(t, sess, key); te == nil {
 		t.Fatal("no first turn end")
 	}
@@ -156,8 +156,7 @@ func TestIntegrationModelSwitch(t *testing.T) {
 	if _, _, te := driveTurn(t, sess, key); te == nil {
 		t.Fatal("no first turn end")
 	}
-	_ = sess.Interrupt(context.Background())
-	_, _ = sess.Wait()
+	closeSession(t, sess)
 
 	spec = sess.(*session).spec
 	spec.Prompt, spec.ResumeID, spec.Model = "", sess.ID(), "openrouter/google/gemini-4-neon"
@@ -165,7 +164,7 @@ func TestIntegrationModelSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resumed.Interrupt(context.Background())
+	defer closeSession(t, resumed)
 	if err := resumed.Send(context.Background(), "Reply with just the word two."); err != nil {
 		t.Fatal(err)
 	}

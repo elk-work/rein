@@ -359,7 +359,7 @@ func askWhy(kind string) string {
 	case "outside":
 		return "Works outside the build's folder."
 	case "unknown":
-		return "Runs a command Elk can't check before it runs."
+		return "Elk can't check what this does before it runs."
 	}
 	return ""
 }
