@@ -5,6 +5,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -122,8 +123,15 @@ func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			procs, perr := worktree.ProcessesIn(dir)
-			t.Fatalf("the server in the worktree was never found (pid %d; processes in %s: %q, %v)",
-				cmd.Process.Pid, dir, procs, perr)
+			ls, lerr := listeningOn(context.Background(), map[int]bool{cmd.Process.Pid: true})
+			var gets []string
+			for _, l := range ls {
+				ct, err := getContentType("http://" + l.host + ":" + strconv.Itoa(l.port) + "/")
+				gets = append(gets, fmt.Sprintf("%s:%d %q %v", l.host, l.port, ct, err))
+			}
+			raw, rerr := exec.Command("lsof", "-nP", "-a", "-iTCP", "-p", strconv.Itoa(cmd.Process.Pid), "-Fpn").CombinedOutput()
+			t.Fatalf("the server in the worktree was never found (pid %d; processes in %s: %q, %v; listening %+v %v; gets %q; lsof %q %v)",
+				cmd.Process.Pid, dir, procs, perr, ls, lerr, gets, raw, rerr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
