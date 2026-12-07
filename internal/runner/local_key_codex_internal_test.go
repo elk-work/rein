@@ -25,6 +25,7 @@ func TestUsageSaysHowTheRunWasBilled(t *testing.T) {
 		{"codex", "api_key", false, elk.BillingMetered},
 		{"grok", "", false, elk.BillingSubscription},
 		{"gemini", "", false, ""},
+		{"opencode", "", false, elk.BillingMetered},
 		{"claude", "", true, elk.BillingMetered},
 		{"codex", "", true, elk.BillingMetered},
 	} {
@@ -32,6 +33,11 @@ func TestUsageSaysHowTheRunWasBilled(t *testing.T) {
 		if got := qr.billing(); got != tc.want {
 			t.Errorf("%s auth=%q hosted=%v: billing %q, want %q", tc.kind, tc.auth, tc.hosted, got, tc.want)
 		}
+	}
+	// An opencode model names its provider, which beats a guess from its id.
+	oc := &queueRunner{q: config.Queue{AgentKind: "opencode"}}
+	if got := oc.provider("openrouter/google/gemini-4-neon"); got != "openrouter" {
+		t.Errorf("opencode provider %q, want openrouter", got)
 	}
 	var u elk.Usage
 	u.Add(elk.Usage{InputTokens: 1, Billing: elk.BillingMetered})

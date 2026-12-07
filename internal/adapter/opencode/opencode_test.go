@@ -1,0 +1,478 @@
+package opencode
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/elk-work/rein/internal/adapter"
+)
+
+func liveSpec(t *testing.T) adapter.RunSpec {
+	return adapter.RunSpec{
+		RunID: "run-1", WorktreeDir: t.TempDir(), Prompt: "Make hello.txt", SystemPrompt: "You are building.",
+		PermissionMode: adapter.PermissionFull, Live: true,
+		Model: "openrouter/amazon/ergo-1.0", PlanModel: "openrouter/google/gemini-4-neon",
+		ProviderKeys: map[string]string{"openrouter": fakeKey},
+	}
+}
+
+// noSpawn fails the test if Start gets as far as a process.
+func noSpawn(t *testing.T) *Adapter {
+	a := &Adapter{binary: Binary, Root: t.TempDir()}
+	a.spawn = func(adapter.RunSpec, []string) (*process, error) {
+		t.Fatal("Start spawned a process")
+		return nil, nil
+	}
+	return a
+}
+
+func TestStartRefusesEmptyModel(t *testing.T) {
+	spec := liveSpec(t)
+	spec.Model = ""
+	if _, err := noSpawn(t).Start(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "no model") {
+		t.Fatalf("err = %v, want a refusal naming the missing model", err)
+	}
+}
+
+func TestStartRefusesNoKey(t *testing.T) {
+	for name, edit := range map[string]func(*adapter.RunSpec){
+		"no keys":            func(s *adapter.RunSpec) { s.ProviderKeys = nil },
+		"plan provider bare": func(s *adapter.RunSpec) { s.PlanModel = "anthropic/claude-sonnet-5" },
+		"do provider bare":   func(s *adapter.RunSpec) { s.Model = "openai/gpt-6" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := liveSpec(t)
+			edit(&spec)
+			_, err := noSpawn(t).Start(t.Context(), spec)
+			if !errors.Is(err, adapter.ErrNoProviderKey) {
+				t.Fatalf("err = %v, want ErrNoProviderKey", err)
+			}
+		})
+	}
+}
+
+func TestStartRefusesWhatItCannotServe(t *testing.T) {
+	for name, edit := range map[string]func(*adapter.RunSpec){
+		"not live":          func(s *adapter.RunSpec) { s.Live = false },
+		"read only":         func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionReadOnly },
+		"unknown provider":  func(s *adapter.RunSpec) { s.Model = "google/gemini-4" },
+		"key in Env":        func(s *adapter.RunSpec) { s.Env = map[string]string{"OPENAI_API_KEY": fakeKey} },
+		"allow-list":        func(s *adapter.RunSpec) { s.AllowedTools = []string{"shell"} },
+		"stdio MCP server":  func(s *adapter.RunSpec) { s.MCPServers = map[string]any{"x": map[string]any{"type": "stdio"}} },
+		"total timeout set": func(s *adapter.RunSpec) { s.Timeouts.Total = time.Hour },
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := liveSpec(t)
+			edit(&spec)
+			if _, err := noSpawn(t).Start(t.Context(), spec); err == nil {
+				t.Fatal("Start accepted it")
+			}
+		})
+	}
+}
+
+// TestKeyOnlyInChildEnv runs a stand-in `opencode` that writes down its argv,
+// its environment and its config file, then exits.
+func TestKeyOnlyInChildEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a shell stand-in")
+	}
+	dump := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "opencode")
+	script := "#!/bin/sh\necho \"$@\" > " + dump + "/argv\nenv > " + dump + "/env\ncat \"$OPENCODE_CONFIG\" > " + dump + "/config\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := New()
+	a.binary, a.Root = bin, t.TempDir()
+	spec := liveSpec(t)
+	spec.PlanModel = "anthropic/claude-opus-5"
+	spec.ProviderKeys["anthropic"] = "sk-ant-FAKEKEYFORREINTESTS0123456789"
+	spec.ProviderKeys["openai"] = "sk-FAKEOPENAIKEYNOTTOBEPASSED0123456789"
+	if _, err := a.Start(t.Context(), spec); err == nil {
+		t.Fatal("the stand-in speaks no ACP; Start should fail")
+	}
+	read := func(f string) string {
+		b, err := os.ReadFile(filepath.Join(dump, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	argv, env, cfg := read("argv"), read("env"), read("config")
+	if strings.TrimSpace(argv) != "acp" {
+		t.Errorf("argv = %q, want acp", argv)
+	}
+	for name, key := range map[string]string{"OPENROUTER_API_KEY": fakeKey, "ANTHROPIC_API_KEY": spec.ProviderKeys["anthropic"]} {
+		if !strings.Contains(env, name+"="+key+"\n") {
+			t.Errorf("env lacks %s", name)
+		}
+		if strings.Contains(argv, key) || strings.Contains(cfg, key) {
+			t.Errorf("%s is on the command line or in the config", name)
+		}
+	}
+	if strings.Contains(env, "OPENAI_API_KEY") {
+		t.Error("the env carries a key for a provider neither model uses")
+	}
+	if matches, _ := filepath.Glob(filepath.Join(a.Root, "runs", "*")); len(matches) != 0 {
+		t.Errorf("a failed start left its config behind: %v", matches)
+	}
+}
+
+func TestGeneratedConfig(t *testing.T) {
+	spec := liveSpec(t)
+	spec.PlanModel = "anthropic/claude-opus-5"
+	spec.DeniedTools = []string{"elk_submit_deliverable"}
+	var cfg struct {
+		Autoupdate        bool                         `json:"autoupdate"`
+		DisabledProviders []string                     `json:"disabled_providers"`
+		Model             string                       `json:"model"`
+		Agent             map[string]map[string]string `json:"agent"`
+		Provider          map[string]struct {
+			Options map[string]map[string]any            `json:"options"`
+			Models  map[string]map[string]map[string]int `json:"models"`
+		} `json:"provider"`
+		Permission map[string]string `json:"permission"`
+	}
+	b, _ := json.Marshal(buildConfig(spec))
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Provider) != 2 || cfg.Provider["anthropic"].Models == nil || cfg.Provider["openrouter"].Models == nil {
+		t.Fatalf("providers = %v, want exactly anthropic and openrouter", cfg.Provider)
+	}
+	if cfg.Provider["openrouter"].Options["provider"]["require_parameters"] != true {
+		t.Error("openrouter does not require parameters, so a host without tools could be chosen")
+	}
+	if cfg.Provider["anthropic"].Options != nil {
+		t.Error("anthropic carries openrouter's options")
+	}
+	if got := cfg.Provider["openrouter"].Models["amazon/ergo-1.0"]["limit"]["output"]; got != outputLimit {
+		t.Errorf("output limit = %d", got)
+	}
+	if got := cfg.Provider["anthropic"].Models["claude-opus-5"]["limit"]["output"]; got != outputLimit {
+		t.Errorf("anthropic output limit = %d", got)
+	}
+	if cfg.Agent["plan"]["model"] != spec.PlanModel || cfg.Agent["build"]["model"] != spec.Model || cfg.Model != spec.Model {
+		t.Errorf("agents = %v, model = %s", cfg.Agent, cfg.Model)
+	}
+	if len(cfg.DisabledProviders) != 1 || cfg.DisabledProviders[0] != "opencode" || cfg.Autoupdate {
+		t.Errorf("subscription and free models not off: %v, autoupdate %v", cfg.DisabledProviders, cfg.Autoupdate)
+	}
+	want := map[string]string{"edit": "allow", "bash": "ask", "webfetch": "ask", "elk_submit_deliverable": "deny"}
+	for k, v := range want {
+		if cfg.Permission[k] != v {
+			t.Errorf("permission %s = %q, want %q", k, cfg.Permission[k], v)
+		}
+	}
+
+	spec.PlanModel = ""
+	b, _ = json.Marshal(buildConfig(spec))
+	cfg.Provider, cfg.Agent = nil, nil
+	_ = json.Unmarshal(b, &cfg)
+	if len(cfg.Provider) != 1 || cfg.Agent["plan"]["model"] != spec.Model {
+		t.Errorf("one model: providers %v, plan agent %v", cfg.Provider, cfg.Agent["plan"])
+	}
+}
+
+// TestRepoConfigIgnored: the child is told to ignore the repository's own
+// opencode config, and its config home is Rein's, never the worktree.
+func TestRepoConfigIgnored(t *testing.T) {
+	spec := liveSpec(t)
+	h, err := newHome(t.TempDir(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for _, kv := range h.env(spec, map[string]string{"OPENROUTER_API_KEY": fakeKey}) {
+		k, v, _ := strings.Cut(kv, "=")
+		env[k] = v
+	}
+	if env["OPENCODE_DISABLE_PROJECT_CONFIG"] != "1" || env["OPENCODE_CONFIG"] != h.configPath {
+		t.Fatalf("project config not switched off: %v", env)
+	}
+	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OPENCODE_CONFIG"} {
+		if !strings.HasPrefix(env[k], h.root) || strings.HasPrefix(env[k], spec.WorktreeDir) {
+			t.Errorf("%s = %q, want under %s", k, env[k], h.root)
+		}
+	}
+}
+
+func TestShellDoesNotSeeKey(t *testing.T) {
+	// OpenCode's shell inherits the key (the probe's shell-env case printed
+	// it with `env`), so every relayed event is redacted of it.
+	a, _ := replayAdapter(t, loadRecording(t, "shell-env", nil)...)
+	spec := liveSpec(t)
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// `env` is not on the ask policy's free list, so it asks; allowed here.
+	evs := until(t, s, adapter.EventPermissionRequest)
+	if err := s.Respond(t.Context(), adapter.PermissionResponse{ID: evs[len(evs)-1].Permission.ID, Allow: true}); err != nil {
+		t.Fatal(err)
+	}
+	evs = append(evs, until(t, s, adapter.EventTurnEnd)...)
+	sawEnv := false
+	for _, ev := range evs {
+		b, _ := json.Marshal(ev)
+		if strings.Contains(string(b), fakeKey) {
+			t.Fatalf("event %s carries the key: %s", ev.Kind, b)
+		}
+		sawEnv = sawEnv || strings.Contains(string(b), "[redacted:OPENROUTER_API_KEY]")
+	}
+	if !sawEnv {
+		t.Fatalf("the env output never came through, so nothing was tested: %v", evs)
+	}
+	closeSession(t, s)
+}
+
+// TestReplayLiveBuild replays two turns: the same event kinds a Claude build
+// gives, free shell commands answered, and the model each turn ran on.
+func TestReplayLiveBuild(t *testing.T) {
+	a, peers := replayAdapter(t, loadRecording(t, "plan-then-build", nil)...)
+	spec := liveSpec(t)
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ID() != "ses_db13da4e7ffe3I2SU7qP1ODUBo" {
+		t.Errorf("ID = %q, want OpenCode's own", s.ID())
+	}
+	first := until(t, s, adapter.EventTurnEnd)
+	if err := s.Send(t.Context(), "Now commit it"); err != nil {
+		t.Fatal(err)
+	}
+	second := until(t, s, adapter.EventTurnEnd)
+	all := append(first, second...)
+	k := kinds(all)
+	for _, want := range []adapter.EventKind{adapter.EventText, adapter.EventToolUse, adapter.EventUsage, adapter.EventTurnEnd} {
+		if k[want] == 0 {
+			t.Errorf("no %s event in %v", want, k)
+		}
+	}
+	if k[adapter.EventTurnEnd] != 2 || k[adapter.EventPermissionRequest] != 0 {
+		t.Errorf("kinds = %v: want two turn ends, and the free shell commands not asked", k)
+	}
+	var names []string
+	for _, ev := range all {
+		switch ev.Kind {
+		case adapter.EventToolUse:
+			names = append(names, ev.Tool.Name)
+			if len(ev.Tool.Input) == 0 || string(ev.Tool.Input) == "{}" {
+				t.Errorf("tool %s reported without its input", ev.Tool.Name)
+			}
+		case adapter.EventUsage:
+			if ev.Usage.Model != spec.Model {
+				t.Errorf("usage model = %q", ev.Usage.Model)
+			}
+		}
+	}
+	if strings.Join(names, ",") != "read,write,shell,shell" {
+		t.Errorf("tools = %v", names)
+	}
+	u := first[len(first)-2]
+	if u.Kind != adapter.EventUsage || u.Usage.InputTokens != 24642+20396 || u.Usage.OutputTokens != 175 ||
+		u.Usage.ReasoningTokens != 291 || u.Usage.CacheReadTokens != 20396 || u.Usage.CostUSD < 0.0834 || u.Usage.CostUSD > 0.0835 {
+		t.Errorf("first turn's usage = %+v", u.Usage)
+	}
+	p := (*peers)[0]
+	if got := p.answers(); len(got) != 2 || !strings.Contains(got[0], `"optionId":"once"`) {
+		t.Errorf("answers = %v, want both shell commands allowed once", got)
+	}
+	prompts := p.sent(methodPrompt)
+	if len(prompts) != 2 || !strings.Contains(string(prompts[0].Params), "You are building.") ||
+		strings.Contains(string(prompts[1].Params), "You are building.") {
+		t.Errorf("the system prompt should lead the first turn only: %v", prompts)
+	}
+	modes := p.sent(methodSetConfig)
+	if len(modes) != 1 || !strings.Contains(string(modes[0].Params), `"value":"build"`) {
+		t.Errorf("set_config_option calls = %v, want the build mode once", modes)
+	}
+	if r := closeSession(t, s); r.Status != adapter.StatusInterrupted {
+		t.Errorf("status = %s", r.Status)
+	}
+}
+
+func TestInstallAsksAndRejectEndsTurn(t *testing.T) {
+	a, peers := replayAdapter(t, loadRecording(t, "install-asks", nil)...)
+	s, err := a.Start(t.Context(), liveSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventPermissionRequest)
+	p := evs[len(evs)-1].Permission
+	if p.Kind != "install" || p.Summary != "npm install left-pad" {
+		t.Fatalf("ask = %+v, want an install ask for the command", p)
+	}
+	if err := s.Respond(t.Context(), adapter.PermissionResponse{ID: p.ID, Allow: false}); err != nil {
+		t.Fatal(err)
+	}
+	end := until(t, s, adapter.EventTurnEnd)
+	if te := end[len(end)-1].TurnEnd; te.Stopped {
+		t.Error("a refused ask is not a Stop")
+	}
+	if got := (*peers)[0].answers(); len(got) != 1 || !strings.Contains(got[0], `"optionId":"reject"`) {
+		t.Errorf("answers = %v", got)
+	}
+	closeSession(t, s)
+}
+
+func TestBuildToolsReachOpenCode(t *testing.T) {
+	a, peers := replayAdapter(t, loadRecording(t, "install-asks", nil)...)
+	v, err := a.MCPServerConfig(adapter.MCPServerSpec{Name: adapter.RunConnectorName, URL: "http://127.0.0.1:4242/run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name, ok := a.MCPToolName(adapter.RunConnectorName, "set_build_steps"); !ok || name != "elk_set_build_steps" {
+		t.Errorf("tool name = %q", name)
+	}
+	spec := liveSpec(t)
+	spec.MCPServers = map[string]any{adapter.RunConnectorName: v}
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, s, adapter.EventPermissionRequest)
+	news := (*peers)[0].sent(methodNew)
+	if len(news) != 1 {
+		t.Fatalf("session/new sent %d times", len(news))
+	}
+	var params struct {
+		MCPServers []map[string]any `json:"mcpServers"`
+	}
+	_ = json.Unmarshal(news[0].Params, &params)
+	if len(params.MCPServers) != 1 || params.MCPServers[0]["name"] != "elk" || params.MCPServers[0]["type"] != "http" ||
+		params.MCPServers[0]["url"] != "http://127.0.0.1:4242/run" {
+		t.Errorf("mcpServers = %v", params.MCPServers)
+	}
+	closeSession(t, s)
+}
+
+func TestStopTurnKeepsSession(t *testing.T) {
+	a, _ := replayAdapter(t, loadRecording(t, "stop-continue", nil)...)
+	s, err := a.Start(t.Context(), liveSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, s, adapter.EventToolUse)
+	if err := s.(adapter.TurnStopper).StopTurn(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if !evs[len(evs)-1].TurnEnd.Stopped {
+		t.Error("the stopped turn's end does not say Stopped")
+	}
+	if err := s.Send(t.Context(), "What word did I say?"); err != nil {
+		t.Fatal(err)
+	}
+	evs = until(t, s, adapter.EventTurnEnd)
+	if evs[len(evs)-1].TurnEnd.Stopped || kinds(evs)[adapter.EventText] == 0 {
+		t.Errorf("the next turn: %v", evs)
+	}
+	closeSession(t, s)
+}
+
+// TestProviderRefusalEndsTurnWithAsk: a provider's refusal (here OpenRouter's
+// 402) ends the turn with the provider's own words and leaves the session
+// open. The button on it is the run loop's (Task 3).
+func TestProviderRefusalEndsTurnWithAsk(t *testing.T) {
+	a, _ := replayAdapter(t, loadRecording(t, "provider-refusal", nil)...)
+	s, err := a.Start(t.Context(), liveSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for turn := 0; turn < 2; turn++ {
+		if turn == 1 {
+			if err := s.Send(t.Context(), "again"); err != nil {
+				t.Fatalf("the session did not survive the refusal: %v", err)
+			}
+		}
+		evs := until(t, s, adapter.EventTurnEnd)
+		te := evs[len(evs)-1].TurnEnd
+		if !strings.HasPrefix(te.Text, "This request requires more credits") {
+			t.Errorf("turn end text = %q", te.Text)
+		}
+		if k := kinds(evs); k[adapter.EventText] != 1 {
+			t.Errorf("the refusal was not said: %v", k)
+		}
+	}
+	closeSession(t, s)
+}
+
+// TestManifestResumeMatchesProbe: resume is declared because session/load
+// worked across a restart; the reloaded session comes back idle, says none
+// of its replayed history, and reports cost from where it left off.
+func TestManifestResumeMatchesProbe(t *testing.T) {
+	if New().Manifest().Capabilities[adapter.CapResume] != adapter.SupportYes {
+		t.Fatal("resume is not declared")
+	}
+	procs := loadRecording(t, "restart-load", nil)
+	a, peers := replayAdapter(t, procs[1])
+	spec := liveSpec(t)
+	spec.Prompt, spec.ResumeID, spec.CostBaseline = "", "ses_db13cee97ffedvLHz5slHQ94SE", 0.02246508
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-s.Events():
+		t.Fatalf("a resumed session said %s before it was asked anything", ev.Kind)
+	case <-time.After(200 * time.Millisecond):
+	}
+	loads := (*peers)[0].sent(methodLoad)
+	if len(loads) != 1 || !strings.Contains(string(loads[0].Params), spec.ResumeID) || len((*peers)[0].sent(methodNew)) != 0 {
+		t.Fatalf("session/load = %v", loads)
+	}
+	if err := s.Send(t.Context(), "What word?"); err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if strings.Contains(string((*peers)[0].sent(methodPrompt)[0].Params), "You are building.") {
+		t.Error("the system prompt was sent again to a resumed session")
+	}
+	for _, ev := range evs {
+		if ev.Kind == adapter.EventUsage {
+			if c := ev.Usage.CostUSD; c < 0.00096 || c > 0.00097 {
+				t.Errorf("cost = %v, want only what this turn added", c)
+			}
+		}
+	}
+	closeSession(t, s)
+}
+
+func TestOldOpenCodeRefused(t *testing.T) {
+	for v, ok := range map[string]bool{"opencode v2.4.5": true, "2.10.0": true, "3.0.0": true,
+		"2.4.4": false, "1.2.6": false, "": false} {
+		if versionOK(v) != ok {
+			t.Errorf("versionOK(%q) = %v", v, !ok)
+		}
+	}
+	old := func(l string) string { return strings.ReplaceAll(l, `"version":"2.4.5"`, `"version":"1.2.6"`) }
+	a, _ := replayAdapter(t, loadRecording(t, "install-asks", old)...)
+	if _, err := a.Start(t.Context(), liveSpec(t)); !errors.Is(err, adapter.ErrNotSupported) {
+		t.Fatalf("err = %v, want a refusal of OpenCode 1.x", err)
+	}
+}
+
+func TestRegistered(t *testing.T) {
+	a, err := adapter.Get(Kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live, ok := a.(adapter.LiveCapable); !ok || !live.LiveSessions() {
+		t.Error("not live-capable, so driveBuild refuses it")
+	}
+	if _, ok := a.(adapter.MCPConfigurer); !ok {
+		t.Error("no MCPConfigurer, so a build gets no Elk tools")
+	}
+	if _, ok := a.(adapter.MCPToolDenier); !ok {
+		t.Error("no MCPToolDenier, so the run connector is withheld")
+	}
+}

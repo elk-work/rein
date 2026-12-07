@@ -1,6 +1,6 @@
 # The opencode adapter: probe
 
-**`ark:rein#168 (01M7F1RSFH8KXRH27RY1821F2R)`. Package `internal/adapter/opencode` (not written yet). Agent kind `opencode`.**
+**`ark:rein#168 (01M7F1RSFH8KXRH27RY1821F2R)`. Package `internal/adapter/opencode`. Agent kind `opencode`.**
 
 What OpenCode does on the wire, recorded 2026-12-06 against `opencode v2.4.5`
 (Homebrew `anomalyco/tap/opencode-v2`) on an OpenRouter key, before any
@@ -71,10 +71,25 @@ Launch: `opencode acp`, env below, cwd = worktree.
   OpenRouter was offered (`repo-config-ignored`).
 - `"disabled_providers": ["opencode"]` removes OpenCode's own free models,
   which are otherwise the default when no key is set.
-- Seen in the binary, not yet tested; Task 2 decides each:
-  `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_FREE_MODELS`,
-  `OPENCODE_DISABLE_MODELS_FETCH`, and `OPENCODE_DISABLE_CLAUDE_CODE` (with
-  `_PROMPT` and `_SKILLS`: OpenCode reads Claude Code's files by default).
+- Seen in the binary, not yet tested: `OPENCODE_DISABLE_AUTOUPDATE`,
+  `OPENCODE_DISABLE_FREE_MODELS`, `OPENCODE_DISABLE_MODELS_FETCH`, and
+  `OPENCODE_DISABLE_CLAUDE_CODE` (with `_PROMPT` and `_SKILLS`: OpenCode
+  reads Claude Code's files by default). The adapter sets `_AUTOUPDATE` and
+  `_CLAUDE_CODE` (an unknown variable costs nothing); `_FREE_MODELS` is
+  covered by `disabled_providers`, and `_MODELS_FETCH` would hide the model
+  catalogue.
+
+## What the adapter does with it
+
+- Every turn runs in mode `build` on the do model; the plan agent gets the
+  plan model in the config, and nothing switches a build to it yet.
+- A shell command asks over ACP (`"bash": "ask"`); the session answers it
+  with Claude's live ask policy (`claude.ShellAsk`), allowing what is free
+  and raising the rest as an ask with its kind. Edits run free, so an edit
+  outside the worktree does not ask (the edit permission shape was not
+  recorded).
+- A message sent mid-turn waits and runs as the next turn (steer `no`).
+- Goals are not available: OpenCode has no goal mode.
 
 ## Events
 

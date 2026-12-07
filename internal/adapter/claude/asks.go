@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/elk-work/rein/internal/adapter"
@@ -139,20 +140,26 @@ func (s *Session) writeControl(id string, body map[string]any, errText string) e
 	return s.writeLine(blob)
 }
 
-// trackedAtBase is the ask policy's view of the build's base commit: every
-// file tracked there, and every directory one lies under. With no base, or
-// one git cannot read, everything counts as existing, so every delete asks.
+// trackedAtBase is the ask policy's view of the build's base commit, read
+// once per session (trackedAt).
 func (s *Session) trackedAtBase() func(string) bool {
-	if s.atBase != nil {
-		return s.atBase
+	if s.atBase == nil {
+		s.atBase = trackedAt(s.spec.WorktreeDir, s.spec.BaseSHA)
 	}
-	s.atBase = func(string) bool { return true }
-	if s.spec.BaseSHA == "" {
-		return s.atBase
+	return s.atBase
+}
+
+// trackedAt reports every file tracked at base, and every directory one lies
+// under. With no base, or one git cannot read, everything counts as existing,
+// so every delete asks.
+func trackedAt(worktree, base string) func(string) bool {
+	all := func(string) bool { return true }
+	if base == "" {
+		return all
 	}
-	out, err := exec.Command("git", "-C", s.spec.WorktreeDir, "ls-tree", "-r", "-z", "--name-only", s.spec.BaseSHA).Output()
+	out, err := exec.Command("git", "-C", worktree, "ls-tree", "-r", "-z", "--name-only", base).Output()
 	if err != nil {
-		return s.atBase
+		return all
 	}
 	// Folded on macOS, whose file names ignore case (foldCase).
 	set := map[string]bool{}
@@ -166,8 +173,24 @@ func (s *Session) trackedAtBase() func(string) bool {
 			p = p[:i]
 		}
 	}
-	s.atBase = func(p string) bool { return set[foldCase(p)] }
-	return s.atBase
+	return func(p string) bool { return set[foldCase(p)] }
+}
+
+// ShellAsk is a live build's ask policy for one shell command, for another
+// runtime whose shell tool runs a command line in a directory (opencode): the
+// ask kind (install, network, push, delete, outside), or "" when it runs free.
+// dir is the command's working directory, relative to the worktree or
+// absolute; empty is the worktree.
+func ShellAsk(worktree, baseSHA, dir, command string) string {
+	p := newAskPolicy(worktree, trackedAt(worktree, baseSHA))
+	if dir != "" {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(p.worktree, dir)
+		}
+		p.cwd = resolvePath(filepath.Clean(dir))
+	}
+	kind, _ := p.command(command)
+	return kind
 }
 
 // askSummary is the one line a person reads on the ask.

@@ -1,4 +1,6 @@
-package grok
+// Package acp is the vendor-neutral Agent Client Protocol client the grok and
+// opencode adapters share: newline-delimited JSON-RPC 2.0 over a child's stdio.
+package acp
 
 import (
 	"context"
@@ -10,7 +12,7 @@ import (
 )
 
 // A newline-delimited JSON-RPC 2.0 peer, which is what ACP is: "JSON-RPC over
-// stdio", and what `grok agent stdio` speaks. One JSON object per line, in
+// stdio", and what `grok agent stdio` and `opencode acp` speak. One JSON object per line, in
 // both directions.
 //
 // Grok does send `"jsonrpc": "2.0"` on its frames — unlike Codex, which omits
@@ -23,46 +25,47 @@ import (
 // is a response, and only then does its id mean *our* id. ACP allows both sides
 // to originate requests, so the id spaces are independent.
 
-type rpcError struct {
+// RPCError is a JSON-RPC error: the agent's refusal of a request.
+type RPCError struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data,omitempty"`
 }
 
-func (e *rpcError) Error() string {
+func (e *RPCError) Error() string {
 	if len(e.Data) > 0 {
-		return fmt.Sprintf("grok: rpc error %d: %s: %s", e.Code, e.Message, e.Data)
+		return fmt.Sprintf("acp: rpc error %d: %s: %s", e.Code, e.Message, e.Data)
 	}
-	return fmt.Sprintf("grok: rpc error %d: %s", e.Code, e.Message)
+	return fmt.Sprintf("acp: rpc error %d: %s", e.Code, e.Message)
 }
 
 const (
-	codeMethodNotFound = -32601
-	codeRequestFailed  = -32000
+	CodeMethodNotFound = -32601
+	CodeRequestFailed  = -32000
 )
 
-type wireMessage struct {
+type Message struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
 	Params  json.RawMessage `json:"params,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
 }
 
-func (m *wireMessage) isRequest() bool      { return m.Method != "" && len(m.ID) > 0 }
-func (m *wireMessage) isNotification() bool { return m.Method != "" && len(m.ID) == 0 }
+func (m *Message) IsRequest() bool      { return m.Method != "" && len(m.ID) > 0 }
+func (m *Message) IsNotification() bool { return m.Method != "" && len(m.ID) == 0 }
 
-// handler takes the frames the read loop cannot route itself. Both run on the
+// Handler takes the frames the read loop cannot route itself. Both run on the
 // read goroutine, in order, so an implementation that blocks stalls the
 // stream — which is the back-pressure a run loop that stops reading is meant
 // to apply to the agent it is watching.
-type handler interface {
-	onNotification(method string, params json.RawMessage)
-	onRequest(id json.RawMessage, method string, params json.RawMessage)
+type Handler interface {
+	OnNotification(method string, params json.RawMessage)
+	OnRequest(id json.RawMessage, method string, params json.RawMessage)
 }
 
-type conn struct {
+type Conn struct {
 	w io.WriteCloser
 
 	writeMu sync.Mutex
@@ -72,24 +75,24 @@ type conn struct {
 
 	mu      sync.Mutex
 	nextID  int64
-	pending map[int64]chan wireMessage
+	pending map[int64]chan Message
 	closed  bool
 	closErr error
 }
 
-func newConn(r io.Reader, w io.WriteCloser) *conn {
-	return &conn{
+func NewConn(r io.Reader, w io.WriteCloser) *Conn {
+	return &Conn{
 		w:       w,
 		enc:     json.NewEncoder(w),
 		dec:     json.NewDecoder(r),
 		nextID:  1,
-		pending: map[int64]chan wireMessage{},
+		pending: map[int64]chan Message{},
 	}
 }
 
-func (c *conn) serve(h handler) error {
+func (c *Conn) Serve(h Handler) error {
 	for {
-		var m wireMessage
+		var m Message
 		if err := c.dec.Decode(&m); err != nil {
 			if errors.Is(err, io.EOF) {
 				err = nil
@@ -98,17 +101,17 @@ func (c *conn) serve(h handler) error {
 			return err
 		}
 		switch {
-		case m.isRequest():
-			h.onRequest(m.ID, m.Method, m.Params)
-		case m.isNotification():
-			h.onNotification(m.Method, m.Params)
+		case m.IsRequest():
+			h.OnRequest(m.ID, m.Method, m.Params)
+		case m.IsNotification():
+			h.OnNotification(m.Method, m.Params)
 		default:
 			c.deliver(m)
 		}
 	}
 }
 
-func (c *conn) deliver(m wireMessage) {
+func (c *Conn) deliver(m Message) {
 	var id int64
 	if err := json.Unmarshal(m.ID, &id); err != nil {
 		return
@@ -125,19 +128,19 @@ func (c *conn) deliver(m wireMessage) {
 // call sends a request and blocks for the answer. `session/prompt` is one of
 // these and it runs for the whole turn, which is why the read loop must never
 // be the thing waiting on it.
-func (c *conn) call(ctx context.Context, method string, params, result any) error {
+func (c *Conn) Call(ctx context.Context, method string, params, result any) error {
 	c.mu.Lock()
 	if c.closed {
 		err := c.closErr
 		c.mu.Unlock()
 		if err == nil {
-			err = errClosed
+			err = ErrClosed
 		}
 		return err
 	}
 	id := c.nextID
 	c.nextID++
-	ch := make(chan wireMessage, 1)
+	ch := make(chan Message, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
 
@@ -146,7 +149,7 @@ func (c *conn) call(ctx context.Context, method string, params, result any) erro
 		c.forget(id)
 		return err
 	}
-	if err := c.write(wireMessage{JSONRPC: "2.0", ID: json.RawMessage(fmt.Sprintf("%d", id)),
+	if err := c.write(Message{JSONRPC: "2.0", ID: json.RawMessage(fmt.Sprintf("%d", id)),
 		Method: method, Params: raw}); err != nil {
 		c.forget(id)
 		return err
@@ -155,44 +158,44 @@ func (c *conn) call(ctx context.Context, method string, params, result any) erro
 	select {
 	case <-ctx.Done():
 		c.forget(id)
-		return fmt.Errorf("grok: %s: %w", method, ctx.Err())
+		return fmt.Errorf("acp: %s: %w", method, ctx.Err())
 	case m := <-ch:
 		if m.Error != nil {
-			return fmt.Errorf("grok: %s: %w", method, m.Error)
+			return fmt.Errorf("acp: %s: %w", method, m.Error)
 		}
 		if result == nil || len(m.Result) == 0 {
 			return nil
 		}
 		if err := json.Unmarshal(m.Result, result); err != nil {
-			return fmt.Errorf("grok: %s: decoding result: %w", method, err)
+			return fmt.Errorf("acp: %s: decoding result: %w", method, err)
 		}
 		return nil
 	}
 }
 
-func (c *conn) notify(method string, params any) error {
+func (c *Conn) Notify(method string, params any) error {
 	raw, err := marshalParams(params)
 	if err != nil {
 		return err
 	}
-	return c.write(wireMessage{JSONRPC: "2.0", Method: method, Params: raw})
+	return c.write(Message{JSONRPC: "2.0", Method: method, Params: raw})
 }
 
-func (c *conn) reply(id json.RawMessage, result any) error {
+func (c *Conn) Reply(id json.RawMessage, result any) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
-	return c.write(wireMessage{JSONRPC: "2.0", ID: id, Result: raw})
+	return c.write(Message{JSONRPC: "2.0", ID: id, Result: raw})
 }
 
 // replyError declines an agent request. Declining is a real answer: an
 // unanswered request leaves the turn waiting forever.
-func (c *conn) replyError(id json.RawMessage, code int, msg string) error {
-	return c.write(wireMessage{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg}})
+func (c *Conn) ReplyError(id json.RawMessage, code int, msg string) error {
+	return c.write(Message{JSONRPC: "2.0", ID: id, Error: &RPCError{Code: code, Message: msg}})
 }
 
-func (c *conn) write(m wireMessage) error {
+func (c *Conn) write(m Message) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.mu.Lock()
@@ -200,20 +203,20 @@ func (c *conn) write(m wireMessage) error {
 	c.mu.Unlock()
 	if closed {
 		if err == nil {
-			err = errClosed
+			err = ErrClosed
 		}
 		return err
 	}
 	return c.enc.Encode(m) // json.Encoder terminates with a newline: the framing
 }
 
-func (c *conn) forget(id int64) {
+func (c *Conn) forget(id int64) {
 	c.mu.Lock()
 	delete(c.pending, id)
 	c.mu.Unlock()
 }
 
-func (c *conn) shutdown(err error) {
+func (c *Conn) shutdown(err error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -222,21 +225,21 @@ func (c *conn) shutdown(err error) {
 	c.closed = true
 	c.closErr = err
 	pending := c.pending
-	c.pending = map[int64]chan wireMessage{}
+	c.pending = map[int64]chan Message{}
 	c.mu.Unlock()
 
 	failure := err
 	if failure == nil {
-		failure = errClosed
+		failure = ErrClosed
 	}
 	for _, ch := range pending {
-		ch <- wireMessage{Error: &rpcError{Code: codeRequestFailed, Message: failure.Error()}}
+		ch <- Message{Error: &RPCError{Code: CodeRequestFailed, Message: failure.Error()}}
 	}
 }
 
-func (c *conn) close() error { return c.w.Close() }
+func (c *Conn) Close() error { return c.w.Close() }
 
-var errClosed = errors.New("grok: ACP connection closed")
+var ErrClosed = errors.New("acp: connection closed")
 
 func marshalParams(params any) (json.RawMessage, error) {
 	if params == nil {
@@ -244,7 +247,7 @@ func marshalParams(params any) (json.RawMessage, error) {
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
-		return nil, fmt.Errorf("grok: encoding params: %w", err)
+		return nil, fmt.Errorf("acp: encoding params: %w", err)
 	}
 	return raw, nil
 }

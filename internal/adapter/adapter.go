@@ -285,6 +285,18 @@ type RunSpec struct {
 	// never on a command line, in a log line or in a file.
 	ProviderKey string
 
+	// ProviderKeys are the person's own provider keys for an opencode build,
+	// provider name to key ("openrouter", "openai", "anthropic"): exactly the
+	// providers of PlanModel and Model. Handled like ProviderKey: read from
+	// this machine's keychain, armed in every redactor, set on the opencode
+	// child alone, never in Env, a command line, a log line or a file.
+	ProviderKeys map[string]string
+
+	// PlanModel is the model a build plans on, "<provider>/<id>" like Model;
+	// empty plans on Model. Only opencode reads it: Claude Code's plan mode
+	// picks its own.
+	PlanModel string
+
 	// Timeouts bound the session. Zero values mean the adapter's default.
 	Timeouts Timeouts
 
