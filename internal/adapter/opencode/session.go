@@ -28,10 +28,16 @@ const (
 	notifyUpdate     = "session/update"
 	reqPermission    = "session/request_permission"
 
-	// buildMode is OpenCode's build agent, on Model. Its plan agent (mode
-	// "plan", on PlanModel) is read-only, and nothing in a build asks for it
-	// yet, so every turn runs here.
+	// buildMode is OpenCode's build agent, on Model; planMode its read-only
+	// plan agent, on PlanModel. A build's first turn plans, then goes ahead
+	// (Nathanael's ruling, 2026-12-06): one turn to the runner.
 	buildMode = "build"
+	planMode  = "plan"
+	goAhead   = "Go ahead with that plan."
+
+	// codeInvalidParams with "session not found" is session/load's answer
+	// for a session OpenCode no longer has (testdata/lost-session.jsonl).
+	codeInvalidParams = -32602
 )
 
 type initializeResult struct {
@@ -116,6 +122,11 @@ type session struct {
 	mu          sync.Mutex
 	id          string
 	preamble    string // the system prompt, for a new session's first turn
+	planFirst   bool   // the next turn is a new build's first: it plans first
+	mode        string // the mode OpenCode was last set to
+	lastEvent   time.Time
+	askOpen     bool
+	timedOut    string // why the watchdog ended the session
 	replaying   bool
 	inTurn      bool
 	queued      []string
@@ -141,8 +152,11 @@ func newSession(spec adapter.RunSpec, proc *process, servers []any, keys map[str
 		events: make(chan adapter.Event), done: make(chan struct{}),
 		tools: map[string]string{}, asks: map[string][]option{},
 	}
-	if spec.ResumeID == "" && spec.SystemPrompt != "" {
-		s.preamble = spec.SystemPrompt + "\n\n---\n\n"
+	if spec.ResumeID == "" {
+		s.planFirst = spec.PlanModel != ""
+		if spec.SystemPrompt != "" {
+			s.preamble = spec.SystemPrompt + "\n\n---\n\n"
+		}
 	} else {
 		s.reported = spec.CostBaseline
 	}
@@ -186,6 +200,10 @@ func (s *session) handshake(ctx context.Context) error {
 		s.replaying = false
 		s.message.Reset()
 		s.mu.Unlock()
+		var rpcErr *acp.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == codeInvalidParams && strings.Contains(rpcErr.Message, "session not found") {
+			return fmt.Errorf("%w: opencode has no session %s", adapter.ErrSessionNotFound, s.spec.ResumeID)
+		}
 		if err != nil {
 			return s.startupError("session/load "+s.spec.ResumeID, err)
 		}
@@ -205,17 +223,25 @@ func (s *session) handshake(ctx context.Context) error {
 		s.mu.Unlock()
 	}
 
-	opts := [][2]string{{"mode", buildMode}}
 	if s.spec.Effort != "" {
-		opts = append(opts, [2]string{"effort", s.spec.Effort})
-	}
-	for _, o := range opts {
-		if err := s.conn.Call(ctx, methodSetConfig, map[string]any{
-			"sessionId": s.ID(), "configId": o[0], "value": o[1]}, nil); err != nil {
-			return s.startupError("setting "+o[0]+" to "+o[1], err)
+		if err := s.setConfig(ctx, "effort", s.spec.Effort); err != nil {
+			return s.startupError("setting effort to "+s.spec.Effort, err)
 		}
 	}
 	return nil
+}
+
+func (s *session) setConfig(ctx context.Context, id, value string) error {
+	return s.conn.Call(ctx, methodSetConfig, map[string]any{"sessionId": s.ID(), "configId": id, "value": value}, nil)
+}
+
+// modelFor is the model a mode runs on: OpenCode never says, so usage is
+// put on the model of the mode the adapter set.
+func (s *session) modelFor(mode string) string {
+	if mode == planMode && s.spec.PlanModel != "" {
+		return s.spec.PlanModel
+	}
+	return s.spec.Model
 }
 
 func (s *session) startupError(stage string, err error) error {
@@ -236,6 +262,9 @@ func (s *session) abort() {
 func (s *session) run() {
 	go s.openEvents()
 	go func() { s.processExited(s.proc.wait()) }()
+	if idle := s.spec.Timeouts.Idle; idle > 0 {
+		go s.watch(idle)
+	}
 	if s.spec.Prompt != "" {
 		_ = s.Send(context.Background(), s.spec.Prompt)
 	}
@@ -262,20 +291,33 @@ func (s *session) Send(ctx context.Context, input string) error {
 	}
 	s.inTurn = true
 	text := s.preamble + input
-	s.preamble = ""
-	go s.turn(text)
+	mode := buildMode
+	if s.planFirst {
+		mode = planMode
+	}
+	s.preamble, s.planFirst = "", false
+	s.lastEvent = time.Now()
+	go s.turn(text, mode)
 	return nil
 }
 
 // turn runs one turn, then each message queued during it, and ends with one
 // turn end.
-func (s *session) turn(text string) {
+func (s *session) turn(text, mode string) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
 	for {
 		var res promptResult
-		err := s.conn.Call(context.Background(), methodPrompt, map[string]any{
-			"sessionId": s.ID(), "prompt": []map[string]string{{"type": "text", "text": text}}}, &res)
+		var err error
+		if mode != s.mode {
+			if err = s.setConfig(context.Background(), "mode", mode); err == nil {
+				s.mode = mode
+			}
+		}
+		if err == nil {
+			err = s.conn.Call(context.Background(), methodPrompt, map[string]any{
+				"sessionId": s.ID(), "prompt": []map[string]string{{"type": "text", "text": text}}}, &res)
+		}
 		s.flush()
 		s.mu.Lock()
 		withdrawn := s.withdrawn
@@ -302,14 +344,21 @@ func (s *session) turn(text string) {
 			s.emit(adapter.Event{Kind: adapter.EventText, Text: msg})
 			te.Text = msg
 		} else {
-			s.reportUsage(res)
+			s.reportUsage(res, s.modelFor(mode))
 			s.mu.Lock()
 			te.Text = s.lastText
 			s.mu.Unlock()
 		}
 		s.mu.Lock()
+		if mode == planMode && err == nil && res.StopReason == "end_turn" && !s.stopping {
+			// The plan is made: the build agent carries it out, in the same
+			// turn as far as the runner knows.
+			text, mode = goAhead, buildMode
+			s.mu.Unlock()
+			continue
+		}
 		if len(s.queued) > 0 && !s.stopping {
-			text = strings.Join(s.queued, "\n\n")
+			text, mode = strings.Join(s.queued, "\n\n"), buildMode
 			s.queued = nil
 			s.mu.Unlock()
 			continue
@@ -322,11 +371,11 @@ func (s *session) turn(text string) {
 	}
 }
 
-// reportUsage reports the turn's tokens, and the cost OpenCode added since
-// the last report, on the model of the mode the turn ran in.
-func (s *session) reportUsage(res promptResult) {
+// reportUsage reports a step's tokens, and the cost OpenCode added since
+// the last report, on model: the model of the mode the step ran in.
+func (s *session) reportUsage(res promptResult, model string) {
 	s.mu.Lock()
-	u := adapter.Usage{Model: s.spec.Model}
+	u := adapter.Usage{Model: model}
 	if s.cost > s.reported {
 		u.CostUSD, s.reported = s.cost-s.reported, s.cost
 	}
@@ -371,7 +420,7 @@ func (s *session) StopTurn(ctx context.Context) error {
 		_ = s.conn.Reply(json.RawMessage(id), map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
 		s.withdrawn = append(s.withdrawn, id)
 	}
-	s.asks = map[string][]option{}
+	s.asks, s.askOpen = map[string][]option{}, false
 	s.mu.Unlock()
 	return s.conn.Notify(methodCancel, map[string]any{"sessionId": s.ID()})
 }
@@ -382,6 +431,7 @@ func (s *session) StopTurn(ctx context.Context) error {
 func (s *session) OnNotification(method string, params json.RawMessage) {
 	s.mu.Lock()
 	replaying := s.replaying
+	s.lastEvent = time.Now()
 	s.mu.Unlock()
 	if replaying {
 		return
@@ -466,6 +516,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	}
 	s.mu.Lock()
 	s.asks[string(id)] = p.Options
+	s.askOpen = true
 	s.mu.Unlock()
 	summary := orString(tc.Title, tc.Name)
 	s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: summary, Raw: params,
@@ -503,6 +554,8 @@ func (s *session) Respond(ctx context.Context, resp adapter.PermissionResponse) 
 	s.mu.Lock()
 	options, ok := s.asks[resp.ID]
 	delete(s.asks, resp.ID)
+	s.askOpen = len(s.asks) > 0
+	s.lastEvent = time.Now() // the idle clock starts over after the wait
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("opencode: no open ask %q to answer", resp.ID)
@@ -602,6 +655,40 @@ func (s *session) Wait() (adapter.Result, error) {
 	return s.result, s.err
 }
 
+// watch is the idle guard, as a Claude build has: a turn with no event from
+// OpenCode for idle, while no ask waits on the builder, is cancelled and the
+// session ends timed out. Between turns the builder is thinking, not the
+// agent gone silent. time.Since is monotonic, which stops while a Mac sleeps.
+func (s *session) watch(idle time.Duration) {
+	t := time.NewTicker(max(idle/10, 10*time.Millisecond))
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+		}
+		s.mu.Lock()
+		quiet := s.inTurn && !s.askOpen && time.Since(s.lastEvent) > idle
+		if quiet {
+			s.timedOut = fmt.Sprintf("no event for %s in a turn", idle)
+		}
+		s.mu.Unlock()
+		if quiet {
+			_ = s.conn.Notify(methodCancel, map[string]any{"sessionId": s.ID()})
+			_ = s.conn.Close()
+			go func() {
+				select {
+				case <-s.done:
+				case <-time.After(10 * time.Second):
+					s.proc.kill()
+				}
+			}()
+			return
+		}
+	}
+}
+
 func (s *session) processExited(waitErr error) {
 	msg := "opencode: `opencode acp` exited"
 	if waitErr != nil {
@@ -611,9 +698,13 @@ func (s *session) processExited(waitErr error) {
 		msg += "\nagent stderr:\n" + tail
 	}
 	s.mu.Lock()
-	interrupted := s.interrupted
+	interrupted, timedOut := s.interrupted, s.timedOut
 	s.mu.Unlock()
-	if interrupted {
+	switch {
+	case timedOut != "":
+		s.finish(adapter.StatusTimedOut, errors.New("opencode: session timed out: "+timedOut))
+		return
+	case interrupted:
 		s.finish(adapter.StatusInterrupted, nil)
 		return
 	}

@@ -81,13 +81,22 @@ Launch: `opencode acp`, env below, cwd = worktree.
 
 ## What the adapter does with it
 
-- Every turn runs in mode `build` on the do model; the plan agent gets the
-  plan model in the config, and nothing switches a build to it yet.
+- A build's first turn runs in mode `plan` on the plan model; when it ends
+  `end_turn`, the adapter sends "Go ahead with that plan." in mode `build` on
+  the do model, and the two are one turn to the run loop. A stop, a refused
+  ask or a provider refusal in the plan step ends it there. Every later turn,
+  and every resumed session, runs in `build`. No plan model, no plan step.
 - A shell command asks over ACP (`"bash": "ask"`); the session answers it
   with Claude's live ask policy (`claude.ShellAsk`), allowing what is free
-  and raising the rest as an ask with its kind. Edits run free, so an edit
-  outside the worktree does not ask (the edit permission shape was not
-  recorded).
+  and raising the rest as an ask with its kind. Edits in the worktree run
+  free; one outside it asks under `"external_directory": "ask"` as kind
+  `edit`, read as an `outside` ask (`outside-edit`; refusing ends the turn
+  and nothing is written).
+- `session/load` of an unknown id answers `-32602 "Invalid params: session
+  not found: <id>"` (`lost-session`), which the adapter returns as
+  `ErrSessionNotFound`.
+- `Timeouts.Idle`: a turn with no event from OpenCode for that long, with no
+  ask open, is cancelled and the session ends timed out, as a Claude build's.
 - A message sent mid-turn waits and runs as the next turn (steer `no`).
 - Goals are not available: OpenCode has no goal mode.
 

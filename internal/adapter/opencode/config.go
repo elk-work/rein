@@ -79,9 +79,10 @@ func buildConfig(spec adapter.RunSpec) map[string]any {
 			"limit": map[string]any{"context": contextLimit, "output": outputLimit},
 		}
 	}
-	// Edits run free; every shell command and fetch asks, and the session
-	// answers what the ask policy calls free (session.go).
-	permission := map[string]any{"edit": "allow", "bash": "ask", "webfetch": "ask"}
+	// Edits in the worktree run free; one outside it asks (external_directory,
+	// testdata/outside-edit.jsonl); every shell command and fetch asks, and the
+	// session answers what the ask policy calls free (session.go).
+	permission := map[string]any{"edit": "allow", "bash": "ask", "webfetch": "ask", "external_directory": "ask"}
 	for _, t := range spec.DeniedTools {
 		permission[t] = "deny"
 	}

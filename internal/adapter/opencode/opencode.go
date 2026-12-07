@@ -102,8 +102,10 @@ func (a *Adapter) Manifest() adapter.Manifest {
 			"OpenRouter, OpenAI or Anthropic key. Every shell command and fetch asks over ACP; " +
 			"the session answers what the live ask policy calls free and raises the rest as an " +
 			"ask (install, network, push, delete, outside). approvals is partial because an " +
-			"ordinary run is refused. worktree is partial: edits run free and OpenCode is not " +
-			"sandboxed, so an edit outside the worktree is not caught (not probed). steer is no: " +
+			"ordinary run is refused. An edit outside the worktree asks (external_directory, " +
+			"recorded); worktree stays partial because OpenCode is not sandboxed and an edit " +
+			"inside it, .git included, runs free. A build's first turn plans on the plan model " +
+			"and then goes ahead on the do model, one turn to the run loop. steer is no: " +
 			"a message sent mid-turn waits for the turn and runs as the next one. resume is " +
 			"session/load, verified across a restart. Goals are not available: OpenCode has no " +
 			"goal mode. Verified against OpenCode 2.4.5 (docs/adapter-opencode.md).",

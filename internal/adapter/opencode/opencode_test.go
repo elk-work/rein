@@ -165,7 +165,8 @@ func TestGeneratedConfig(t *testing.T) {
 	if len(cfg.DisabledProviders) != 1 || cfg.DisabledProviders[0] != "opencode" || cfg.Autoupdate {
 		t.Errorf("subscription and free models not off: %v, autoupdate %v", cfg.DisabledProviders, cfg.Autoupdate)
 	}
-	want := map[string]string{"edit": "allow", "bash": "ask", "webfetch": "ask", "elk_submit_deliverable": "deny"}
+	want := map[string]string{"edit": "allow", "bash": "ask", "webfetch": "ask", "external_directory": "ask",
+		"elk_submit_deliverable": "deny"}
 	for k, v := range want {
 		if cfg.Permission[k] != v {
 			t.Errorf("permission %s = %q, want %q", k, cfg.Permission[k], v)
@@ -209,6 +210,7 @@ func TestShellDoesNotSeeKey(t *testing.T) {
 	// it with `env`), so every relayed event is redacted of it.
 	a, _ := replayAdapter(t, loadRecording(t, "shell-env", nil)...)
 	spec := liveSpec(t)
+	spec.PlanModel = "" // one recorded prompt: no plan step
 	s, err := a.Start(t.Context(), spec)
 	if err != nil {
 		t.Fatal(err)
@@ -233,8 +235,10 @@ func TestShellDoesNotSeeKey(t *testing.T) {
 	closeSession(t, s)
 }
 
-// TestReplayLiveBuild replays two turns: the same event kinds a Claude build
-// gives, free shell commands answered, and the model each turn ran on.
+// TestReplayLiveBuild: a build's first turn plans on the plan model, then the
+// adapter itself has the build agent go ahead on the do model, and the runner
+// sees one turn: the same event kinds a Claude build gives, free shell
+// commands answered, and each step's usage on the model of its mode.
 func TestReplayLiveBuild(t *testing.T) {
 	a, peers := replayAdapter(t, loadRecording(t, "plan-then-build", nil)...)
 	spec := liveSpec(t)
@@ -245,22 +249,17 @@ func TestReplayLiveBuild(t *testing.T) {
 	if s.ID() != "ses_db13da4e7ffe3I2SU7qP1ODUBo" {
 		t.Errorf("ID = %q, want OpenCode's own", s.ID())
 	}
-	first := until(t, s, adapter.EventTurnEnd)
-	if err := s.Send(t.Context(), "Now commit it"); err != nil {
-		t.Fatal(err)
-	}
-	second := until(t, s, adapter.EventTurnEnd)
-	all := append(first, second...)
+	all := until(t, s, adapter.EventTurnEnd)
 	k := kinds(all)
-	for _, want := range []adapter.EventKind{adapter.EventText, adapter.EventToolUse, adapter.EventUsage, adapter.EventTurnEnd} {
+	for _, want := range []adapter.EventKind{adapter.EventText, adapter.EventToolUse, adapter.EventUsage} {
 		if k[want] == 0 {
 			t.Errorf("no %s event in %v", want, k)
 		}
 	}
-	if k[adapter.EventTurnEnd] != 2 || k[adapter.EventPermissionRequest] != 0 {
-		t.Errorf("kinds = %v: want two turn ends, and the free shell commands not asked", k)
+	if k[adapter.EventUsage] != 2 || k[adapter.EventPermissionRequest] != 0 {
+		t.Errorf("kinds = %v: want two steps' usage, and the free shell commands not asked", k)
 	}
-	var names []string
+	var names, models []string
 	for _, ev := range all {
 		switch ev.Kind {
 		case adapter.EventToolUse:
@@ -269,18 +268,24 @@ func TestReplayLiveBuild(t *testing.T) {
 				t.Errorf("tool %s reported without its input", ev.Tool.Name)
 			}
 		case adapter.EventUsage:
-			if ev.Usage.Model != spec.Model {
-				t.Errorf("usage model = %q", ev.Usage.Model)
-			}
+			models = append(models, ev.Usage.Model)
 		}
 	}
 	if strings.Join(names, ",") != "read,write,shell,shell" {
 		t.Errorf("tools = %v", names)
 	}
-	u := first[len(first)-2]
-	if u.Kind != adapter.EventUsage || u.Usage.InputTokens != 24642+20396 || u.Usage.OutputTokens != 175 ||
-		u.Usage.ReasoningTokens != 291 || u.Usage.CacheReadTokens != 20396 || u.Usage.CostUSD < 0.0834 || u.Usage.CostUSD > 0.0835 {
-		t.Errorf("first turn's usage = %+v", u.Usage)
+	if strings.Join(models, ",") != spec.PlanModel+","+spec.Model {
+		t.Errorf("usage models = %v, want the plan model then the do model", models)
+	}
+	for _, ev := range all {
+		if ev.Kind == adapter.EventUsage {
+			u := ev.Usage
+			if u.InputTokens != 24642+20396 || u.OutputTokens != 175 || u.ReasoningTokens != 291 ||
+				u.CacheReadTokens != 20396 || u.CostUSD < 0.0834 || u.CostUSD > 0.0835 {
+				t.Errorf("the plan step's usage = %+v", u)
+			}
+			break
+		}
 	}
 	p := (*peers)[0]
 	if got := p.answers(); len(got) != 2 || !strings.Contains(got[0], `"optionId":"once"`) {
@@ -288,16 +293,146 @@ func TestReplayLiveBuild(t *testing.T) {
 	}
 	prompts := p.sent(methodPrompt)
 	if len(prompts) != 2 || !strings.Contains(string(prompts[0].Params), "You are building.") ||
-		strings.Contains(string(prompts[1].Params), "You are building.") {
-		t.Errorf("the system prompt should lead the first turn only: %v", prompts)
+		!strings.Contains(string(prompts[1].Params), `"text":"Go ahead with that plan."`) {
+		t.Errorf("prompts = %v, want the builder's sentence then the go-ahead", prompts)
 	}
 	modes := p.sent(methodSetConfig)
-	if len(modes) != 1 || !strings.Contains(string(modes[0].Params), `"value":"build"`) {
-		t.Errorf("set_config_option calls = %v, want the build mode once", modes)
+	if len(modes) != 2 || !strings.Contains(string(modes[0].Params), `"value":"plan"`) ||
+		!strings.Contains(string(modes[1].Params), `"value":"build"`) {
+		t.Errorf("set_config_option calls = %v, want plan then build", modes)
 	}
 	if r := closeSession(t, s); r.Status != adapter.StatusInterrupted {
 		t.Errorf("status = %s", r.Status)
 	}
+}
+
+// TestNoPlanModelNoPlanTurn: with no plan model, the first turn is a build turn.
+func TestNoPlanModelNoPlanTurn(t *testing.T) {
+	a, peers := replayAdapter(t, loadRecording(t, "install-asks", nil)...)
+	spec := liveSpec(t)
+	spec.PlanModel = ""
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, s, adapter.EventPermissionRequest)
+	modes := (*peers)[0].sent(methodSetConfig)
+	if len(modes) != 1 || !strings.Contains(string(modes[0].Params), `"value":"build"`) {
+		t.Errorf("set_config_option calls = %v, want build only", modes)
+	}
+	closeSession(t, s)
+}
+
+// TestOutsideEditAsks: an edit outside the worktree asks first (OpenCode's
+// external_directory rule), and saying no ends the turn with nothing written.
+func TestOutsideEditAsks(t *testing.T) {
+	a, peers := replayAdapter(t, loadRecording(t, "outside-edit", nil)...)
+	s, err := a.Start(t.Context(), liveSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventPermissionRequest)
+	p := evs[len(evs)-1].Permission
+	if p.Kind != "outside" || p.Summary != "/tmp/oc-outside-probe.txt" {
+		t.Fatalf("ask = %+v, want an outside ask naming the file", p)
+	}
+	if err := s.Respond(t.Context(), adapter.PermissionResponse{ID: p.ID, Allow: false}); err != nil {
+		t.Fatal(err)
+	}
+	until(t, s, adapter.EventTurnEnd)
+	if got := (*peers)[0].answers(); len(got) != 1 || !strings.Contains(got[0], `"optionId":"reject"`) {
+		t.Errorf("answers = %v", got)
+	}
+	if n := len((*peers)[0].sent(methodPrompt)); n != 1 {
+		t.Errorf("%d prompts: a plan turn the builder refused must not go ahead", n)
+	}
+	closeSession(t, s)
+}
+
+// TestLostSessionIsNotFound: loading a session OpenCode no longer has is
+// ErrSessionNotFound, which a build answers with a new session.
+func TestLostSessionIsNotFound(t *testing.T) {
+	script := loadRecording(t, "lost-session", nil)[0]
+	// The probe opened a session before loading the unknown one; a resume
+	// does not.
+	var kept []op
+	newID := ""
+	for _, o := range script {
+		switch {
+		case o.await == methodNew:
+			newID = o.recID
+		case newID != "" && o.inResp == newID:
+		default:
+			kept = append(kept, o)
+		}
+	}
+	a, _ := replayAdapter(t, kept)
+	spec := liveSpec(t)
+	spec.Prompt, spec.ResumeID = "", "ses_doesnotexist000000000000"
+	_, err := a.Start(t.Context(), spec)
+	if !errors.Is(err, adapter.ErrSessionNotFound) {
+		t.Fatalf("err = %v, want ErrSessionNotFound", err)
+	}
+}
+
+// TestIdleTurnTimesOut: a turn with no event for Timeouts.Idle is cancelled
+// and the session ends timed out, as a Claude build's does.
+func TestIdleTurnTimesOut(t *testing.T) {
+	script := loadRecording(t, "install-asks", nil)[0]
+	var silent []op
+	for _, o := range script {
+		silent = append(silent, o)
+		if o.await == methodPrompt {
+			break // and then nothing
+		}
+	}
+	a, peers := replayAdapter(t, silent)
+	spec := liveSpec(t)
+	spec.Timeouts.Idle = 300 * time.Millisecond
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last adapter.Event
+	timeout := time.After(10 * time.Second)
+	for open := true; open; {
+		select {
+		case ev, ok := <-s.Events():
+			if ok {
+				last = ev
+			}
+			open = ok
+		case <-timeout:
+			t.Fatal("the idle turn never ended the session")
+		}
+	}
+	r, werr := s.Wait()
+	if last.Kind != adapter.EventError || r.Status != adapter.StatusTimedOut || werr == nil ||
+		!strings.Contains(werr.Error(), "no event for 300ms in a turn") {
+		t.Fatalf("last = %v, status %s, err %v", last, r.Status, werr)
+	}
+	if len((*peers)[0].sent(methodCancel)) != 1 {
+		t.Error("the idle turn was not cancelled first")
+	}
+}
+
+// TestOpenAskIsNotIdle: waiting on the builder's answer is not the agent
+// going quiet.
+func TestOpenAskIsNotIdle(t *testing.T) {
+	a, _ := replayAdapter(t, loadRecording(t, "install-asks", nil)...)
+	spec := liveSpec(t)
+	spec.Timeouts.Idle = 200 * time.Millisecond
+	s, err := a.Start(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventPermissionRequest)
+	time.Sleep(600 * time.Millisecond)
+	if err := s.Respond(t.Context(), adapter.PermissionResponse{ID: evs[len(evs)-1].Permission.ID}); err != nil {
+		t.Fatalf("the session ended while the ask was open: %v", err)
+	}
+	until(t, s, adapter.EventTurnEnd)
+	closeSession(t, s)
 }
 
 func TestInstallAsksAndRejectEndsTurn(t *testing.T) {
@@ -356,7 +491,7 @@ func TestBuildToolsReachOpenCode(t *testing.T) {
 }
 
 func TestStopTurnKeepsSession(t *testing.T) {
-	a, _ := replayAdapter(t, loadRecording(t, "stop-continue", nil)...)
+	a, peers := replayAdapter(t, loadRecording(t, "stop-continue", nil)...)
 	s, err := a.Start(t.Context(), liveSpec(t))
 	if err != nil {
 		t.Fatal(err)
@@ -375,6 +510,13 @@ func TestStopTurnKeepsSession(t *testing.T) {
 	evs = until(t, s, adapter.EventTurnEnd)
 	if evs[len(evs)-1].TurnEnd.Stopped || kinds(evs)[adapter.EventText] == 0 {
 		t.Errorf("the next turn: %v", evs)
+	}
+	p := (*peers)[0]
+	if prompts := p.sent(methodPrompt); len(prompts) != 2 || !strings.Contains(string(prompts[1].Params), "What word") {
+		t.Errorf("prompts = %v: a stop during the plan turn stops the go-ahead too", prompts)
+	}
+	if modes := p.sent(methodSetConfig); len(modes) != 2 || !strings.Contains(string(modes[1].Params), `"value":"build"`) {
+		t.Errorf("modes = %v: the builder's next message runs in build mode", modes)
 	}
 	closeSession(t, s)
 }
