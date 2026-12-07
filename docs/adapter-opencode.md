@@ -1,0 +1,130 @@
+# The opencode adapter: probe
+
+**`ark:rein#168 (01M7F1RSFH8KXRH27RY1821F2R)`. Package `internal/adapter/opencode` (not written yet). Agent kind `opencode`.**
+
+What OpenCode does on the wire, recorded 2026-12-06 against `opencode v2.4.5`
+(Homebrew `anomalyco/tap/opencode-v2`) on an OpenRouter key, before any
+adapter code. Task 1 of the scout plan
+`docs/superpowers/plans/2026-12-03-any-model-builds.md`; Tasks 2 to 4 read
+the facts below. Recordings are in `internal/adapter/opencode/testdata/`,
+made by `testdata/record.mjs` (keys blanked to `<KEY>`, local paths to
+`<HOME>`, `<SCRATCH>`, `<CONFIGHOME>`). The six cases cost $0.26.
+
+## Gate: passed
+
+- **Live multi-turn with streamed steps:** yes (`plan-then-build`,
+  `stop-continue`, `restart-load`).
+- **A permission request before a tool runs:** yes, for every shell command
+  under `"bash": "ask"` (`install-asks`, `shell-env`, `plan-then-build`).
+
+## Transport: ACP over stdio
+
+`opencode acp`, run with the worktree as its working directory. ACP protocol
+version 1. It has everything a build needs, so `opencode serve` was not
+tried:
+
+- `loadSession: true`, plus `sessionCapabilities` close, delete, fork, list,
+  resume and additionalDirectories;
+- `_meta.steering.supported: true`: mid-turn steering is offered (not
+  exercised yet);
+- `mcpCapabilities.http: true` (`sse: false`), for the run connector.
+
+## Version floor and launch
+
+**2.4.5.** 2.x changed the wire from 1.x: 1.2.6 answered `session/new` with
+`modes` and `models`; 2.4.5 answers with `configOptions` (`model`, `effort`,
+`mode`) and takes `session/set_config_option`. Do not accept 1.x. Pin the
+version Rein installs; a user's own copy can drift (this Mac had 1.2.6 from
+Homebrew's plain `opencode` formula, which stops at 1.x).
+
+Launch: `opencode acp`, env below, cwd = worktree.
+
+## Models: plan and build agents
+
+- Ids are `<provider>/<model>`: `openrouter/google/gemini-4-neon`,
+  `openrouter/amazon/ergo-1.0`.
+- The plan model and the do model go in the config as `agent.plan.model` and
+  `agent.build.model`; `model` is the default.
+- Switch per turn with `session/set_config_option {configId: "mode", value:
+  "plan" | "build"}`. Confirmed from OpenCode's own session store: the plan
+  turn ran on Gemini 4 Neon, the build turn on Amazon Ergo.
+- Trap: the `model` config option keeps reporting the default `model` in
+  either mode, and no update names the model a turn used. Rein reports the
+  model from the mode it set, not from OpenCode's events.
+- Set an output limit per model:
+  `provider.openrouter.models.<id>.limit.output`. Without it OpenCode asks
+  for the model's whole allowance (65,536 and 131,072 tokens here), and
+  OpenRouter reserves credit for it and refuses a low balance
+  (`provider-refusal`). Its own system prompt is about 22,000 input tokens.
+
+## Key, config home, and switches
+
+- Key: `OPENROUTER_API_KEY` in the child's env.
+- Config home: `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
+  `XDG_CACHE_HOME` under the run's state directory, and `OPENCODE_CONFIG`
+  naming the generated config file. Sessions live in
+  `$XDG_DATA_HOME/opencode/opencode.db`.
+- **`OPENCODE_DISABLE_PROJECT_CONFIG=1` ignores the repository's own
+  `opencode.jsonc`.** Without it a repo config with `"bash": "allow"` ran
+  `echo hi` with no ask, and its extra provider was offered
+  (`repo-config-honored`); with it the command asked first and only
+  OpenRouter was offered (`repo-config-ignored`).
+- `"disabled_providers": ["opencode"]` removes OpenCode's own free models,
+  which are otherwise the default when no key is set.
+- Seen in the binary, not yet tested; Task 2 decides each:
+  `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_FREE_MODELS`,
+  `OPENCODE_DISABLE_MODELS_FETCH`, and `OPENCODE_DISABLE_CLAUDE_CODE` (with
+  `_PROMPT` and `_SKILLS`: OpenCode reads Claude Code's files by default).
+
+## Events
+
+All on `session/update`, by `sessionUpdate`:
+
+| kind | what it carries |
+|---|---|
+| `agent_message_chunk` | reply text |
+| `agent_thought_chunk` | reasoning text |
+| `tool_call`, `tool_call_update` | title, kind (`execute`, ...), `rawInput` (`command`, `workdir`), status, `rawOutput.metadata.exit` |
+| `usage_update` | `used`, `size` (context), `cost {amount, currency}`, cumulative for the session |
+| `config_option_update` | the current `mode` and `model` |
+| `session_info_update`, `available_commands_update` | session title, slash commands |
+| `user_message_chunk` | replayed history after `session/load` |
+
+No `plan` update appeared, even in plan mode. Turn end is the
+`session/prompt` result: `stopReason` (`end_turn`, `cancelled`) and `usage`
+(`inputTokens`, `outputTokens`, `thoughtTokens`, `cachedReadTokens`,
+`totalTokens`).
+
+## Permission requests
+
+`session/request_permission` with `toolCall` (`title`, `kind`, `rawInput`)
+and options `allow_once`, `allow_always`, `reject_once`. **Rejecting ends
+the turn**: `session/prompt` returns `stopReason: "cancelled"`. A build that
+says no has to start a new turn to go on. Edits under `"edit": "allow"` ran
+without asking.
+
+## Stop, restart, refusal
+
+- **Stop:** `session/cancel` returns `cancelled` for the turn; the same
+  session takes the next prompt (`stop-continue`).
+- **Restart:** a new process, `initialize`, then `session/load` with the same
+  id and config home, replays the history; the reloaded session remembered a
+  word from before the restart (`restart-load`).
+- **Provider refusal:** `session/prompt` answers JSON-RPC error `-32603`,
+  `"Internal error: <the provider's message>"`; the session survives and
+  takes the next turn (`provider-refusal`).
+
+## The shell sees the key
+
+Yes. `env` printed `OPENROUTER_API_KEY=<the key>` into a tool update
+(`shell-env`, blanked by the recorder). The adapter's redactor must remove the
+key from every relayed event before it leaves the Mac (Task 2,
+`TestShellDoesNotSeeKey`, its redactor branch).
+
+## Not yet probed
+
+- Two providers in one config (an Anthropic or OpenAI key beside
+  OpenRouter): waits on a second throwaway key.
+- Steering a turn in progress.
+- The run connector's tools reaching OpenCode over MCP (Task 2's
+  `TestBuildToolsReachOpenCode`).
