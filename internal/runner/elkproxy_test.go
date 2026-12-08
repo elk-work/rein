@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -240,14 +241,46 @@ func TestProxyAllowListRefusesOthers(t *testing.T) {
 	for _, tl := range out.Result.Tools {
 		names = append(names, tl.Name)
 	}
-	if strings.Join(names, ",") != setBuildSteps+","+askPerson {
-		t.Errorf("listed %q, want only Rein's own set_build_steps and ask_person of the fake's four", names)
+	if strings.Join(names, ",") != "list_actions,"+setBuildSteps+","+askPerson {
+		t.Errorf("listed %q, want list_actions of the fake's four, then Rein's own set_build_steps and ask_person", names)
 	}
 	up.listRaw = `{"jsonrpc":"2.0","id":5,"result":{"tools":[{"name":"finish_build_task"},{"name":"create_action"},{"name":"send_to_assistant"}]}}`
 	_, body = post(t, p.URL(), `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`)
 	if !strings.Contains(body, "finish_build_task") || !strings.Contains(body, "send_to_assistant") || strings.Contains(body, "create_action") ||
 		!strings.Contains(body, `"name":"set_build_steps"`) || !strings.Contains(body, `"name":"ask_person"`) {
 		t.Errorf("list = %s, want exactly the two and set_build_steps", body)
+	}
+}
+
+// scout#4350: a build's work order sends the agent to read_capture and
+// list_actions. The allow-list is pinned whole, so a write tool cannot slip
+// in beside them, and both reads reach Elk on the queue's own token, which
+// Elk fences to that token's workspace and the camps its person can see.
+func TestBuildAllowListIsPinned(t *testing.T) {
+	want := []string{"finish_build_task", "send_to_assistant", "read_capture", "list_actions", setBuildSteps, askPerson}
+	if !slices.Equal(BuildConnectorTools, want) {
+		t.Fatalf("BuildConnectorTools = %q, want %q", BuildConnectorTools, want)
+	}
+	up := &fakeElk{}
+	p := buildProxy(t, up)
+	for _, name := range []string{"read_capture", "list_actions"} {
+		_, body := post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":{"id":"x"}}}`)
+		if strings.Contains(body, "not available") {
+			t.Errorf("%s refused: %s", name, body)
+		}
+	}
+	for _, name := range []string{"edit_action", "create_action", "capture_to_elk", "move_capture", "delete_capture", "search_elk"} {
+		if _, body := post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`"}}`); !strings.Contains(body, "That tool is not available in a build.") {
+			t.Errorf("%s = %s, want refused", name, body)
+		}
+	}
+	if strings.Join(up.tools, ",") != "read_capture,list_actions" {
+		t.Errorf("Elk saw %q, want only the two reads", up.tools)
+	}
+	for i, a := range up.auth {
+		if a != "Bearer queue-secret-token" {
+			t.Errorf("call %d reached Elk with %q, want the queue's own token", i, a)
+		}
 	}
 }
 

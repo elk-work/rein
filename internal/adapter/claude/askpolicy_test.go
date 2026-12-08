@@ -285,7 +285,11 @@ func TestBuildElkToolsRaiseNoAsk(t *testing.T) {
 		{"mcp__other__set_build_steps", `{}`, "unknown", true},
 		{"mcp__elk__ask_person", `{"question":"Blue or green?"}`, "", false},
 		{"mcp__other__ask_person", `{}`, "unknown", true},
+		{"mcp__elk__read_capture", `{"capture_id":"cap-1"}`, "", false},
+		{"mcp__elk__list_actions", `{"action_id":"act-7"}`, "", false},
+		{"mcp__other__list_actions", `{}`, "unknown", true},
 		{"mcp__elk__create_action", `{}`, "unknown", true},
+		{"mcp__elk__edit_action", `{}`, "unknown", true},
 		{"mcp__other__finish_build_task", `{}`, "unknown", true},
 	})
 }
