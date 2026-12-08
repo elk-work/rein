@@ -326,3 +326,18 @@ func TestBuildPromptKeepsTheMachineryOut(t *testing.T) {
 		}
 	}
 }
+
+// Task B3: the build is told how to look at its work, and where a device
+// screenshot goes so Elk posts it.
+func TestBuildPromptSaysHowToSeeTheWork(t *testing.T) {
+	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false, nil)
+	for _, want := range []string{
+		"To check a web page, run `chrome` (headless).",
+		"For an iPhone app, build with `-derivedDataPath .elk/dd` and save `xcrun simctl io booted screenshot .elk/shots/<name>.png`.",
+		"For Android, run `adb exec-out screencap -p > .elk/shots/<name>.png`.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the build prompt does not say %q", want)
+		}
+	}
+}

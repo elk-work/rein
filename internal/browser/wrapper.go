@@ -58,7 +58,13 @@ func unixWrapper(dir, exe string) string {
 		"# Written by Rein for one run. A fresh profile per launch, never a window,\n" +
 		"# never the person's own profile. See rein docs/service.md.\n" +
 		"profile=$(mktemp -d " + shQuote(dir+"/profile.XXXXXX") + ") || exit 1\n" +
-		"exec " + shQuote(exe) + " " + strings.Join(Flags, " ") + " --user-data-dir=\"$profile\" \"$@\"\n"
+		// Inside a build's write sandbox Chrome cannot start its own: macOS
+		// takes no sandbox inside another, and every Chrome helper dies.
+		// There, and only there, it runs without; the page is still held to
+		// the build's write sandbox.
+		"nosandbox=\n" +
+		"if [ -x /usr/bin/sandbox-exec ] && ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then nosandbox=--no-sandbox; fi\n" +
+		"exec " + shQuote(exe) + " " + strings.Join(Flags, " ") + " $nosandbox --user-data-dir=\"$profile\" \"$@\"\n"
 }
 
 func windowsWrapper(dir, exe string) string {

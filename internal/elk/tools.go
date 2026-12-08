@@ -1168,9 +1168,14 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 // build's Preview (create_image_upload with snapshot, scout 0930): the path to
 // record with [BuildUpdate.Snapshot] and the URL to PUT the bytes to. Both are
 // read from the structured reply only; a refusal is an error with Elk's
-// sentence.
-func (c *Client) CreateSnapshotUpload(ctx context.Context, runID string) (path, uploadURL string, err error) {
-	res, err := c.call(ctx, ToolCreateImageUpload, map[string]any{"run_id": runID, "content_type": "image/png", "snapshot": true})
+// sentence. source "device" is a screenshot the build's agent saved of a
+// simulator or phone (Task B3); "" is a Preview snapshot, as before.
+func (c *Client) CreateSnapshotUpload(ctx context.Context, runID, source string) (path, uploadURL string, err error) {
+	args := map[string]any{"run_id": runID, "content_type": "image/png", "snapshot": true}
+	if source != "" {
+		args["source"] = source
+	}
+	res, err := c.call(ctx, ToolCreateImageUpload, args)
 	if err != nil {
 		return "", "", err
 	}

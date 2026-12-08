@@ -387,7 +387,11 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed b
 		" Never push or open a pull request yourself: the builder ships from Elk.\n\n" +
 		"Commit your work with a clear message when a piece of it is done: the builder ships what you committed.\n\n" +
 		"When there is something to see, keep the app's dev server running in the background from this folder, " +
-		"on localhost, and say so; the builder sees it in Preview.")
+		"on localhost, and say so; the builder sees it in Preview.\n\n" +
+		"To check a web page, run `chrome` (headless). " +
+		"For an iPhone app, build with `-derivedDataPath .elk/dd` and save `xcrun simctl io booted screenshot .elk/shots/<name>.png`. " +
+		"For Android, run `adb exec-out screencap -p > .elk/shots/<name>.png`. " +
+		"The builder sees each new picture in .elk/shots when your turn ends. Never take a picture of this computer's screen.")
 	if list := taskLines(tasks); list != "" {
 		b.WriteString("\n\n" + list) // with their ids, and finish_build_task; none, and neither is named
 	}
@@ -560,6 +564,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 	qr.saveBuild(rec)
+	if err := prepareShots(wt.Dir); err != nil {
+		qr.logf("build %s: no %s folder: %v", runID, shotsDir, err)
+	}
 
 	choice := qr.runModelChoice()
 	if m := wo.Model; m != "" && config.ValidModel(m) {
@@ -589,6 +596,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	} else {
 		spec.PassEnv = qr.passEnv(false)
 	}
+	// The capture gate first, then Chrome, as for a run (drive.go): `chrome`
+	// at the front of PATH, the gate ahead of /usr/sbin/screencapture.
+	defer qr.giveCapture(&spec)()
+	defer qr.giveChrome(&spec)()
 	// The build's two Elk tools, through its own allow-listed connector that
 	// stamps this run on every call. A queue without one builds without them.
 	tasksSeen := make(chan []elk.BuildTask, 1)
@@ -1153,6 +1164,26 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 
+	// Device shots the agent saved (shots.go), posted at each turn end off
+	// the loop, one batch at a time; one asked for while a batch runs
+	// follows it. shotsSince starts at zero, so a restart posts what the
+	// last one left. An error is logged when it differs from the last.
+	shotsDone := make(chan error, 1)
+	var shotsSince time.Time
+	postingShots, shotsAgain, lastShotErr := false, false, ""
+	sendShots := func() {
+		if postingShots {
+			shotsAgain = true
+			return
+		}
+		since := shotsSince
+		shotsSince = time.Now()
+		if list := collectShots(wt.Dir, since); len(list) > 0 {
+			postingShots = true
+			go func() { shotsDone <- qr.postShots(ctx, runID, wt.Dir, list) }()
+		}
+	}
+
 	// leaveForUpgrade hands the build to the newer Rein: an open ask is
 	// retracted, since the builder may never answer, and a running turn is
 	// stopped. The record keeps the turn for the next start to continue.
@@ -1220,6 +1251,17 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			if snapAgain {
 				snapAgain = false
 				snapshot()
+			}
+
+		case err := <-shotsDone:
+			postingShots = false
+			if err != nil && err.Error() != lastShotErr {
+				lastShotErr = err.Error()
+				qr.logf("build %s: device shots not sent, kept in %s: %v", runID, shotsDir, err)
+			}
+			if shotsAgain {
+				shotsAgain = false
+				sendShots()
 			}
 
 		case <-tick.C:
@@ -1455,6 +1497,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				qr.relayChanges(ctx, runID, wt)
 				lookForPreview()
 				snapshot()
+				sendShots()
 				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 				if !te.LimitUntil.IsZero() {
 					trouble("limit", te.LimitUntil)

@@ -124,6 +124,9 @@ func TestWrapperAddsTheSafetyFlagsAndAFreshProfileEveryLaunch(t *testing.T) {
 		if args[len(args)-2] != "--dump-dom" || args[len(args)-1] != "about:blank" {
 			t.Errorf("the caller's arguments did not come last: %q", args)
 		}
+		if contains(args, "--no-sandbox") {
+			t.Errorf("launch %d: Chrome's own sandbox dropped outside any sandbox: %q", i, args)
+		}
 		var profile string
 		for _, a := range args {
 			if v, ok := strings.CutPrefix(a, "--user-data-dir="); ok {
@@ -140,6 +143,33 @@ func TestWrapperAddsTheSafetyFlagsAndAFreshProfileEveryLaunch(t *testing.T) {
 	}
 	if profiles[0] == profiles[1] {
 		t.Errorf("two launches shared a profile: %s", profiles[0])
+	}
+}
+
+// Inside a build's write sandbox Chrome cannot start its own (macOS takes
+// no sandbox inside another, probed 2026-12-08 with Chrome 158), so the
+// wrapper launches it without, there only.
+func TestWrapperDropsChromesSandboxOnlyInsideOne(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("sandbox-exec is macOS's")
+	}
+	bin := t.TempDir()
+	fake := filepath.Join(bin, "Google Chrome")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p, err := WriteWrapper(t.TempDir(), Chrome{Path: fake, Source: SourceInstalled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One rule: macOS treats a profile of (allow default) alone as no sandbox.
+	out, err := exec.Command("/usr/bin/sandbox-exec", "-p", `(version 1)(allow default)(deny file-write* (literal "/nonexistent"))`,
+		p, "about:blank").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args := strings.Split(strings.TrimSpace(string(out)), "\n"); !contains(args, "--no-sandbox") {
+		t.Errorf("inside a sandbox, args = %q, want --no-sandbox", args)
 	}
 }
 

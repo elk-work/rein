@@ -340,6 +340,55 @@ system change goes through `ask_person`. One shared cache serves every
 build on the Mac, so one build can leave a package in it for the next;
 npm, Go and cargo check what they read against lock files and checksums.
 
+### A browser and device screenshots in the sandbox (Task B3, 2026-12-08)
+
+A build gets the Mac's Chrome as a run does (`giveChrome`): the `chrome`
+wrapper on its PATH and `REIN_CHROME`. Device screenshots the agent saves
+under `<worktree>/.elk/shots/` are posted to the build at each turn end
+(`create_image_upload` with `snapshot` and `source: "device"`, the PUT,
+`update_build` with the path) and deleted once recorded; one Elk refuses
+stays in place and the refusal is logged once. Rein makes `.elk/shots` and
+`.elk/.gitignore` (`*`) at each start, so nothing in `.elk` (shots, an Xcode
+`-derivedDataPath .elk/dd`) reaches Changes or a commit. Rein reads and
+deletes the shots through an `os.Root` at the worktree, regular `.png` files
+only, at most 10 per turn end, each a PNG of at most 5 MB, so a link the
+agent plants cannot make Rein read or delete outside the worktree. Nothing
+photographs the person's desktop: the shots are files the agent wrote of a
+simulator or a phone, and the screencapture gate stays on the build's PATH.
+
+Probed on this Mac (Chrome 158, Xcode's `simctl`, macOS 26), each command
+run under the profile a sandboxed build gets for its worktree:
+
+- `chrome --screenshot=.elk/shots/x.png` through the wrapper in
+  `$TMPDIR/rein-chrome-*`: fails, `mktemp: mkdtemp failed on
+  …/rein-chrome-…/profile.XXXXXX: Operation not permitted` (the profile
+  denies `<temp>/rein-*`). Hence the wrapper folder is `elk-chrome-*`.
+- The same through `elk-chrome-*`: Chrome starts, then every helper dies
+  with `sandbox initialization failed: Operation not permitted` and Chrome
+  exits on a trap (133). macOS applies no sandbox inside another, and
+  `--no-sandbox` is the only fix; no write rule helps. With `--no-sandbox` it
+  writes the PNG (800x600, checked by eye). So the wrapper asks
+  `/usr/bin/sandbox-exec` for a trial sandbox at each launch, and adds
+  `--no-sandbox` only when that fails, which is inside another sandbox (a
+  profile of `(allow default)` alone does not count: macOS nests that). The
+  trade: inside a sandboxed build, a page runs without Chrome's own
+  sandbox, held only by the build's write sandbox (reads and the network
+  open). The agent could pass `--no-sandbox` itself anyway; a run outside
+  any sandbox keeps Chrome's.
+- `xcrun simctl list devices booted` and `xcrun simctl io booted screenshot
+  .elk/shots/x.png`: both work, no rule needed (a 1206x2622 PNG). Note that
+  `booted` is whichever simulator is up, which may be one the person booted.
+- `xcrun simctl boot`: not probed (a simulator was already booted, and none
+  is booted for a probe).
+- `xcodebuild -derivedDataPath .elk/dd`: not probed (one-slot Mac). Expected
+  to need, beyond `.elk/dd` in the worktree, `~/Library/Caches/com.apple.dt.xcodebuild`,
+  `~/Library/Developer/Xcode/DerivedData` (`ModuleCache.noindex` when not
+  under the derived data path), `~/Library/Caches/org.swift.swiftpm` and
+  `~/Library/org.swift.swiftpm` for packages. None is allowed yet; add each
+  only once a probe shows it is needed, never `~/Library` whole.
+- `adb exec-out screencap -p`: not probed (no `adb` on this Mac). It writes
+  through the shell's redirect into the worktree, which is allowed.
+
 ## Asks in plain words (2026-12-07)
 
 An ask's body is `<sentence>\n\n<command or tool>`: the app shows the

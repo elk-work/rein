@@ -24,7 +24,9 @@ func (qr *queueRunner) giveChrome(spec *adapter.RunSpec) func() {
 	if !c.OK() {
 		return func() {}
 	}
-	dir, err := os.MkdirTemp("", "rein-chrome-"+sanitizeRunID(spec.RunID)+"-")
+	// elk-, not rein-: a build's write sandbox denies the agent <temp>/rein-*,
+	// and Chrome makes each launch's profile in here.
+	dir, err := os.MkdirTemp("", "elk-chrome-"+sanitizeRunID(spec.RunID)+"-")
 	if err == nil {
 		_, err = browser.WriteWrapper(dir, c)
 	}
