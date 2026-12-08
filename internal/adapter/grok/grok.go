@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/acp"
 )
 
 // Kind is the agent kind this adapter registers under.
@@ -57,10 +58,6 @@ const sandboxEnv = "GROK_SANDBOX"
 const sandboxReadOnly = "read-only"
 
 const sandboxWorktree = "rein-worktree"
-
-// defaultStartupTimeout bounds initialize + session/new. Grok connects the MCP
-// servers during session/new, so this is seconds rather than milliseconds.
-const defaultStartupTimeout = 90 * time.Second
 
 // deltaHeartbeat coalesces the message and thought chunk streams. One event
 // per token would drown the run loop; none at all reads to the watchdog as a
@@ -132,7 +129,11 @@ func (a *Adapter) Manifest() adapter.Manifest {
 			"the packet's servers: every session runs under a private GROK_HOME, so " +
 			"the developer's own config.toml servers — the Elk connector that " +
 			"submitted a deliverable under his identity — do not load " +
-			"(ark:rein#21, home.go).",
+			"(ark:rein#21, home.go). Live builds (RunSpec.Live) hold one process across " +
+			"turns through the shared ACP session (internal/adapter/acp): a turn ends with a " +
+			"turn end, a message sent mid-turn waits and runs as the next turn, and Stop is " +
+			"session/cancel. Live mode is not yet verified against the real agent: no " +
+			"multi-turn recording of Grok exists.",
 	}
 }
 
@@ -289,28 +290,23 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		return nil, fmt.Errorf("%w: `grok agent` takes no tool allow/deny list; "+
 			"narrow the session with PermissionMode instead", adapter.ErrNotSupported)
 	}
-	servers, err := mcpServers(spec.MCPServers)
+	// acp.Session sends the servers; this refuses what Grok cannot take.
+	if _, err := mcpServers(spec.MCPServers); err != nil {
+		return nil, err
+	}
+	s := &session{}
+	sess, err := acp.NewSession(ctx, a.profile(s, spec, mode), spec)
 	if err != nil {
 		return nil, err
 	}
-
-	startupCtx, cancelStartup := context.WithTimeout(
-		context.WithoutCancel(ctx), orDefault(spec.Timeouts.Startup, defaultStartupTimeout))
-	defer cancelStartup()
-
-	proc, err := a.spawn(startupCtx, specWithSandbox(spec, mode))
-	if err != nil {
-		return nil, fmt.Errorf("grok: starting `%s agent stdio`: %w", a.binary, err)
-	}
-
-	s := newSession(a, spec, proc, mode, servers)
-	if err := s.handshake(startupCtx); err != nil {
-		s.abort()
-		return nil, err
-	}
-	s.run()
+	s.Session = sess
 	return s, nil
 }
+
+// LiveSessions implements [adapter.LiveCapable]: a live session holds one
+// `grok agent stdio` across turns (acp.Session). A message sent mid-turn waits
+// and runs as the next turn.
+func (a *Adapter) LiveSessions() bool { return true }
 
 // permissionMode is how one Rein mode is expressed to Grok: a sandbox profile
 // for the process, and the session `_meta` flags.
@@ -384,33 +380,17 @@ func specWithSandbox(spec adapter.RunSpec, mode permissionMode) adapter.RunSpec 
 // out; catching it here means the run is refused before a worktree exists,
 // with a message naming the server.
 func mcpServers(in map[string]any) ([]any, error) {
-	if len(in) == 0 {
-		return []any{}, nil
-	}
-	out := make([]any, 0, len(in))
 	for name, cfg := range in {
 		m, ok := cfg.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("grok: MCP server %q: want an object, got %T", name, cfg)
 		}
-		transport, _ := m["type"].(string)
-		if transport != "http" && transport != "sse" {
+		if transport, _ := m["type"].(string); transport != "http" && transport != "sse" {
 			return nil, fmt.Errorf("%w: MCP server %q has transport %q; `grok agent` takes http and sse only, not stdio",
 				adapter.ErrNotSupported, name, transport)
 		}
-		entry := make(map[string]any, len(m)+1)
-		for k, v := range m {
-			entry[k] = v
-		}
-		entry["name"] = name
-		if _, ok := entry["headers"]; !ok {
-			// The agent's McpServer union requires the member; omitting it is
-			// the other way to earn an "Invalid params".
-			entry["headers"] = []any{}
-		}
-		out = append(out, entry)
 	}
-	return out, nil
+	return acp.MCPServers(in), nil
 }
 
 // process is one `grok agent stdio`, or the in-process stand-in a test uses.
@@ -629,13 +609,6 @@ func mergeEnv(base []string, extra map[string]string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
-}
-
-func orDefault(d, fallback time.Duration) time.Duration {
-	if d <= 0 {
-		return fallback
-	}
-	return d
 }
 
 func firstLine(s string) string {

@@ -37,6 +37,7 @@ const defaultStartup = 90 * time.Second
 // resume that only carries on.
 const continuePrompt = "Continue the work already in progress in this session."
 
+// Session is one ACP agent process on a [Profile]: see the top of this file.
 type Session struct {
 	p       Profile
 	spec    adapter.RunSpec
@@ -751,7 +752,9 @@ func (s *Session) Interrupt(ctx context.Context) error {
 	s.cancelAsks()
 	err := s.conn.Notify("session/cancel", map[string]any{"sessionId": s.ID()})
 	if s.spec.Live {
+		// Closing stdin ends it whether the cancel reached it or not.
 		_ = s.conn.Close()
+		err = nil
 	}
 	go func() {
 		select {

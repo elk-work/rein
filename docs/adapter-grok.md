@@ -402,7 +402,15 @@ buffer that becomes this turn's summary. The adapter mutes the translator for
 the duration of the call and emits one progress event saying how much it
 skipped.
 
-## `Send` is refused
+## `Send` is refused, outside a live build
+
+Since 2026-12-08 Grok runs on the shared ACP session (`internal/adapter/acp`),
+which also serves live builds (`RunSpec.Live`): one process across turns, each
+turn ending with a turn end, a message sent mid-turn queued as the next turn,
+and Stop as `session/cancel`. That path is not yet verified against the real
+agent: no multi-turn recording of Grok exists. What follows is the one-turn
+run, which is unchanged.
+
 
 ACP has no mid-turn steer. A second `session/prompt` is *queued* as another
 turn — Grok says so on `_x.ai/queue/changed` — which is a different thing from

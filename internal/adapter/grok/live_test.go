@@ -1,0 +1,87 @@
+package grok
+
+import (
+	"context"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/elk-work/rein/internal/adapter"
+)
+
+// exitOnClose is the agent's stdin for a stand-in that exits, as `grok agent
+// stdio` does, when its stdin closes.
+type exitOnClose struct {
+	io.WriteCloser
+	exit func()
+}
+
+func (w exitOnClose) Close() error {
+	err := w.WriteCloser.Close()
+	w.exit()
+	return err
+}
+
+// A live session ends its turn with a turn end, never the session: the same
+// process stays open for the next message until it is interrupted. No
+// multi-turn recording of Grok exists, so this replays the one-turn pong.
+func TestLiveSessionOutlivesItsTurn(t *testing.T) {
+	a, _ := replayAdapter(t, "pong.jsonl")
+	if live, ok := adapter.Adapter(a).(adapter.LiveCapable); !ok || !live.LiveSessions() {
+		t.Fatal("grok does not serve live builds")
+	}
+	inner := a.spawn
+	a.spawn = func(ctx context.Context, spec adapter.RunSpec) (*process, error) {
+		proc, err := inner(ctx, spec)
+		if err == nil {
+			proc.stdin = exitOnClose{proc.stdin, proc.kill}
+		}
+		return proc, err
+	}
+	spec := baseSpec(adapter.PermissionFull)
+	spec.Live = true
+	sess, err := a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, ok := sess.(adapter.TurnStopper); !ok {
+		t.Fatal("a live grok session cannot stop a turn")
+	}
+
+	var turn []adapter.Event
+	timeout := time.After(10 * time.Second)
+	for len(turn) == 0 || turn[len(turn)-1].Kind != adapter.EventTurnEnd {
+		select {
+		case ev := <-sess.Events():
+			if ev.Kind.Terminal() {
+				t.Fatalf("the session ended with its turn: %s %v", ev.Kind, ev.Err)
+			}
+			turn = append(turn, ev)
+		case <-timeout:
+			t.Fatalf("no turn end; got %v", kinds(turn))
+		}
+	}
+	te := turn[len(turn)-1].TurnEnd
+	if te == nil || te.Stopped || !strings.Contains(strings.ToLower(te.Text), "pong") {
+		t.Errorf("turn end = %+v, want the agent's answer", te)
+	}
+	if countOfKind(turn, adapter.EventUsage) == 0 {
+		t.Errorf("no usage in the turn: %v", kinds(turn))
+	}
+
+	if err := sess.Interrupt(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rest := drain(t, sess)
+	res, _ := sess.Wait()
+	if len(rest) == 0 || !rest[len(rest)-1].Kind.Terminal() {
+		t.Errorf("after the interrupt: %v, want the session's end", kinds(rest))
+	}
+	if res.Status != adapter.StatusInterrupted || res.SessionID != sess.ID() {
+		t.Errorf("result = %+v, want interrupted on the session's id", res)
+	}
+	if res.Usage.InputTokens == 0 || res.Usage.Model == "" {
+		t.Errorf("Result.Usage = %+v, want the turn's total on its model", res.Usage)
+	}
+}
