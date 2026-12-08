@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/elk-work/rein/internal/browser"
 	"github.com/elk-work/rein/internal/capture"
@@ -20,6 +21,20 @@ import (
 // under .elk/shots are posted to the build at turn end.
 
 const pngBytes = "\x89PNG\r\n\x1a\nshot"
+
+// saveShot is the agent saving a PNG into the shots folder Rein made. Its
+// time is set from Go's clock, which the turn end reads too: a file system
+// stamping from a coarser clock could put it before the last turn end.
+func saveShot(t *testing.T, shot string) {
+	t.Helper()
+	if err := os.WriteFile(shot, []byte(pngBytes), 0o600); err != nil {
+		t.Fatalf("the shots folder was not made: %v", err)
+	}
+	now := time.Now()
+	if err := os.Chtimes(shot, now, now); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestBuildGetsChromeEnv(t *testing.T) {
 	h := newHarness(t)
@@ -61,13 +76,8 @@ func TestBuildPostsDeviceShots(t *testing.T) {
 	h.startLoop(runner.Options{})
 	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
 	wt := h.session(0).Spec().WorktreeDir
-	if ig, err := os.ReadFile(filepath.Join(wt, ".elk", ".gitignore")); err != nil || string(ig) != "*\n" {
-		t.Fatalf(".elk is not kept out of git: %q %v", ig, err)
-	}
 	shot := filepath.Join(wt, ".elk", "shots", "home.png")
-	if err := os.WriteFile(shot, []byte(pngBytes), 0o600); err != nil {
-		t.Fatalf("the shots folder was not made: %v", err)
-	}
+	saveShot(t, shot)
 	b.push(comment("check it on the phone"))
 	waitFor(t, "the shot recorded", func() bool { return len(h.snapshotsRecorded()) == 1 })
 	waitFor(t, "the shot removed", func() bool { _, err := os.Stat(shot); return os.IsNotExist(err) })
@@ -96,9 +106,7 @@ func TestBuildKeepsARefusedDeviceShot(t *testing.T) {
 	var shots []string
 	for i, msg := range []string{"one", "two"} {
 		shot := filepath.Join(wt, ".elk", "shots", msg+".png")
-		if err := os.WriteFile(shot, []byte(pngBytes), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		saveShot(t, shot)
 		shots = append(shots, shot)
 		b.push(comment(msg))
 		waitFor(t, "the refusal", func() bool { return len(h.elk.CallsTo("create_image_upload")) == i+1 })

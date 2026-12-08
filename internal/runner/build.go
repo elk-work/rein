@@ -564,7 +564,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 	qr.saveBuild(rec)
-	if err := prepareShots(wt.Dir); err != nil {
+	if err := prepareShots(ctx, wt); err != nil {
 		qr.logf("build %s: no %s folder: %v", runID, shotsDir, err)
 	}
 

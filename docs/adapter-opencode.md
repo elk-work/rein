@@ -347,8 +347,10 @@ wrapper on its PATH and `REIN_CHROME`. Device screenshots the agent saves
 under `<worktree>/.elk/shots/` are posted to the build at each turn end
 (`create_image_upload` with `snapshot` and `source: "device"`, the PUT,
 `update_build` with the path) and deleted once recorded; one Elk refuses
-stays in place and the refusal is logged once. Rein makes `.elk/shots` and
-`.elk/.gitignore` (`*`) at each start, so nothing in `.elk` (shots, an Xcode
+stays in place and the refusal is logged once. Rein makes `.elk/shots` at
+each start and adds `.elk/` once to the source repository's
+`info/exclude` (resolved through the source checkout, never the worktree,
+whose `.git` the agent can rewrite), so nothing in `.elk` (shots, an Xcode
 `-derivedDataPath .elk/dd`) reaches Changes or a commit. Rein reads and
 deletes the shots through an `os.Root` at the worktree, regular `.png` files
 only, at most 10 per turn end, each a PNG of at most 5 MB, so a link the

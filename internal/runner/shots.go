@@ -7,12 +7,15 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/elk-work/rein/internal/elk"
+	"github.com/elk-work/rein/internal/worktree"
 )
 
 // Device screenshots (scout plan 2026-12-08-ao-borrow-list, Task B3): a
@@ -35,12 +38,12 @@ const (
 // pngMagic opens every PNG.
 var pngMagic = []byte("\x89PNG\r\n\x1a\n")
 
-// prepareShots makes .elk/shots in the worktree, and .elk/.gitignore with
-// "*", which keeps everything in .elk (shots, an Xcode build's
-// -derivedDataPath .elk/dd) out of the build's changes and commits without
-// touching the person's checkout.
-func prepareShots(worktree string) error {
-	root, err := os.OpenRoot(worktree)
+// prepareShots makes .elk/shots in the build's worktree, through an os.Root
+// (a resumed build's .elk may be a link the agent planted), and keeps .elk
+// out of git: shots, and an Xcode build's -derivedDataPath .elk/dd, never
+// reach the build's changes or commits.
+func prepareShots(ctx context.Context, wt *worktree.Worktree) error {
+	root, err := os.OpenRoot(wt.Dir)
 	if err != nil {
 		return err
 	}
@@ -48,7 +51,42 @@ func prepareShots(worktree string) error {
 	if err := root.MkdirAll(shotsDir, 0o755); err != nil {
 		return err
 	}
-	return root.WriteFile(".elk/.gitignore", []byte("*\n"), 0o644)
+	return excludeElk(ctx, wt.Repo)
+}
+
+// excludeElk adds .elk/ to the source repository's info/exclude, which
+// every linked worktree of it reads, once. Resolved through the source
+// checkout as PinnedGit does, never through the worktree, whose .git the
+// agent can rewrite; the build's sandbox cannot write the common dir.
+func excludeElk(ctx context.Context, repo string) error {
+	out, err := exec.CommandContext(ctx, "git", worktree.SafeGit("-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")...).Output()
+	if err != nil {
+		return err
+	}
+	p := filepath.Join(strings.TrimSpace(string(out)), "info", "exclude")
+	blob, err := os.ReadFile(p)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if slices.Contains(strings.Split(string(blob), "\n"), ".elk/") {
+		return nil
+	}
+	line := ".elk/\n"
+	if len(blob) > 0 && !bytes.HasSuffix(blob, []byte("\n")) {
+		line = "\n" + line
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(line); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // collectShots is the PNGs in <dir>/.elk/shots changed after since, the

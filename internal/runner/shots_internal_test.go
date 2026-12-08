@@ -1,12 +1,17 @@
 package runner
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/elk-work/rein/internal/worktree"
 )
 
 // Device screenshots the agent saves under .elk/shots: only the PNGs saved
@@ -72,5 +77,44 @@ func TestCollectShotsTakesOnlyNewPNGs(t *testing.T) {
 		if got := collectShots(linked, since); len(got) != 0 {
 			t.Errorf("a linked shots folder was read: %q", got)
 		}
+	}
+}
+
+// .elk is kept out of a build's changes through the source repository's
+// info/exclude, which its linked worktrees read: once, however often a
+// build starts.
+func TestPrepareShotsKeepsElkOutOfGit(t *testing.T) {
+	base := t.TempDir()
+	repo, dir := filepath.Join(base, "repo"), filepath.Join(base, "wt")
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@x"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	_ = os.MkdirAll(repo, 0o700)
+	git(repo, "init", "-q")
+	git(repo, "commit", "-q", "--allow-empty", "-m", "x")
+	git(repo, "worktree", "add", "-q", "-b", "elk/x", dir)
+	wt := &worktree.Worktree{Dir: dir, Repo: repo, Branch: "elk/x"}
+	for range 2 {
+		if err := prepareShots(context.Background(), wt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(dir, ".elk", "shots")); err != nil || !fi.IsDir() {
+		t.Fatalf("no shots folder: %v", err)
+	}
+	_ = os.MkdirAll(filepath.Join(dir, ".elk", "dd"), 0o700)
+	_ = os.WriteFile(filepath.Join(dir, ".elk", "dd", "build.log"), []byte("x"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, ".elk", "shots", "a.png"), []byte("x"), 0o600)
+	if got := git(dir, "ls-files", "--others", "--exclude-standard"); got != "" {
+		t.Errorf("untracked in the worktree = %q, want nothing from .elk", got)
+	}
+	blob, _ := os.ReadFile(filepath.Join(repo, ".git", "info", "exclude"))
+	if n := strings.Count(string(blob), ".elk/"); n != 1 {
+		t.Errorf("info/exclude names .elk/ %d times:\n%s", n, blob)
 	}
 }
