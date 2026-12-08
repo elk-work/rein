@@ -80,7 +80,11 @@ const buildUpgradeWait = 20 * time.Minute
 
 // buildRestartContinue is what a resumed session is told when a restart cut
 // its turn short. The agent reads it; the builder does not.
-const buildRestartContinue = "Rein restarted during your last turn. Continue where you left off."
+const buildRestartContinue = "The app restarted during your last turn. Continue where you left off."
+
+// buildContinueCap is how many restarts in a row continue one turn; the
+// next one closes it as Stopped.
+const buildContinueCap = 2
 
 // buildRecord is what survives a restart.
 type buildRecord struct {
@@ -104,6 +108,9 @@ type buildRecord struct {
 	OpenAsk bool `json:"open_ask,omitempty"`
 	// InTurn is a turn a session that died never said had ended.
 	InTurn bool `json:"in_turn,omitempty"`
+	// Continues counts the restarts that have continued the open turn,
+	// cleared when a turn ends.
+	Continues int `json:"continues,omitempty"`
 	// CampInstructions are the camp's, from the claim, kept for a resume.
 	CampInstructions string `json:"camp_instructions,omitempty"`
 	// FirstPrompt is the build's work order, the first message of any
@@ -682,6 +689,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// is the last pair this Mac had no key for, said to the builder once.
 		wantModels    *[2]string
 		refusedModels [2]string
+		// continuing is set while the restart's continue is told, which
+		// never goes to a new session.
+		continuing bool
 		// wantSandbox: the builder switched the build to auto, and its
 		// session moves into the sandbox at the next turn boundary. Once: a
 		// sandbox that does not start is not tried at every turn.
@@ -754,7 +764,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	// release gives the turn's slot and power hold back. Alone, it is how a
 	// shutdown leaves a turn: still in the record, for the next start to
-	// close.
+	// continue.
 	release := func() {
 		turn = false
 		giveSlot()
@@ -763,7 +773,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	endTurn := func() {
 		if turn {
 			release()
-			rec.InTurn = false
+			rec.InTurn, rec.Continues = false, 0
 			qr.saveBuild(rec)
 		}
 	}
@@ -880,6 +890,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			stopSession()
 		}
+		if continuing && (fresh || rec.SessionID == "") {
+			// A new session has nothing to continue: the turn is over.
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
+			endTurn()
+			return
+		}
 		if rec.SessionID == "" || fresh {
 			startFresh(text, rec.SessionID != "")
 			return
@@ -887,8 +903,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		resent = text
 		err := start("", true)
 		if errors.Is(err, adapter.ErrSessionNotFound) {
-			// The agent no longer has the session: a new one takes the message.
+			// The agent no longer has the session: a new one takes the
+			// message, unless it is a continue.
 			resent = ""
+			if continuing {
+				fresh = true
+				post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
+				endTurn()
+				return
+			}
 			startFresh(text, true)
 			return
 		}
@@ -925,9 +948,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			post(elk.Progress{Kind: elk.ProgressRetract, Body: "The session restarted before an answer."})
 			rec.AskStep, rec.OpenAsk = 0, false
 		}
-		if rec.InTurn && sess == nil {
+		if rec.InTurn && (sess == nil || rec.Continues >= buildContinueCap) {
+			// Nothing to continue it in, or continued enough: it is over.
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
-			rec.InTurn = false
+			rec.InTurn, rec.Continues = false, 0
 		}
 		if rec.Goal != "" {
 			// A goal across a restart is not measured: it stops, and Keep
@@ -941,11 +965,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 			}
 		}
+		if rec.InTurn {
+			rec.Continues++
+		}
 		qr.saveBuild(rec)
 		if rec.InTurn {
 			// The record keeps the turn until this one begins, so a restart
 			// before then continues it again.
+			// Never a message for a new session: one that starts from the
+			// work order has nothing to continue.
+			continuing = true
 			tell(buildRestartContinue)
+			continuing, resent = false, ""
 		}
 	}
 
@@ -1127,6 +1158,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// stopped. The record keeps the turn for the next start to continue.
 	leaveForUpgrade := func() {
 		qr.logf("build %s: leaving it for the restart", runID)
+		if pendingGoal != "" {
+			setGoalState("stopped") // Keep going sets it again after the restart
+		}
 		if askID != "" || rec.OpenAsk {
 			retract("Stopped for an update; ask again after it.")
 		}
@@ -1453,6 +1487,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					if text := resent; text != "" {
 						resent = ""
 						startFresh(text, true)
+					} else if turn {
+						// A continue or a goal the lost session took: the
+						// turn and its goal end here.
+						if rec.Goal != "" {
+							rec.Goal = ""
+							setGoalState("stopped")
+						}
+						post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
+						endTurn()
 					}
 					break
 				}
