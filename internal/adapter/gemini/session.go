@@ -45,7 +45,9 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 	stderr := &stderrWatch{limit: 64 << 10, markers: signInMarkers, fold: true}
 	s.stderr = stderr
 	var waitProc func() error
-	p := acp.Profile{Kind: Kind, Heartbeat: heartbeat,
+	// Plan mode is Gemini's own policy, with no sandbox behind it: a
+	// one-turn read_only run answers its asks "no".
+	p := acp.Profile{Kind: Kind, Heartbeat: heartbeat, DenyReadOnlyAsks: true,
 		Start: func(context.Context, adapter.RunSpec) (*acp.Process, error) {
 			cmd := exec.Command(bin, args...)
 			cmd.Dir = spec.WorktreeDir

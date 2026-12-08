@@ -753,8 +753,10 @@ func (s *Session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	if !s.spec.Live && !s.spec.PermissionMode.NeedsApprovals() {
 		// Nobody answers asks on a one-turn run: the mode does. read_only
 		// allows too, because its sandbox has already refused the writes and
-		// a denial would only make the agent retry.
-		allow := s.spec.PermissionMode == adapter.PermissionFull || s.spec.PermissionMode == adapter.PermissionReadOnly
+		// a denial would only make the agent retry; unless the Profile has
+		// no sandbox behind it.
+		allow := s.spec.PermissionMode == adapter.PermissionFull ||
+			s.spec.PermissionMode == adapter.PermissionReadOnly && !s.p.DenyReadOnlyAsks
 		s.answer(id, p.Options, allow, true)
 		verb := "denied"
 		if allow {

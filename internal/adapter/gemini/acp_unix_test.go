@@ -257,3 +257,24 @@ func TestALiveBuildStartsWithTheAskRule(t *testing.T) {
 		t.Errorf("rules = %+v", r)
 	}
 }
+
+// A one-turn read_only run answers an ask "no": Gemini has no sandbox behind
+// plan mode, so an allow would be an allow (fix round 1, Important 4).
+func TestAOneTurnReadOnlyRunDeniesWhatItIsAsked(t *testing.T) {
+	bin, rec := fakeGemini(t, "acp-edit-ask.jsonl")
+	spec := baseSpec(t)
+	spec.PermissionMode = adapter.PermissionReadOnly
+	s, err := testAdapter(t, bin).Start(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range drain(t, s) {
+		if ev.Kind == adapter.EventPermissionRequest {
+			t.Errorf("a one-turn read_only ask reached a person: %+v", ev)
+		}
+	}
+	stdin := recorded(t, rec, "stdin")
+	if !strings.Contains(stdin, `"optionId":"cancel"`) || strings.Contains(stdin, "proceed_") {
+		t.Errorf("the ask was not denied:\n%s", stdin)
+	}
+}
