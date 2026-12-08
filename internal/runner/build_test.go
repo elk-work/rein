@@ -1771,3 +1771,27 @@ func TestUpgradeStopsATurnAfterTwentyMinutes(t *testing.T) {
 		t.Errorf("record = %s (%v), want the turn kept for the next start", blob, err)
 	}
 }
+
+// A goal set on a hibernated build resumes the same session for it.
+func TestGoalWakesAHibernatedBuild(t *testing.T) {
+	clock := fastBuildTick(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	first := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	clock.pass(31 * time.Minute)
+	waitFor(t, "the session hibernated", func() bool { return first.Interrupts() == 1 })
+
+	b.setGoal(1, goalText)
+	second := h.session(1)
+	if sp := second.Spec(); sp.ResumeID != first.ID() {
+		t.Errorf("resume id = %q, want the same session %q", sp.ResumeID, first.ID())
+	}
+	waitFor(t, "the goal set", func() bool { return len(second.Goals()) == 1 })
+	for _, s := range h.reports("step") {
+		if strings.Contains(s, "isn't running") {
+			t.Errorf("step = %q", s)
+		}
+	}
+}

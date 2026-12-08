@@ -1097,7 +1097,6 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	hibernate := func() {
 		qr.logf("build %s: idle for %s; stopping its session until the next message", runID, buildIdleHibernate)
 		stopSession()
-		lookForPreview() // the tick stops looking without a session
 	}
 	// Snapshots of the Preview, while the builder has them on: taken off the
 	// loop, one at a time, at each turn end, when the Preview moves, and when
@@ -1194,7 +1193,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				lookForPreview()
 			}
 			now := buildClock.Awake()
-			if sess != nil && !turn && askID == "" && !rec.OpenAsk && !upgrading && now-lastActive >= buildIdleHibernate {
+			// Not while a Preview is up: the agent's process group, which
+			// stopping the session ends, may hold its dev server. Not before
+			// the session has said its id, which waking it needs.
+			if sess != nil && rec.SessionID != "" && rec.PreviewURL == "" && !turn && askID == "" && !rec.OpenAsk &&
+				!upgrading && now-lastActive >= buildIdleHibernate {
 				hibernate()
 			}
 			if rec.Goal != "" && turn && hold != nil {
