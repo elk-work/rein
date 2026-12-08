@@ -870,7 +870,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		listSent = taskLines(rec.Tasks) // the work order carries it
 		if err := start(prompt, false); err != nil {
 			qr.logf("build %s: starting the session: %v", runID, err)
-			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
+			body := "The session couldn't start on this Mac."
+			var refusal *adapter.Refusal
+			if errors.As(err, &refusal) {
+				body = clip(qr.redactString(refusal.Line), 500) // the agent's own plain reason
+			}
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 			trouble("crashed", time.Time{})
 			endTurn()
 			return
