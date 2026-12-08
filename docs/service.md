@@ -190,11 +190,15 @@ when runs get one, so Pace can route web-checking work to it.
 A run gets it as a **`chrome` command on its PATH**, which always adds
 `--headless=new` (the service lives in the person's GUI session, so a window
 would open on their screen), a new `--user-data-dir` under the run's own
-directory outside its worktree, `--use-mock-keychain` (a fresh profile can
+profiles folder outside its worktree, `--use-mock-keychain` (a fresh profile can
 otherwise raise a Keychain dialog), `--no-first-run
 --no-default-browser-check`, and `--disable-updater-scheduler
---disable-background-networking --disable-component-update` (below). The directory and every profile in it are removed
-when the run ends. **`REIN_CHROME`**, `CHROME_PATH` and
+--disable-background-networking --disable-component-update` (below), and
+`--no-sandbox` only when it is already inside a macOS sandbox, where Chrome
+cannot start its own (`docs/adapter-opencode.md`). The wrapper sits in
+`$TMPDIR/rein-chrome-*`, which no build's write sandbox can write; the
+profiles go in a second folder, `$TMPDIR/elk-chrome-*`, which a sandboxed
+Chrome can. Both are removed when the run ends. **`REIN_CHROME`**, `CHROME_PATH` and
 `PUPPETEER_EXECUTABLE_PATH` name the binary, so Puppeteer, Lighthouse and
 chrome-launcher find it without being told; those libraries pass their own
 profile and flags, and both Puppeteer (puppeteer-core 25.14) and Playwright

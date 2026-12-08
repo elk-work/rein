@@ -105,7 +105,8 @@ func TestWrapperAddsTheSafetyFlagsAndAFreshProfileEveryLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "run's dir")
-	p, err := WriteWrapper(dir, Chrome{Path: fake, Source: SourceInstalled})
+	profileDir := filepath.Join(t.TempDir(), "run's profiles")
+	p, err := WriteWrapper(dir, profileDir, Chrome{Path: fake, Source: SourceInstalled})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,8 +134,8 @@ func TestWrapperAddsTheSafetyFlagsAndAFreshProfileEveryLaunch(t *testing.T) {
 				profile = v
 			}
 		}
-		if !strings.HasPrefix(profile, dir+"/profile.") {
-			t.Fatalf("profile %q is not a fresh directory under the run's", profile)
+		if !strings.HasPrefix(profile, profileDir+"/profile.") {
+			t.Fatalf("profile %q is not a fresh directory under the run's profiles", profile)
 		}
 		if st, err := os.Stat(profile); err != nil || !st.IsDir() {
 			t.Fatalf("profile %q was not created: %v", profile, err)
@@ -144,11 +145,14 @@ func TestWrapperAddsTheSafetyFlagsAndAFreshProfileEveryLaunch(t *testing.T) {
 	if profiles[0] == profiles[1] {
 		t.Errorf("two launches shared a profile: %s", profiles[0])
 	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("the PATH folder holds %d entries, want only the wrapper", len(entries))
+	}
 }
 
-// Inside a build's write sandbox Chrome cannot start its own (macOS takes
-// no sandbox inside another, probed 2026-12-08 with Chrome 158), so the
-// wrapper launches it without, there only.
+// Inside any macOS sandbox Chrome cannot start its own (macOS takes no
+// sandbox inside another, probed 2026-12-08 with Chrome 158), so the wrapper
+// launches it without whenever a trial sandbox fails.
 func TestWrapperDropsChromesSandboxOnlyInsideOne(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("sandbox-exec is macOS's")
@@ -158,7 +162,7 @@ func TestWrapperDropsChromesSandboxOnlyInsideOne(t *testing.T) {
 	if err := os.WriteFile(fake, []byte("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	p, err := WriteWrapper(t.TempDir(), Chrome{Path: fake, Source: SourceInstalled})
+	p, err := WriteWrapper(t.TempDir(), t.TempDir(), Chrome{Path: fake, Source: SourceInstalled})
 	if err != nil {
 		t.Fatal(err)
 	}

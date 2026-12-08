@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/elk-work/rein/internal/elk"
@@ -59,6 +60,11 @@ func prepareShots(ctx context.Context, wt *worktree.Worktree) error {
 // checkout as PinnedGit does, never through the worktree, whose .git the
 // agent can rewrite; the build's sandbox cannot write the common dir.
 func excludeElk(ctx context.Context, repo string) error {
+	if repo == "" {
+		// As PinnedGit: no source repository, no git. Run in "", git would
+		// take the daemon's own directory.
+		return errors.New("the build names no source repository")
+	}
 	out, err := exec.CommandContext(ctx, "git", worktree.SafeGit("-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")...).Output()
 	if err != nil {
 		return err
@@ -162,13 +168,19 @@ func (qr *queueRunner) postShots(ctx context.Context, runID, worktree string, sh
 
 // readShot is the PNG at name, at most snapshotMaxBytes. Through root: a
 // file swapped for a link since it was collected still cannot leave the
-// worktree.
+// worktree. Opened without blocking and taken only if a regular file, so a
+// pipe swapped in cannot hold the batch forever.
 func readShot(root *os.Root, name string) ([]byte, error) {
-	f, err := root.Open(name)
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, errors.New("not a file")
+	}
 	png, err := io.ReadAll(io.LimitReader(f, snapshotMaxBytes+1))
 	switch {
 	case err != nil:

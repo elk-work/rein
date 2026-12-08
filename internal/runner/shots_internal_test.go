@@ -118,3 +118,33 @@ func TestPrepareShotsKeepsElkOutOfGit(t *testing.T) {
 		t.Errorf("info/exclude names .elk/ %d times:\n%s", n, blob)
 	}
 }
+
+// A shot goes up only as a PNG of at most 5 MB.
+func TestReadShotTakesOnlyAPNGUpTo5MB(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b []byte) {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("ok.png", append(append([]byte{}, pngMagic...), "shot"...))
+	write("text.png", []byte("not a picture"))
+	write("big.png", append(append([]byte{}, pngMagic...), make([]byte, snapshotMaxBytes)...))
+	write("edge.png", append(append([]byte{}, pngMagic...), make([]byte, snapshotMaxBytes-len(pngMagic))...))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if b, err := readShot(root, "ok.png"); err != nil || string(b) != string(pngMagic)+"shot" {
+		t.Errorf("ok.png = %q %v", b, err)
+	}
+	if _, err := readShot(root, "edge.png"); err != nil {
+		t.Errorf("a PNG of exactly 5 MB was refused: %v", err)
+	}
+	for _, name := range []string{"text.png", "big.png", "gone.png"} {
+		if _, err := readShot(root, name); err == nil {
+			t.Errorf("%s was taken", name)
+		}
+	}
+}

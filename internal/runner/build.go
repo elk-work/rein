@@ -389,8 +389,11 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed b
 		"When there is something to see, keep the app's dev server running in the background from this folder, " +
 		"on localhost, and say so; the builder sees it in Preview.\n\n" +
 		"To check a web page, run `chrome` (headless). " +
-		"For an iPhone app, build with `-derivedDataPath .elk/dd` and save `xcrun simctl io booted screenshot .elk/shots/<name>.png`. " +
-		"For Android, run `adb exec-out screencap -p > .elk/shots/<name>.png`. " +
+		"For an iPhone app, create and boot your own simulator (`xcrun simctl create`, `xcrun simctl boot <udid>`), " +
+		"build with `-derivedDataPath .elk/dd`, save `xcrun simctl io <udid> screenshot .elk/shots/<name>.png`, " +
+		"and shut it down and delete it when you are done. Never use a simulator you did not create. " +
+		"For Android, start your own emulator and run `adb -s <its serial> exec-out screencap -p > .elk/shots/<name>.png`. " +
+		"Never use a device you did not start. " +
 		"The builder sees each new picture in .elk/shots when your turn ends. Never take a picture of this computer's screen.")
 	if list := taskLines(tasks); list != "" {
 		b.WriteString("\n\n" + list) // with their ids, and finish_build_task; none, and neither is named
@@ -565,7 +568,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	qr.saveBuild(rec)
 	if err := prepareShots(ctx, wt); err != nil {
-		qr.logf("build %s: no %s folder: %v", runID, shotsDir, err)
+		qr.logf("build %s: preparing %s: %v", runID, shotsDir, err)
 	}
 
 	choice := qr.runModelChoice()

@@ -327,17 +327,24 @@ func TestBuildPromptKeepsTheMachineryOut(t *testing.T) {
 	}
 }
 
-// Task B3: the build is told how to look at its work, and where a device
-// screenshot goes so Elk posts it.
+// Task B3: the build is told how to look at its work, on a simulator or
+// device it started itself, and where a screenshot goes so Elk posts it.
 func TestBuildPromptSaysHowToSeeTheWork(t *testing.T) {
 	got := buildSystemPrompt(&worktree.Worktree{Dir: t.TempDir(), Branch: "elk/x"}, "", "", false, nil)
 	for _, want := range []string{
 		"To check a web page, run `chrome` (headless).",
-		"For an iPhone app, build with `-derivedDataPath .elk/dd` and save `xcrun simctl io booted screenshot .elk/shots/<name>.png`.",
-		"For Android, run `adb exec-out screencap -p > .elk/shots/<name>.png`.",
+		"For an iPhone app, create and boot your own simulator (`xcrun simctl create`, `xcrun simctl boot <udid>`), " +
+			"build with `-derivedDataPath .elk/dd`, save `xcrun simctl io <udid> screenshot .elk/shots/<name>.png`, " +
+			"and shut it down and delete it when you are done. Never use a simulator you did not create.",
+		"For Android, start your own emulator and run `adb -s <its serial> exec-out screencap -p > .elk/shots/<name>.png`. " +
+			"Never use a device you did not start.",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the build prompt does not say %q", want)
 		}
+	}
+	// Never a simulator or device the build did not start (prompt.md's rule).
+	if strings.Contains(got, "io booted") || strings.Contains(got, "adb exec-out") {
+		t.Errorf("the build prompt points at a shared simulator or device:\n%s", got)
 	}
 }

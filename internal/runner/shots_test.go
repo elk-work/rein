@@ -5,6 +5,7 @@ package runner_test
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -47,11 +48,21 @@ func TestBuildGetsChromeEnv(t *testing.T) {
 		t.Errorf("REIN_CHROME = %q, want %q", spec.Env[browser.EnvChrome], c.Path)
 	}
 	dir := spec.Env[browser.EnvChromeDir]
-	// Not rein-*: the write sandbox denies the agent those, and Chrome's
-	// profiles are made there.
-	if !strings.HasPrefix(filepath.Base(dir), "elk-chrome-") {
-		t.Errorf("the wrapper directory %q is not an elk-chrome- one", dir)
+	// The folder first on PATH is rein-*, which no build's write sandbox can
+	// write; the profiles Chrome makes go in elk-*, which a sandboxed
+	// Chrome can.
+	if !strings.HasPrefix(filepath.Base(dir), "rein-chrome-") {
+		t.Errorf("the wrapper directory %q is not a rein-chrome- one", dir)
 	}
+	wrapper, err := os.ReadFile(filepath.Join(dir, "chrome"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`mktemp -d '([^']+)/profile\.XXXXXX'`).FindSubmatch(wrapper)
+	if m == nil || !strings.HasPrefix(filepath.Base(string(m[1])), "elk-chrome-") {
+		t.Fatalf("the wrapper does not make its profiles in an elk-chrome- folder:\n%s", wrapper)
+	}
+	profiles := string(m[1])
 	if !strings.HasPrefix(spec.Env["PATH"], dir+string(os.PathListSeparator)) {
 		t.Errorf("PATH %q does not start with the wrapper directory %q", spec.Env["PATH"], dir)
 	}
@@ -63,8 +74,10 @@ func TestBuildGetsChromeEnv(t *testing.T) {
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Errorf("the build's Chrome directory outlived it: %v", err)
+	for _, d := range []string{dir, profiles} {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Errorf("the build's Chrome directory %s outlived it: %v", d, err)
+		}
 	}
 }
 
@@ -126,5 +139,38 @@ func TestBuildKeepsARefusedDeviceShot(t *testing.T) {
 	}
 	if n := strings.Count(h.log.String(), "Snapshots are off"); n != 1 {
 		t.Errorf("the refusal was logged %d times, want once:\n%s", n, h.log)
+	}
+}
+
+// Today's Elk drops source and would file a device shot as a Preview
+// snapshot teammates see. Without the echo the shot is not uploaded: it
+// stays where it is, the refusal is logged once, and the turn goes on.
+func TestBuildKeepsADeviceShotElkDidNotMark(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	u := h.snapshotElk(false)
+	h.elk.Handle("create_image_upload", func(map[string]any) elktest.Reply {
+		return elktest.Reply{Text: "PUT the PNG.", Structured: map[string]any{"path": "ws-1/bld-1/x.png", "upload_url": "http://127.0.0.1:1/x"}}
+	})
+	_ = os.MkdirAll(filepath.Join(h.wts.root, "bld-1"), 0o700)
+	stop := h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	shot := filepath.Join(h.session(0).Spec().WorktreeDir, ".elk", "shots", "home.png")
+	saveShot(t, shot)
+	b.push(comment("check it on the phone"))
+	waitFor(t, "the upload asked for", func() bool { return len(h.elk.CallsTo("create_image_upload")) == 1 })
+	b.push(comment("carry on"))
+	waitFor(t, "the third turn's end", func() bool { return len(h.reports("turn_end")) == 3 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(shot); err != nil {
+		t.Errorf("a shot Elk did not mark as a device shot was not kept: %v", err)
+	}
+	if u.n() != 0 || len(h.snapshotsRecorded()) != 0 {
+		t.Errorf("PUTs %d, recorded %q: want none", u.n(), h.snapshotsRecorded())
+	}
+	if n := strings.Count(h.log.String(), "did not mark the upload as source device"); n != 1 {
+		t.Errorf("logged %d times, want once:\n%s", n, h.log)
 	}
 }
