@@ -274,21 +274,41 @@ func TestCreateSnapshotUpload(t *testing.T) {
 	s.Reply("create_image_upload", elktest.Reply{Text: "PUT the PNG.", Structured: map[string]any{
 		"path": "ws-1/bld-1/a.png", "upload_url": "https://x.supabase.co/upload/sign/a?token=t"}})
 	c := newClient(t, s)
-	path, u, err := c.CreateSnapshotUpload(context.Background(), "run-77")
+	path, u, err := c.CreateSnapshotUpload(context.Background(), "run-77", "")
 	if err != nil || path != "ws-1/bld-1/a.png" || u != "https://x.supabase.co/upload/sign/a?token=t" {
 		t.Fatalf("upload = %q %q %v", path, u, err)
 	}
 	args := s.CallsTo("create_image_upload")[0].Args
-	if args["run_id"] != "run-77" || args["content_type"] != "image/png" || args["snapshot"] != true {
+	if _, ok := args["source"]; args["run_id"] != "run-77" || args["content_type"] != "image/png" || args["snapshot"] != true || ok {
 		t.Errorf("args = %v", args)
 	}
+	// A device screenshot says so (Task B3); a Preview snapshot says nothing.
+	// An Elk that does not echo the source back would file it as a Preview
+	// snapshot teammates see: that is a refusal, and nothing is uploaded.
+	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77", "device"); err == nil ||
+		!strings.Contains(err.Error(), "device") || strings.Contains(err.Error(), "token=t") {
+		t.Errorf("no echo of source = %v, want a refusal", err)
+	}
+	if args := s.CallsTo("create_image_upload")[1].Args; args["source"] != "device" || args["snapshot"] != true {
+		t.Errorf("device args = %v", args)
+	}
+	s.Reply("create_image_upload", elktest.Reply{Text: "PUT the PNG.", Structured: map[string]any{
+		"path": "ws-1/bld-1/b.png", "upload_url": "https://x/b?token=t", "source": "preview"}})
+	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77", "device"); err == nil {
+		t.Error("an echo of another source was taken")
+	}
+	s.Reply("create_image_upload", elktest.Reply{Text: "PUT the PNG.", Structured: map[string]any{
+		"path": "ws-1/bld-1/c.png", "upload_url": "https://x/c?token=t", "source": "device"}})
+	if p, _, err := c.CreateSnapshotUpload(context.Background(), "run-77", "device"); err != nil || p != "ws-1/bld-1/c.png" {
+		t.Errorf("an echoed device upload = %q %v", p, err)
+	}
 	s.Reply("create_image_upload", elktest.Reply{Text: "Snapshots are off for this build.", IsError: true})
-	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77"); err == nil || !strings.Contains(err.Error(), "Snapshots are off") {
+	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77", ""); err == nil || !strings.Contains(err.Error(), "Snapshots are off") {
 		t.Errorf("a refusal = %v", err)
 	}
 	// The reply's text carries the signed URL: the error never repeats it.
 	s.Text("create_image_upload", "Upload URL: https://x/y?token=secret-sig")
-	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77"); err == nil {
+	if _, _, err := c.CreateSnapshotUpload(context.Background(), "run-77", ""); err == nil {
 		t.Error("a reply with no structured path was taken")
 	} else if strings.Contains(err.Error(), "secret-sig") {
 		t.Errorf("the error carries the upload token: %v", err)

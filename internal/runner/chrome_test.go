@@ -2,6 +2,7 @@ package runner_test
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -31,6 +32,11 @@ func TestARunIsGivenTheMachinesChrome(t *testing.T) {
 	dir := spec.Env[browser.EnvChromeDir]
 	if dir == "" || strings.HasPrefix(dir, spec.WorktreeDir) {
 		t.Fatalf("the wrapper directory %q is missing or inside the worktree", dir)
+	}
+	// First on PATH, so in Rein's own rein-* temp folder, which no build's
+	// write sandbox can write: a planted `git` there would run in this run.
+	if !strings.HasPrefix(filepath.Base(dir), "rein-chrome-") {
+		t.Errorf("the wrapper directory %q is not a rein-chrome- one", dir)
 	}
 	if !strings.HasPrefix(spec.Env["PATH"], dir+string(os.PathListSeparator)) {
 		t.Errorf("PATH %q does not start with the wrapper directory %q", spec.Env["PATH"], dir)

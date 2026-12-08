@@ -1168,9 +1168,17 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 // build's Preview (create_image_upload with snapshot, scout 0930): the path to
 // record with [BuildUpdate.Snapshot] and the URL to PUT the bytes to. Both are
 // read from the structured reply only; a refusal is an error with Elk's
-// sentence.
-func (c *Client) CreateSnapshotUpload(ctx context.Context, runID string) (path, uploadURL string, err error) {
-	res, err := c.call(ctx, ToolCreateImageUpload, map[string]any{"run_id": runID, "content_type": "image/png", "snapshot": true})
+// sentence. source "device" is a screenshot the build's agent saved of a
+// simulator or phone (Task B3); "" is a Preview snapshot, as before. A
+// source must come back in the reply: an Elk that dropped it would file a
+// device shot as a Preview snapshot the builder's teammates see, so a reply
+// without it, or with another, is a refusal and nothing is uploaded.
+func (c *Client) CreateSnapshotUpload(ctx context.Context, runID, source string) (path, uploadURL string, err error) {
+	args := map[string]any{"run_id": runID, "content_type": "image/png", "snapshot": true}
+	if source != "" {
+		args["source"] = source
+	}
+	res, err := c.call(ctx, ToolCreateImageUpload, args)
 	if err != nil {
 		return "", "", err
 	}
@@ -1180,10 +1188,14 @@ func (c *Client) CreateSnapshotUpload(ctx context.Context, runID string) (path, 
 	var body struct {
 		Path      string `json:"path"`
 		UploadURL string `json:"upload_url"`
+		Source    string `json:"source"`
 	}
 	if json.Unmarshal(res.Structured, &body) != nil || body.Path == "" || body.UploadURL == "" {
 		// Not res.Text: it carries the signed upload URL.
 		return "", "", errors.New("elk: create_image_upload gave no path and upload URL")
+	}
+	if source != "" && body.Source != source {
+		return "", "", fmt.Errorf("elk: create_image_upload did not mark the upload as source %s", source)
 	}
 	return body.Path, body.UploadURL, nil
 }

@@ -340,6 +340,88 @@ system change goes through `ask_person`. One shared cache serves every
 build on the Mac, so one build can leave a package in it for the next;
 npm, Go and cargo check what they read against lock files and checksums.
 
+### A browser and device screenshots in the sandbox (Task B3, 2026-12-08)
+
+A build gets the Mac's Chrome as a run does (`giveChrome`): the `chrome`
+wrapper on its PATH and `REIN_CHROME`. The wrapper sits in Rein's own
+`$TMPDIR/rein-chrome-*`, which no build's write sandbox can write, because
+that folder goes first on the run's PATH: a sandboxed build that could
+write it could plant a `git` or a `node` there, run next by an unsandboxed
+run (an ordinary run, an ask build) or by its own agent CLI. The profiles
+each launch makes go in a second folder, `$TMPDIR/elk-chrome-*`, which is
+writable from inside the sandbox and is on no PATH. Both are removed when
+the run ends. The invariant: nothing on any run's PATH is writable from
+inside a build sandbox; only the profile folder is.
+
+Device screenshots the agent saves under `<worktree>/.elk/shots/` are posted
+to the build at each turn end (`create_image_upload` with `snapshot` and
+`source: "device"`, the PUT, `update_build` with the path) and deleted once
+recorded. Elk's reply must echo `source: "device"`: an Elk that dropped the
+field would file the shot as an ordinary Preview snapshot the builder's
+teammates see, so a reply without the echo, or with another source, is a
+refusal and nothing is uploaded. A refused shot stays in place, the refusal
+is logged once, and the turn goes on. Rein makes `.elk/shots` at each start
+and adds `.elk/` once to the source repository's `info/exclude` (resolved
+through the source checkout, never the worktree, whose `.git` the agent can
+rewrite; nothing when the build names no source repository), so nothing in
+`.elk` (shots, an Xcode `-derivedDataPath .elk/dd`) reaches Changes or a
+commit. Rein reads and deletes the shots through an `os.Root` at the
+worktree, regular `.png` files only, opened without blocking (a pipe put in
+a shot's place is refused, not read forever), at most 10 per turn end, each
+a PNG of at most 5 MB, so a link the agent plants cannot make Rein read or
+delete outside the worktree.
+
+Nothing photographs the person's desktop, nor a simulator or device the
+build did not start (`internal/runner/prompt.md`'s rule): the prompt tells
+the agent to create and boot its own simulator (`xcrun simctl create`,
+`xcrun simctl boot <udid>`), screenshot it by its udid, and shut it down and
+delete it when done, never one it did not create; and for Android to start
+its own emulator and screenshot it with `adb -s <its serial>`, never a
+device it did not start. The screencapture gate stays on the build's PATH.
+
+Probed on this Mac (Chrome 158, Xcode's `simctl`, macOS 26), each command
+run under the profile a sandboxed build gets for its worktree:
+
+- `chrome --screenshot=.elk/shots/x.png` with its profiles in
+  `$TMPDIR/rein-chrome-*`: fails, `mktemp: mkdtemp failed on
+  …/rein-chrome-…/profile.XXXXXX: Operation not permitted` (the profile
+  denies `<temp>/rein-*`). Hence the profiles folder is `elk-chrome-*`, and
+  the wrapper stays in `rein-chrome-*`.
+- The layout as shipped, real Chrome, under the profile: `chrome
+  --screenshot` writes the PNG (640x480); writing `git` into the wrapper's
+  `rein-chrome-*` folder fails (`Operation not permitted`); writing into
+  the `elk-chrome-*` profiles folder succeeds.
+- With profiles in `elk-chrome-*` and Chrome's own sandbox on: Chrome starts, then every helper dies
+  with `sandbox initialization failed: Operation not permitted` and Chrome
+  exits on a trap (133). macOS applies no sandbox inside another, and
+  `--no-sandbox` is the only fix; no write rule helps. With `--no-sandbox` it
+  writes the PNG (800x600, checked by eye). So the wrapper asks
+  `/usr/bin/sandbox-exec` for a trial sandbox at each launch and adds
+  `--no-sandbox` whenever that fails, which is inside any macOS Seatbelt
+  sandbox: a build's write sandbox, and an agent's own sandbox on an
+  ordinary run (grok's, for one). A profile of `(allow default)` alone does
+  not count: macOS nests that. The trade, accepted in review: inside such a
+  sandbox, a page runs without Chrome's own sandbox, held only by the outer
+  one (for a build, writes bounded; reads and the network open). The agent
+  could pass `--no-sandbox` itself anyway; a run outside any sandbox keeps
+  Chrome's.
+- A simulator of the build's own, start to finish: `xcrun simctl create
+  elk-b3-probe <iPhone 17> <iOS 26.3>`, `xcrun simctl boot <udid>`,
+  `xcrun simctl bootstatus <udid> -b`, `xcrun simctl io <udid> screenshot
+  .elk/shots/own.png` (a 1206x2622 PNG), `xcrun simctl shutdown <udid>` and
+  `xcrun simctl delete <udid>`: every step exits 0, no rule needed (the
+  CoreSimulator service writes the device, outside the sandbox). No
+  existing device was touched, and the probe device is gone.
+- `xcodebuild -derivedDataPath .elk/dd`: not probed (one-slot Mac). Expected
+  to need, beyond `.elk/dd` in the worktree, `~/Library/Caches/com.apple.dt.xcodebuild`,
+  `~/Library/Developer/Xcode/DerivedData` (`ModuleCache.noindex` when not
+  under the derived data path), `~/Library/Caches/org.swift.swiftpm` and
+  `~/Library/org.swift.swiftpm` for packages. None is allowed yet; add each
+  only once a probe shows it is needed, never `~/Library` whole.
+- `adb -s <serial> exec-out screencap -p`: not probed (no `adb` on this
+  Mac). It writes through the shell's redirect into the worktree, which is
+  allowed.
+
 ## Asks in plain words (2026-12-07)
 
 An ask's body is `<sentence>\n\n<command or tool>`: the app shows the

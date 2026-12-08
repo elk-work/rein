@@ -16,22 +16,34 @@ import (
 // binary. They go in spec.Env rather than through passEnv because Rein sets
 // them; the daemon holds none of them.
 //
-// The wrapper and every profile it makes live in one directory outside the
-// worktree, which the returned func removes when the run ends. A run on a
-// machine with no Chrome gets nothing and a no-op.
+// The wrapper lives in a <temp>/rein-chrome-* directory, which no build's
+// write sandbox can write: it goes first on the run's PATH. The profiles each
+// launch makes go in a second, <temp>/elk-chrome-*, which a sandboxed build's
+// Chrome can write. The returned func removes both when the run ends. A run
+// on a machine with no Chrome gets nothing and a no-op.
 func (qr *queueRunner) giveChrome(spec *adapter.RunSpec) func() {
 	c := qr.r.chrome
 	if !c.OK() {
 		return func() {}
 	}
-	dir, err := os.MkdirTemp("", "rein-chrome-"+sanitizeRunID(spec.RunID)+"-")
+	id := sanitizeRunID(spec.RunID)
+	var dir, profiles string
+	clean := func() {
+		for _, d := range []string{dir, profiles} {
+			if d != "" {
+				_ = os.RemoveAll(d)
+			}
+		}
+	}
+	dir, err := os.MkdirTemp("", "rein-chrome-"+id+"-")
 	if err == nil {
-		_, err = browser.WriteWrapper(dir, c)
+		profiles, err = os.MkdirTemp("", "elk-chrome-"+id+"-")
+	}
+	if err == nil {
+		_, err = browser.WriteWrapper(dir, profiles, c)
 	}
 	if err != nil {
-		if dir != "" {
-			_ = os.RemoveAll(dir)
-		}
+		clean()
 		qr.log.Runner(runlog.KindNote, "no Chrome for this run: %v", err)
 		qr.logf("run %s: no Chrome for this run: %v", spec.RunID, err)
 		return func() {}
@@ -55,7 +67,7 @@ func (qr *queueRunner) giveChrome(spec *adapter.RunSpec) func() {
 		}
 		spec.Env[k] = v
 	}
-	return func() { _ = os.RemoveAll(dir) }
+	return clean
 }
 
 // environPath is the daemon's PATH and the name it is spelled with — "Path" on

@@ -96,12 +96,16 @@ func (h *harness) snapshotElk(withPreview bool) *snapUploads {
 	h.t.Cleanup(srv.Close)
 	var mu sync.Mutex
 	n := 0
-	h.elk.Handle("create_image_upload", func(map[string]any) elktest.Reply {
+	h.elk.Handle("create_image_upload", func(args map[string]any) elktest.Reply {
 		mu.Lock()
 		n++
 		path := fmt.Sprintf("ws-1/bld-1/%d.png", n)
 		mu.Unlock()
-		return elktest.Reply{Text: "PUT the PNG.", Structured: map[string]any{"path": path, "upload_url": srv.URL + "/" + path}}
+		body := map[string]any{"path": path, "upload_url": srv.URL + "/" + path}
+		if src, ok := args["source"]; ok {
+			body["source"] = src // Elk's half echoes the source it took (Task B3)
+		}
+		return elktest.Reply{Text: "PUT the PNG.", Structured: body}
 	})
 	h.t.Cleanup(runner.SetPreviewScan(func(string) (int, string) {
 		if previewURL == "" {

@@ -161,7 +161,7 @@ func (qr *queueRunner) snapshotBuild(ctx context.Context, runID, url, lastSHA st
 	if sha == lastSHA {
 		return lastSHA
 	}
-	path, uploadURL, err := qr.elk.CreateSnapshotUpload(ctx, runID)
+	path, uploadURL, err := qr.elk.CreateSnapshotUpload(ctx, runID, "")
 	if err != nil {
 		qr.logf("build %s: snapshot upload: %v", runID, err)
 		return lastSHA
