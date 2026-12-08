@@ -74,9 +74,9 @@ func TestLiveSessionOutlivesItsTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	rest := drain(t, sess)
-	res, _ := sess.Wait()
-	if len(rest) == 0 || !rest[len(rest)-1].Kind.Terminal() {
-		t.Errorf("after the interrupt: %v, want the session's end", kinds(rest))
+	res, err := sess.Wait()
+	if err != nil || len(rest) == 0 || rest[len(rest)-1].Kind != adapter.EventDone {
+		t.Errorf("after the interrupt: %v, err %v; want a clean end", kinds(rest), err)
 	}
 	if res.Status != adapter.StatusInterrupted || res.SessionID != sess.ID() {
 		t.Errorf("result = %+v, want interrupted on the session's id", res)

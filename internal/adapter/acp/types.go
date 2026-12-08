@@ -12,6 +12,13 @@ import (
 // Profile is one agent's ACP: how to start it, and the few places it departs
 // from plain ACP. Only Kind and Start are required; every hook left nil means
 // the agent speaks plain ACP there.
+//
+// What a plain Profile gets: asks on a live build go through askpolicy (a
+// shell command and a fetch are read; any other tool asks as unknown). On a
+// one-turn run nobody answers asks, so the permission mode does, and
+// read_only allows them: safe only where Start runs the agent in a sandbox
+// that refuses writes, as Grok's does. Not yet in the session: usage from
+// the prompt result, redaction of provider keys, the idle timeout.
 type Profile struct {
 	// Kind is the agent kind, the prefix of every error the session makes.
 	Kind string

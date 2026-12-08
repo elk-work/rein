@@ -391,7 +391,8 @@ func (s *Session) liveTurn(text string) {
 			te.Text = s.summary
 		}
 		te.Stopped = s.stopping
-		s.inTurn, s.stopping, s.summary = false, false, ""
+		// A message sent after a stop is dropped with the stopped turn.
+		s.inTurn, s.stopping, s.queued, s.summary = false, false, nil, ""
 		s.mu.Unlock()
 		s.Emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: te.Text, TurnEnd: &te})
 		return
@@ -794,6 +795,10 @@ func (s *Session) processExited(waitErr error) {
 	}
 	status := adapter.StatusFailed
 	if s.wasInterrupted() {
+		if s.spec.Live { // Interrupt closed its stdin: the end it asked for
+			s.finish(adapter.StatusInterrupted, nil)
+			return
+		}
 		status = adapter.StatusInterrupted
 	}
 	s.finish(status, errors.New(msg))

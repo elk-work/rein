@@ -279,7 +279,13 @@ func closeSession(t *testing.T, s *Session) adapter.Result {
 		}
 	}()
 	done := make(chan adapter.Result, 1)
-	go func() { r, _ := s.Wait(); done <- r }()
+	go func() {
+		r, err := s.Wait()
+		if err != nil {
+			t.Errorf("Wait after Interrupt = %v, want a clean end", err)
+		}
+		done <- r
+	}()
 	select {
 	case r := <-done:
 		return r
