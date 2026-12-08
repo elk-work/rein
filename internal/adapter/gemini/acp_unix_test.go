@@ -319,3 +319,69 @@ func TestALiveTurnTheProviderRefusesSaysWhy(t *testing.T) {
 		})
 	}
 }
+
+// Token usage and the model reach the run (fix round 1, Important 7): from
+// the prompt result where Gemini CLI puts it there (0.73.0), else from its
+// own record of the session in the private home (0.30.0), read before the
+// home is removed. The record is matched by session id, and 0.73.0's form
+// (JSON lines rewriting a message by id) is counted once per message.
+func TestUsageAndTheModelReachTheRun(t *testing.T) {
+	const sid = "06a5fc56-36cd-4603-83d5-d0f314b6d737"
+	json030 := `{"sessionId":"` + sid + `","messages":[{"id":"u1","type":"user"},` +
+		`{"id":"g1","type":"gemini","model":"gemini-test-pro","tokens":{"input":100,"output":7,"cached":40,"thoughts":3,"tool":0,"total":110}},` +
+		`{"id":"g2","type":"gemini","model":"gemini-test-pro","tokens":{"input":20,"output":1,"cached":0,"thoughts":0,"tool":0,"total":21}}]}`
+	jsonl073 := `{"sessionId":"` + sid + `","kind":"main"}
+{"id":"u1","type":"user","content":[{"text":"x"}]}
+{"$set":{"lastUpdated":"now"}}
+{"id":"g1","type":"gemini","tokens":{"input":100,"output":7,"cached":40,"thoughts":3,"tool":0,"total":110},"model":"gemini-test-pro"}
+{"id":"g1","type":"gemini","tokens":{"input":100,"output":7,"cached":40,"thoughts":3,"tool":0,"total":110},"model":"gemini-test-pro","toolCalls":[]}
+{"id":"g2","type":"gemini","tokens":{"input":20,"output":1,"cached":0,"thoughts":0,"tool":0,"total":21},"model":"gemini-test-pro"}
+`
+	other := `{"sessionId":"someone-else","messages":[{"id":"x1","type":"gemini","model":"other","tokens":{"input":9999,"output":9999,"cached":0,"total":19998}}]}`
+	want := adapter.Usage{InputTokens: 80, OutputTokens: 8, CacheReadTokens: 40, ReasoningTokens: 3, Model: "gemini-test-pro"}
+
+	raw, err := os.ReadFile("testdata/acp-yolo.jsonl")
+	must(t, err)
+	result := `{"stopReason": "end_turn"}`
+	withUsage := strings.Replace(string(raw), result, `{"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 40, "totalTokens": 110}, `+
+		`"_meta": {"quota": {"model_usage": [{"model": "gemini-test-pro", "token_count": {}}, {"model": "auto", "token_count": {}}]}}}`, 1)
+	// A one-turn run, so one result: its usage is the turn's two calls.
+	for _, c := range []struct{ name, fixture, chat string }{
+		{"0.30.0 record", string(raw), json030},
+		{"0.73.0 record", string(raw), jsonl073},
+		{"prompt result", strings.Replace(withUsage, `"inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 40, "totalTokens": 110`,
+			`"inputTokens": 120, "outputTokens": 8, "cachedReadTokens": 40, "totalTokens": 131`, 1), other},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fix := filepath.Join(dir, "fix.jsonl")
+			must(t, os.WriteFile(fix, []byte(c.fixture), 0o600))
+			name := "a.json"
+			if strings.HasPrefix(c.chat, `{"sessionId":"`+sid+`","kind"`) {
+				name = "a.jsonl"
+			}
+			chat := filepath.Join(dir, name)
+			must(t, os.WriteFile(chat, []byte(c.chat), 0o600))
+			otherFile := filepath.Join(dir, "other.json")
+			must(t, os.WriteFile(otherFile, []byte(other), 0o600))
+			bin, _ := fakeGemini(t, fix)
+			spec := baseSpec(t)
+			spec.Env = map[string]string{"REIN_TEST_CHAT": chat, "REIN_TEST_CHAT_OTHER": otherFile}
+			s, err := testAdapter(t, bin).Start(context.Background(), spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			drain(t, s)
+			res, err := s.Wait()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Usage != want {
+				t.Errorf("usage = %+v, want %+v", res.Usage, want)
+			}
+			if m := s.(adapter.Telemeter).Telemetry().Model; m != "gemini-test-pro" {
+				t.Errorf("model = %q", m)
+			}
+		})
+	}
+}

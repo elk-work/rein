@@ -23,8 +23,13 @@ type session struct {
 	red    *secretenv.Redactor
 	signIn atomic.Bool
 	events chan adapter.Event
-	model  string // the queue's model: Gemini CLI 0.30.0 names none over ACP
+	model  string // the queue's model, until Gemini names one (usage.go)
 	stderr *stderrWatch
+	home   string // the private home, where 0.30.0 records its usage
+
+	usageMu    sync.Mutex
+	counted    map[string]bool // model calls in the record already counted
+	fromResult bool            // usage comes on the prompt result
 }
 
 // signInMarkers are Gemini CLI's words when it is not signed in and starts a
@@ -41,13 +46,15 @@ const heartbeat = 5 * time.Second
 // startACP starts Gemini CLI over ACP. Gemini speaks plain ACP, so its Profile
 // is only its spawn (docs/adapter-gemini.md, "ACP").
 func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string, args []string, h *home, key string) (adapter.Session, error) {
-	s := &session{red: secretenv.NewRedactor(keyValues(key)), events: make(chan adapter.Event), model: spec.Model}
+	s := &session{red: secretenv.NewRedactor(keyValues(key)), events: make(chan adapter.Event), model: spec.Model,
+		home: h.dir, counted: map[string]bool{}}
 	stderr := &stderrWatch{limit: 64 << 10, markers: signInMarkers, fold: true}
 	s.stderr = stderr
 	var waitProc func() error
 	// Plan mode is Gemini's own policy, with no sandbox behind it: a
 	// one-turn read_only run answers its asks "no".
 	p := acp.Profile{Kind: Kind, Heartbeat: heartbeat, DenyReadOnlyAsks: true,
+		OnPromptResult: s.onPromptResult, OnFinish: s.onFinish,
 		Start: func(context.Context, adapter.RunSpec) (*acp.Process, error) {
 			cmd := exec.Command(bin, args...)
 			cmd.Dir = spec.WorktreeDir

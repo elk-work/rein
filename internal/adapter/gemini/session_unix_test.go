@@ -46,6 +46,11 @@ rec="` + rec + `"
 if [ "$1" = "--version" ]; then echo "` + version + `"; exit 0; fi
 printf '%s\n' "$@" > "$rec/argv"
 cp -R "$GEMINI_CLI_HOME/.gemini/policies" "$rec/policies" 2>/dev/null
+if [ -n "$REIN_TEST_CHAT" ]; then
+  mkdir -p "$GEMINI_CLI_HOME/.gemini/tmp/wt/chats"
+  cp "$REIN_TEST_CHAT" "$GEMINI_CLI_HOME/.gemini/tmp/wt/chats/session-$(basename "$REIN_TEST_CHAT")"
+  [ -n "$REIN_TEST_CHAT_OTHER" ] && cp "$REIN_TEST_CHAT_OTHER" "$GEMINI_CLI_HOME/.gemini/tmp/wt/chats/session-other.json"
+fi
 printf '%s' "$GEMINI_CLI_HOME" > "$rec/home"
 s="$GEMINI_CLI_HOME/.gemini/settings.json"
 cp "$s" "$rec/settings.json" 2>/dev/null
