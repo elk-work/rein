@@ -166,8 +166,20 @@ func newPeer(t *testing.T, script []opStep) (*peer, *process) {
 	return p, proc
 }
 
+// run plays the script, closes stdout, then reads stdin until the client
+// closes it, as a real agent does: a client write never blocks on a peer
+// that has stopped reading.
 func (p *peer) run() {
-	defer func() { _ = p.toClient.Close() }()
+	p.play()
+	_ = p.toClient.Close()
+	for {
+		if _, ok := p.read(); !ok {
+			return
+		}
+	}
+}
+
+func (p *peer) play() {
 	for _, op := range p.script {
 		if op.after != "" {
 			if _, ok := p.awaitClientMethod(op.after); !ok {

@@ -14,6 +14,16 @@ import (
 	"github.com/elk-work/rein/internal/adapter/sandbox"
 )
 
+// policyWorktree is a real folder, so symlinks and case resolve as on disk.
+func policyWorktree(t *testing.T) string {
+	t.Helper()
+	wt, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wt
+}
+
 // Claude Code starts inside the profile, which keeps the person's own
 // settings out of its reach.
 func TestClaudeStartsInTheSandbox(t *testing.T) {

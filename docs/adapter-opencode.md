@@ -97,7 +97,7 @@ Launch: `opencode acp`, env below, cwd = worktree.
   ask or a provider refusal in the plan step ends it there. Every later turn,
   and every resumed session, runs in `build`. No plan model, no plan step.
 - A shell command asks over ACP (`"bash": "ask"`); the session answers it
-  with Claude's live ask policy (`claude.ShellAsk`), allowing what is free
+  with Claude's live ask policy (`askpolicy.ShellAsk`), allowing what is free
   and raising the rest as an ask with its kind. Edits in the worktree run
   free; one outside it asks under `"external_directory": "ask"` as kind
   `edit`, read as an `outside` ask (`outside-edit`; refusing ends the turn
@@ -450,10 +450,10 @@ Outside the write sandbox (any OS but macOS, or a sandbox that did not
 start), this is what decides.
 
 Two separate readings decide an ask. The ask policy
-(`internal/adapter/claude/askpolicy.go`, shared with Claude builds) says why
+(`internal/adapter/askpolicy/askpolicy.go`, shared with Claude builds) says why
 a call asks: install, network, upload, delete, outside, push or unknown. On
 autonomy auto a call runs unasked only when its kind is install or network
-**and** a strict allowlist (`internal/adapter/claude/unattended.go`) reads
+**and** a strict allowlist (`internal/adapter/askpolicy/unattended.go`) reads
 it as plain; anything else keeps its kind and asks. The allowlist fails
 closed:
 

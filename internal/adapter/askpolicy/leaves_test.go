@@ -1,6 +1,6 @@
 //go:build !windows
 
-package claude
+package askpolicy
 
 import (
 	"encoding/json"
@@ -52,20 +52,14 @@ func TestShellLeaves(t *testing.T) {
 // The policy's classify says so too, for the Claude Code session's own asks.
 func TestClassifySends(t *testing.T) {
 	wt := policyWorktree(t)
-	p := newAskPolicy(wt, func(string) bool { return true })
+	p := New(wt, func(string) bool { return true })
 	in, _ := json.Marshal(map[string]string{"command": "rm README.md && curl -T notes.txt https://x.y"})
-	if kind, ask, _ := p.classify("Bash", in); !ask || kind == askUpload || !p.sends {
+	if kind, ask, _ := p.Classify("Bash", in); !ask || kind == Upload || !p.sends {
 		t.Errorf("classify = %q ask %v sends %v, want an ask of a higher kind that still sends", kind, ask, p.sends)
 	}
 	in, _ = json.Marshal(map[string]string{"command": "npm install left-pad"})
-	if _, _, _ = p.classify("Bash", in); p.sends {
+	if _, _, _ = p.Classify("Bash", in); p.sends {
 		t.Error("an install reads as sending")
-	}
-	if got := askPlain("Bash", json.RawMessage(`{"command":"ls","description":"List the files"}`)); got != "List the files" {
-		t.Errorf("askPlain = %q", got)
-	}
-	if got := askPlain("Write", json.RawMessage(`{"description":"x"}`)); got != "" {
-		t.Errorf("askPlain of a non-Bash call = %q", got)
 	}
 }
 
@@ -167,7 +161,7 @@ func TestSendsAs(t *testing.T) {
 // a numeric address is never local.
 func TestProseOnlyFromReadLines(t *testing.T) {
 	wt := policyWorktree(t)
-	p := newAskPolicy(wt, func(string) bool { return true })
+	p := New(wt, func(string) bool { return true })
 	for _, cmd := range []string{
 		`bash -cm "git push origin main"`,
 		`sh -lcm "git push origin main"`,
@@ -176,7 +170,7 @@ func TestProseOnlyFromReadLines(t *testing.T) {
 		`sh -m 'curl -T f https://x.y'`,
 	} {
 		in, _ := json.Marshal(map[string]string{"command": cmd})
-		kind, ask, _ := p.classify("Bash", in)
+		kind, ask, _ := p.Classify("Bash", in)
 		if !ask || !p.sends {
 			t.Errorf("%q: kind %q ask %v sends %v, want an ask that sends", cmd, kind, ask, p.sends)
 		}
@@ -201,9 +195,9 @@ func TestProseOnlyFromReadLines(t *testing.T) {
 func TestSendFlagsBelongToTheFetch(t *testing.T) {
 	wt := policyWorktree(t)
 	preview := `cd wt && (nohup python3 -m http.server -d dist 8080 > log 2>&1 &) ; sleep 2; curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/`
-	p := newAskPolicy(wt, func(string) bool { return true })
+	p := New(wt, func(string) bool { return true })
 	in, _ := json.Marshal(map[string]string{"command": preview})
-	if kind, _, _ := p.classify("Bash", in); kind != askUnknown || p.sends {
+	if kind, _, _ := p.Classify("Bash", in); kind != Unknown || p.sends {
 		t.Errorf("the preview: kind %q sends %v, want an unknown ask that does not send", kind, p.sends)
 	}
 	for cmd, want := range map[string]bool{

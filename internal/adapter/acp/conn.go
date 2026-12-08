@@ -251,3 +251,11 @@ func marshalParams(params any) (json.RawMessage, error) {
 	}
 	return raw, nil
 }
+
+// Closed reports whether the read loop has ended: the connection is gone,
+// whatever error code a failed call carried.
+func (c *Conn) Closed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}

@@ -224,24 +224,6 @@ func TestSandboxFailedReadsTheWarning(t *testing.T) {
 	}
 }
 
-func TestPickOption(t *testing.T) {
-	opts := []permissionOption{
-		{OptionID: "r", Kind: optRejectOnce},
-		{OptionID: "a", Kind: optAllowOnce},
-	}
-	got, ok := pickOption(opts, optAllowOnce, optAllowAlways)
-	if !ok || got.OptionID != "a" {
-		t.Errorf("pickOption allow = %+v/%v", got, ok)
-	}
-	got, ok = pickOption(opts, optRejectOnce, optRejectAlways)
-	if !ok || got.OptionID != "r" {
-		t.Errorf("pickOption reject = %+v/%v", got, ok)
-	}
-	if _, ok := pickOption(nil, optAllowOnce); ok {
-		t.Error("an empty option list produced a choice")
-	}
-}
-
 func TestMergeEnvOverrides(t *testing.T) {
 	got := mergeEnv([]string{"A=1", "B=2"}, map[string]string{"B": "3", "C": "4"})
 	seen := map[string]string{}

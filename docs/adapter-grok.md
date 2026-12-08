@@ -402,7 +402,18 @@ buffer that becomes this turn's summary. The adapter mutes the translator for
 the duration of the call and emits one progress event saying how much it
 skipped.
 
-## `Send` is refused
+## `Send` is refused, and live builds are off
+
+Since 2026-12-08 Grok runs on the shared ACP session (`internal/adapter/acp`),
+which has a live path (`RunSpec.Live`): one process across turns, each turn
+ending with a turn end, a message sent mid-turn queued as the next turn, and
+Stop as `session/cancel`. Grok does not offer it: `LiveSessions` is false. A
+build runs in full mode, and full maps to `yoloMode`, the only mode Grok has
+for not asking, so a live build would never ask, not even before a `git push`
+with the person's credentials, which must always ask. Turning live builds on
+needs a probe of the real agent showing that asks arrive without `yoloMode`.
+What follows is the one-turn run, which is unchanged.
+
 
 ACP has no mid-turn steer. A second `session/prompt` is *queued* as another
 turn — Grok says so on `_x.ai/queue/changed` — which is a different thing from

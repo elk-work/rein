@@ -1,9 +1,11 @@
 package grok
 
-import "encoding/json"
+import "github.com/elk-work/rein/internal/adapter/acp"
 
-// The subset of the Agent Client Protocol this adapter speaks, plus the x.ai
-// extensions Grok Build adds on top of it.
+// Where Grok Build departs from the Agent Client Protocol: the x.ai
+// extensions it adds, and the `_meta` it reads and writes. acp.Session speaks
+// the protocol itself; these are the shapes Grok's Profile hooks read
+// (session.go).
 //
 // Hand-written rather than generated: Grok ships no schema generator the way
 // Codex does (`codex app-server generate-json-schema`). What these types are
@@ -18,62 +20,33 @@ import "encoding/json"
 
 const (
 	// protocolVersion is what this client asks for and what Grok agreed to.
-	protocolVersion = 1
+	protocolVersion = acp.ProtocolVersion
 
-	// Client → agent.
-	methodInitialize    = "initialize"
-	methodSessionNew    = "session/new"
-	methodSessionLoad   = "session/load"
-	methodSessionPrompt = "session/prompt"
-	methodSessionCancel = "session/cancel"
+	// Client to agent: what the replay tests read the client's calls by.
+	methodInitialize  = "initialize"
+	methodSessionNew  = "session/new"
+	methodSessionLoad = "session/load"
 
-	// Agent → client notification.
+	// Agent to client notification.
 	notifySessionUpdate = "session/update"
-
-	// Agent → client request.
-	reqRequestPermission = "session/request_permission"
 
 	// x.ai extensions. Everything under this prefix is Grok's own and is not
 	// part of ACP; the ones named here are the ones this adapter reads.
 	notifyXSessionNotification = "_x.ai/session_notification"
 	notifyXSessionsChanged     = "_x.ai/sessions/changed"
 	notifyXPromptComplete      = "_x.ai/session/prompt_complete"
-	notifyXMCPServerStatus     = "_x.ai/mcp/server_status"
 )
 
-// sessionUpdate discriminator values — the `sessionUpdate` member of a
-// `session/update` notification. The first five are ACP's, documented in
-// `15-agent-mode.md`; the rest arrive on `_x.ai/session_notification` and were
-// read off the wire.
+// sessionUpdate discriminator values Grok adds to ACP's, read off the wire.
+// They arrive on `session/update` and on `_x.ai/session_notification`; ACP's
+// own are acp.Session's.
 const (
-	updAgentMessageChunk = "agent_message_chunk"
-	updAgentThoughtChunk = "agent_thought_chunk"
-	updUserMessageChunk  = "user_message_chunk"
-	updToolCall          = "tool_call"
-	updToolCallUpdate    = "tool_call_update"
-	updPlan              = "plan"
-	updAvailableCommands = "available_commands_update"
-	updCurrentMode       = "current_mode_update"
-	updSessionInfo       = "session_info_update"
-
-	// x.ai, observed.
 	updResponseCompleted = "response_completed"
 	updTurnCompleted     = "turn_completed"
 	updPendingInteract   = "pending_interaction"
 	updInteractResolved  = "interaction_resolved"
 	updLastTurnSummary   = "last_turn_summary"
-	updHookExecution     = "hook_execution"
 	updModelChanged      = "model_changed"
-	updSessionSummary    = "session_summary_generated"
-)
-
-// ACP stop reasons, returned by `session/prompt`.
-const (
-	stopEndTurn         = "end_turn"
-	stopCancelled       = "cancelled"
-	stopMaxTokens       = "max_tokens"
-	stopMaxTurnRequests = "max_turn_requests"
-	stopRefusal         = "refusal"
 )
 
 type clientCapabilities struct {
@@ -114,7 +87,7 @@ type initializeMeta struct {
 	DefaultAuthMethodID string `json:"defaultAuthMethodId"`
 }
 
-// sessionNewParams starts a session. `mcpServers` is ACP's; `_meta` is Grok's,
+// sessionNewParams is what session/new carries. `mcpServers` is ACP's; `_meta` is Grok's,
 // documented in `~/.grok/docs/user-guide/15-agent-mode.md` under "Session
 // `_meta` options".
 type sessionNewParams struct {
@@ -136,41 +109,6 @@ type sessionNewMeta struct {
 	YoloMode bool   `json:"yoloMode,omitempty"`
 	AutoMode bool   `json:"autoMode,omitempty"`
 	Rules    string `json:"rules,omitempty"`
-}
-
-type sessionNewResponse struct {
-	SessionID string     `json:"sessionId"`
-	Models    modelState `json:"models"`
-}
-
-type modelState struct {
-	CurrentModelID string `json:"currentModelId"`
-}
-
-// sessionLoadParams resumes a session by id — ACP's `session/load`, available
-// because `initialize` reported `loadSession: true`.
-//
-// **It replays the whole prior conversation as `session/update` notifications
-// before it returns.** That is the protocol working as designed and it is a
-// trap for a translator: replayed history is not news, and emitting it as
-// fresh text would double-report every message the run loop already saw.
-// See [session.loadSession].
-type sessionLoadParams struct {
-	SessionID  string `json:"sessionId"`
-	Cwd        string `json:"cwd"`
-	MCPServers []any  `json:"mcpServers"`
-}
-
-type contentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
-}
-
-func textPrompt(s string) []contentBlock { return []contentBlock{{Type: "text", Text: s}} }
-
-type sessionPromptParams struct {
-	SessionID string         `json:"sessionId"`
-	Prompt    []contentBlock `json:"prompt"`
 }
 
 // sessionPromptResponse ends the turn. `stopReason` is ACP's; `_meta` is
@@ -200,10 +138,6 @@ type turnUsage struct {
 	ModelCalls        int64 `json:"modelCalls"`
 }
 
-type sessionCancelParams struct {
-	SessionID string `json:"sessionId"`
-}
-
 // sessionUpdateNotification is the stream. `update` is a union discriminated
 // by `sessionUpdate`; like the Codex adapter's item type this is one permissive
 // superset struct, because the variants share a discriminator and Rein reads a
@@ -216,19 +150,8 @@ type sessionUpdateNotification struct {
 type updatePayload struct {
 	SessionUpdate string `json:"sessionUpdate"`
 
-	// agent_message_chunk, agent_thought_chunk, user_message_chunk
-	Content *contentBlock `json:"content"`
-
-	// tool_call, tool_call_update — and session_info_update, which reuses
-	// `title` for the session's generated name.
-	ToolCallID string          `json:"toolCallId"`
-	Title      string          `json:"title"`
-	Kind       string          `json:"kind"`
-	Status     string          `json:"status"`
-	RawInput   json.RawMessage `json:"rawInput"`
-
-	// plan
-	Entries json.RawMessage `json:"entries"`
+	// x.ai: pending_interaction
+	Kind string `json:"kind"`
 
 	// x.ai: response_completed
 	Usage *responseUsage `json:"usage"`
@@ -238,12 +161,6 @@ type updatePayload struct {
 
 	// x.ai: last_turn_summary
 	Summary string `json:"summary"`
-
-	// x.ai: session_summary_generated
-	SessionSummary string `json:"session_summary"`
-
-	// x.ai: pending_interaction / interaction_resolved
-	ToolCallIDSnake string `json:"tool_call_id"`
 
 	// x.ai: model_changed
 	ModelID string `json:"model_id"`
@@ -274,66 +191,4 @@ type sessionsChangedNotification struct {
 		Activity  string `json:"activity"`
 		Title     string `json:"title"`
 	} `json:"upserted"`
-}
-
-// requestPermissionParams is ACP's approval request.
-//
-// **Unverified against the running agent.** In four probes on 2026-08-29 Grok
-// never sent one: every permission gate resolved inside the agent, announced
-// as a `pending_interaction` notification and closed by an
-// `interaction_resolved` a few milliseconds later with no client round trip.
-// The handler below is written to the ACP specification and the manifest
-// declares `approvals: partial` in consequence. See docs/adapter-grok.md.
-type requestPermissionParams struct {
-	SessionID string              `json:"sessionId"`
-	ToolCall  *permissionToolCall `json:"toolCall"`
-	Options   []permissionOption  `json:"options"`
-}
-
-type permissionToolCall struct {
-	ToolCallID string          `json:"toolCallId"`
-	Title      string          `json:"title"`
-	Kind       string          `json:"kind"`
-	RawInput   json.RawMessage `json:"rawInput"`
-}
-
-// permissionOption is one button the agent is offering. `kind` is ACP's
-// vocabulary: allow_once, allow_always, reject_once, reject_always.
-type permissionOption struct {
-	OptionID string `json:"optionId"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-}
-
-const (
-	optAllowOnce    = "allow_once"
-	optAllowAlways  = "allow_always"
-	optRejectOnce   = "reject_once"
-	optRejectAlways = "reject_always"
-)
-
-type permissionOutcome struct {
-	Outcome  string `json:"outcome"`
-	OptionID string `json:"optionId,omitempty"`
-}
-
-type requestPermissionResponse struct {
-	Outcome permissionOutcome `json:"outcome"`
-}
-
-const (
-	outcomeSelected  = "selected"
-	outcomeCancelled = "cancelled"
-)
-
-// pick chooses the option matching one of kinds, in the order given.
-func pickOption(options []permissionOption, kinds ...string) (permissionOption, bool) {
-	for _, want := range kinds {
-		for _, o := range options {
-			if o.Kind == want {
-				return o, true
-			}
-		}
-	}
-	return permissionOption{}, false
 }
