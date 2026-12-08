@@ -278,3 +278,44 @@ func TestAOneTurnReadOnlyRunDeniesWhatItIsAsked(t *testing.T) {
 		t.Errorf("the ask was not denied:\n%s", stdin)
 	}
 }
+
+// A live turn the provider refuses ends with its words and says what kind
+// of refusal it was, so the build shows it and never "Done for now" (fix
+// round 1, Important 5): a refused key is Refused, a rate limit is
+// RateLimited (never a missing key), anything else Failed. The session lives.
+func TestALiveTurnTheProviderRefusesSaysWhy(t *testing.T) {
+	raw, err := os.ReadFile("testdata/acp-badkey.jsonl")
+	must(t, err)
+	badkey := `{"code": 400, "message": "API key not valid. Please pass a valid API key."}`
+	if !strings.Contains(string(raw), badkey) {
+		t.Fatal("the recording changed")
+	}
+	for _, c := range []struct {
+		name, err, text string
+		want            adapter.TurnEnd
+	}{
+		{"bad key", badkey, "API key not valid", adapter.TurnEnd{Refused: true}},
+		{"rate limit", `{"code": 429, "message": "Rate limit exceeded. Try again later."}`, "Rate limit", adapter.TurnEnd{RateLimited: true}},
+		{"server", `{"code": 500, "message": "Internal error"}`, "Internal error", adapter.TurnEnd{Failed: true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fix := filepath.Join(t.TempDir(), "err.jsonl")
+			must(t, os.WriteFile(fix, []byte(strings.Replace(string(raw), badkey, c.err, 1)), 0o600))
+			bin, _ := fakeGemini(t, fix)
+			spec := baseSpec(t)
+			spec.Live = true
+			s, err := testAdapter(t, bin).Start(context.Background(), spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Interrupt(context.Background()); drain(t, s) })
+			te := next(t, s, adapter.EventTurnEnd).TurnEnd
+			if !strings.Contains(te.Text, c.text) {
+				t.Errorf("text %q, want %q", te.Text, c.text)
+			}
+			if te.Refused != c.want.Refused || te.RateLimited != c.want.RateLimited || te.Failed != c.want.Failed {
+				t.Errorf("turn end %+v, want %+v", *te, c.want)
+			}
+		})
+	}
+}

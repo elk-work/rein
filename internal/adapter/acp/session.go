@@ -394,12 +394,15 @@ func (s *Session) liveTurn(text string) {
 		te := adapter.TurnEnd{}
 		switch {
 		case err != nil:
-			// The agent refused the prompt, whatever its code; the session
-			// survives it, and the person reads the agent's own words.
-			te.Text = err.Error()
+			// The agent refused the prompt; the session survives it, and the
+			// person reads the agent's own words and what kind of refusal
+			// it was.
+			te.Text, te.Failed = err.Error(), true
 			var rpcErr *RPCError
 			if errors.As(err, &rpcErr) {
 				te.Text = rpcErr.Message
+				te.RateLimited, te.Refused = refusal(rpcErr)
+				te.Failed = !te.RateLimited && !te.Refused
 			}
 		case !skipped:
 			if _, ferr := s.stopStatus(s.endTurn(res)); ferr != nil && !s.isStopping() {
@@ -999,6 +1002,21 @@ func (s *Session) finish(status adapter.ResultStatus, ferr error) {
 			}
 		}()
 	})
+}
+
+// refusal reads a prompt's error: a rate or quota limit (429, or words that
+// say so), or the provider refusing the key or the account (401, 402, 403,
+// or words naming the key). Neither is any other failure.
+func refusal(e *RPCError) (limited, refused bool) {
+	msg := strings.ToLower(e.Message)
+	switch {
+	case e.Code == 429 || strings.Contains(msg, "rate limit") || strings.Contains(msg, "quota") ||
+		strings.Contains(msg, "resource_exhausted"):
+		return true, false
+	case e.Code == 401 || e.Code == 402 || e.Code == 403 || strings.Contains(msg, "api key"):
+		return false, true
+	}
+	return false, false
 }
 
 func orString(s, fallback string) string {

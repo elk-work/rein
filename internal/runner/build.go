@@ -1472,9 +1472,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				if te.Stopped {
 					body = "Stopped"
 				}
-				if te.Refused {
+				if te.Refused || te.RateLimited || te.Failed {
 					// The provider refused the turn (out of credit, a key
-					// revoked): Needs you, in its own words.
+					// revoked, its rate) or it failed: Needs you, in its own
+					// words.
 					body = orDefault(clip(qr.redactString(te.Text), 500), "The model provider refused this turn.")
 				}
 				if !te.LimitUntil.IsZero() {
@@ -1507,6 +1508,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				if te.Refused {
 					trouble("no_key", time.Time{})
+				}
+				if te.RateLimited {
+					trouble("limit", time.Time{}) // no reset time was given
 				}
 				endTurn()
 				if upgrading {

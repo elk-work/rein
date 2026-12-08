@@ -587,6 +587,49 @@ func TestLimitTurnSetsTroubleNotCrash(t *testing.T) {
 	})
 }
 
+// A turn the provider refused for its rate shows the provider's words and
+// sets the limit trouble with no reset time, never no_key; a turn that failed
+// otherwise shows its words and sets no trouble (fix round 1, Important 5).
+func TestARateLimitedOrFailedTurnShowsItsWords(t *testing.T) {
+	for _, c := range []struct {
+		te      adapter.TurnEnd
+		trouble string
+	}{
+		{adapter.TurnEnd{Text: "Rate limit exceeded. Try again later.", RateLimited: true}, "limit"},
+		{adapter.TurnEnd{Text: "Internal error", Failed: true}, ""},
+	} {
+		t.Run(c.te.Text, func(t *testing.T) { rateLimitedOrFailed(t, c.te, c.trouble) })
+	}
+}
+
+func rateLimitedOrFailed(t *testing.T, te adapter.TurnEnd, trouble string) {
+	{
+		h := newHarness(t)
+		h.buildElk(nil)
+		h.agent.Turn = func(string) []adapter.Event {
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &te}}
+		}
+		h.startLoop(runner.Options{})
+		waitFor(t, "the turn end", func() bool { return len(h.reports("turn_end")) == 1 })
+		if got := h.reports("turn_end"); got[0] != te.Text {
+			t.Errorf("turn end = %q, want the provider's words %q", got[0], te.Text)
+		}
+		time.Sleep(50 * time.Millisecond)
+		var troubles []string
+		for _, call := range h.elk.CallsTo("update_build") {
+			if v, ok := call.Args["trouble"]; ok && v != nil {
+				troubles = append(troubles, call.Arg("trouble"))
+				if call.Arg("trouble_until") != "" {
+					t.Errorf("%q: a reset time nobody gave: %q", te.Text, call.Arg("trouble_until"))
+				}
+			}
+		}
+		if trouble == "" && len(troubles) > 0 || trouble != "" && (len(troubles) != 1 || troubles[0] != trouble) {
+			t.Errorf("%q: troubles %v, want %q", te.Text, troubles, trouble)
+		}
+	}
+}
+
 func TestCrashAfterFailedResumeSetsCrashed(t *testing.T) {
 	h := newHarness(t)
 	h.buildElk(nil)

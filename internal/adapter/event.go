@@ -150,6 +150,12 @@ type TurnEnd struct {
 	// Refused is a turn the model provider refused (out of credit, a key
 	// revoked); Text is the provider's own words.
 	Refused bool `json:"refused,omitempty"`
+	// RateLimited is a turn the provider refused for its rate or quota,
+	// saying no reset time; Text is its own words.
+	RateLimited bool `json:"rate_limited,omitempty"`
+	// Failed is a turn that ended on any other error the agent reported;
+	// Text is its words. The session lives on.
+	Failed bool `json:"failed,omitempty"`
 	// Goal is the session's goal as the turn ended: "" when none was set
 	// (or it was cleared), "met", or "open" (still set: the turn was
 	// stopped, or ended for another reason).
