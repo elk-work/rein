@@ -117,15 +117,61 @@ list` under a run's environment shows its server enabled; without the switch,
 The user-scope `elk-agent` server is deliberately not loaded (above); the run
 reaches Elk through Rein, which reports for it.
 
+## ACP (`--experimental-acp`, Task B6)
+
+Gemini CLI runs over ACP on Rein's shared session layer (`internal/adapter/acp`),
+one turn or live, and the one-shot `--output-format stream-json` path is gone.
+
+Probed 2026-12-08 on the Gemini CLI installed on the probing Mac, **0.30.0**
+(Homebrew, darwin/arm64), against a local stand-in for the Gemini API
+(`GOOGLE_GEMINI_BASE_URL`) with a fake key: the Mac's own Gemini CLI is on a
+Google sign-in, which Rein never drives. Recordings, paths scrubbed, are in
+`internal/adapter/gemini/testdata/acp-*.jsonl`.
+
+- **Flag:** `gemini --experimental-acp`. 0.30.0 has no `--skip-trust` (it exits
+  "Unknown arguments: skip-trust"), so the ACP command line does not pass it;
+  `GEMINI_CLI_TRUST_WORKSPACE` (home.go) still does.
+- **Auth:** `initialize` lists `oauth-personal`, `gemini-api-key` and
+  `vertex-ai`. No `authenticate` call is needed: `session/new` runs on the
+  private home's `security.auth.selectedType` (`gemini-api-key` in the probe).
+- **Methods:** `initialize` (protocol 1, `loadSession: true`, prompt image,
+  audio, embedded context), `session/new`, `session/prompt`, `session/load`,
+  `session/cancel`; the agent sends `session/update` (`agent_message_chunk`,
+  `tool_call`, `tool_call_update`, `user_message_chunk`) and
+  `session/request_permission`.
+- **Usage:** the `session/prompt` result is only `{"stopReason":"end_turn"}`
+  in 0.30.0: no token counts, so an ACP run reports no usage. The stream-json
+  path's per-model stats are lost with it.
+- **A refused key:** the `session/prompt` call fails with Google's words
+  (`{"code":400,"message":"API key not valid. ..."}`), and the run fails on it.
+
 ## Permissions
 
-Headless Gemini CLI cannot ask, so `approvals` is `no` and only two modes are
-served:
-
-| Rein | Gemini CLI | measured |
+| Rein | Gemini CLI | measured over ACP |
 |---|---|---|
-| `read_only` | `--approval-mode plan` | `write_file` into the worktree refused |
-| `full` | `--approval-mode yolo` | `write_file` and `run_shell_command` ran |
+| `read_only` | `--approval-mode plan`, with `experimental.plan` set in the private home (0.30.0 refuses plan mode without it) | `write_file` "denied by policy"; no ask reached Rein; no file |
+| `full` (one turn) | `--approval-mode yolo` | `write_file` ran; no ask |
+| `ask`, and **every live build** | `--approval-mode default` | `session/request_permission` arrived for `write_file` (kind `edit`, with its location) and for `git push origin HEAD` (kind `execute`); each ran only after Rein answered `proceed_once` |
+
+`accept_edits` (`auto_edit`) was not probed and is refused.
+
+**Live builds: on.** The asks arrive in the mode a live build runs in, so a
+push or an upload asks the person. A live build never runs with `yolo`,
+whatever its permission mode. Gemini's shell asks carry no `rawInput`, only a
+title (`git push origin HEAD [current working directory …] (push)`), so the
+ask policy cannot read the command and every shell call asks the person as
+`unknown`; that over-asks, and never under-asks. Edits ask as `unknown` too.
+Rein answers asks once only (`proceed_once`), never "Allow All Edits".
+
+**Resume: still no.** `session/load` works, but 0.30.0 replays the history
+*after* it answers (`streamHistory` is not awaited): the recording
+(`acp-resume.jsonl`) shows one replayed update before the reply and the rest
+arriving inside the next prompt, where they would read as the new turn's
+answer. Each run's home is also removed at its end. So a resume is refused, as
+before.
+
+**MCP:** servers go in the private home's settings, as before, and not in
+`session/new`, so each server is offered once.
 
 ## The person's own folders (`ark:rein#162`)
 
@@ -167,14 +213,6 @@ Windows `dir C:\Users\me\Documents`, `%USERPROFILE%\documents` and
 `$env:USERPROFILE\Documents` were denied; `ls /Users/me/Documents2`,
 `go test ./...` and an MCP call mentioning `~/Documents` were allowed. No
 model turn was run.
-
-## Events
-
-`--output-format stream-json`: `init` (session id, model), `message`
-(assistant text deltas), `tool_use`, `tool_result` (a failed one is reported
-as progress), `result` (status and per-model token stats; usage is reported
-per model, prompt tokens split into fresh and cached). Fixtures are in
-`internal/adapter/gemini/testdata`.
 
 ## The probe
 

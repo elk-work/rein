@@ -1,0 +1,6 @@
+{"dir": "out", "frame": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}}}
+{"dir": "in", "frame": {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "authMethods": [{"id": "oauth-personal", "name": "Log in with Google", "description": null}, {"id": "gemini-api-key", "name": "Use Gemini API key", "description": "Requires setting the `GEMINI_API_KEY` environment variable"}, {"id": "vertex-ai", "name": "Vertex AI", "description": null}], "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true, "audio": true, "embeddedContext": true}, "mcpCapabilities": {"http": true, "sse": true}}}}}
+{"dir": "out", "frame": {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/work/probe/wt", "mcpServers": []}}}
+{"dir": "in", "frame": {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "73b65387-09ef-4504-a307-826d616cd80b"}}}
+{"dir": "out", "frame": {"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "73b65387-09ef-4504-a307-826d616cd80b", "prompt": [{"type": "text", "text": "SHELL push it"}]}}}
+{"dir": "in", "frame": {"jsonrpc": "2.0", "id": 3, "error": {"code": 400, "message": "API key not valid. Please pass a valid API key."}}}
