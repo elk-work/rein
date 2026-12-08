@@ -737,10 +737,11 @@ func (s *Session) ID() string {
 // Events implements [adapter.Session].
 func (s *Session) Events() <-chan adapter.Event { return s.events }
 
-// Interrupt implements [adapter.Session]: session/cancel, ACP's own
-// interrupt, whose answer is the running prompt returning cancelled; the
-// session then ends. A live session also closes the agent's stdin, which
-// ends it between turns too. Killing the process is the backstop.
+// Interrupt implements [adapter.Session]. A one-turn session sends
+// session/cancel, ACP's own interrupt, whose answer is the prompt returning
+// cancelled. A live session closes the agent's stdin, which ends an ACP agent
+// turn and all; it sends no cancel first, which would block on an agent that
+// has stopped reading. Killing the process is the backstop for both.
 func (s *Session) Interrupt(ctx context.Context) error {
 	select {
 	case <-s.done:
@@ -750,12 +751,12 @@ func (s *Session) Interrupt(ctx context.Context) error {
 	s.mu.Lock()
 	s.interrupted = true
 	s.mu.Unlock()
-	s.cancelAsks()
-	err := s.conn.Notify("session/cancel", map[string]any{"sessionId": s.ID()})
+	var err error
 	if s.spec.Live {
-		// Closing stdin ends it whether the cancel reached it or not.
 		_ = s.conn.Close()
-		err = nil
+	} else {
+		s.cancelAsks()
+		err = s.conn.Notify("session/cancel", map[string]any{"sessionId": s.ID()})
 	}
 	go func() {
 		select {
