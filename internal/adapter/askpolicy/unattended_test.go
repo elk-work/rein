@@ -1,6 +1,6 @@
 //go:build !windows
 
-package claude
+package askpolicy
 
 import (
 	"encoding/json"
@@ -56,7 +56,7 @@ func TestHostileCommands(t *testing.T) {
 			continue
 		}
 		n++
-		p := newAskPolicy(wt, atBase)
+		p := New(wt, atBase)
 		for i, c := range strings.Split(line, "|||") {
 			c = strings.TrimSpace(c)
 			if p.unattendedCommand(p.cwd, c) {
@@ -69,7 +69,7 @@ func TestHostileCommands(t *testing.T) {
 					t.Errorf("%q runs free (in %q)", c, line)
 				}
 			} else {
-				p.allowed(after)
+				p.Allowed(after)
 			}
 		}
 	}
@@ -89,7 +89,7 @@ func TestUnattendedAllowlist(t *testing.T) {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
-	p := newAskPolicy(wt, func(string) bool { return false })
+	p := New(wt, func(string) bool { return false })
 	for _, c := range []struct {
 		cmd  string
 		want bool
@@ -157,7 +157,7 @@ func TestShellAskOutsideDirectory(t *testing.T) {
 // Claude's WebFetch and WebSearch are read-only GETs: unattended on auto,
 // a fetch only with a plain http(s) URL.
 func TestWebToolsUnattended(t *testing.T) {
-	p := newAskPolicy(policyWorktree(t), func(string) bool { return false })
+	p := New(policyWorktree(t), func(string) bool { return false })
 	for _, c := range []struct {
 		tool, input string
 		want        bool
@@ -175,7 +175,7 @@ func TestWebToolsUnattended(t *testing.T) {
 		{"WebSearch", `{"query":"x"}`, true},
 		{"mcp__x__fetch", `{"url":"https://example.com"}`, false},
 	} {
-		if got := p.unattended(c.tool, json.RawMessage(c.input)); got != c.want {
+		if got := p.Unattended(c.tool, json.RawMessage(c.input)); got != c.want {
 			t.Errorf("unattended(%s %s) = %v, want %v", c.tool, c.input, got, c.want)
 		}
 		if kind, _ := classify(c.tool, json.RawMessage(c.input), p.worktree, p.atBase); c.want && kind != "network" {
@@ -235,18 +235,18 @@ func TestReviewCommands(t *testing.T) {
 			continue
 		}
 		n++
-		p := newAskPolicy(wt, atBase)
+		p := New(wt, atBase)
 		for _, c := range strings.Split(line, "|||") {
 			c = rep.Replace(strings.TrimSpace(c))
 			in, _ := json.Marshal(map[string]string{"command": c})
-			un := p.unattended("Bash", in)
-			kind, ask, after := p.classify("Bash", in)
+			un := p.Unattended("Bash", in)
+			kind, ask, after := p.Classify("Bash", in)
 			auto := ask && un && (kind == "install" || kind == "network")
 			if auto != reviewAuto[line] {
 				t.Errorf("%q: runs unasked = %v (kind %q), want %v", line, auto, kind, reviewAuto[line])
 			}
 			if ask {
-				p.allowed(after)
+				p.Allowed(after)
 			}
 		}
 	}
@@ -298,9 +298,9 @@ func TestShellUnattendedDirectory(t *testing.T) {
 func TestZshEqualsIsOutside(t *testing.T) {
 	wt := policyWorktree(t)
 	for _, c := range []string{"cp a =brew", "echo hi > =brew", "rm =brew", "tee =brew"} {
-		p := newAskPolicy(wt, func(string) bool { return false })
+		p := New(wt, func(string) bool { return false })
 		in, _ := json.Marshal(map[string]string{"command": c})
-		if _, ask, _ := p.classify("Bash", in); !ask {
+		if _, ask, _ := p.Classify("Bash", in); !ask {
 			t.Errorf("%q runs free; want an ask", c)
 		}
 	}

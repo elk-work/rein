@@ -1,6 +1,6 @@
 //go:build !windows
 
-package claude
+package askpolicy
 
 import (
 	"encoding/json"
@@ -163,12 +163,12 @@ func TestClassifyFoldsCaseOnDarwin(t *testing.T) {
 	}
 	wt := policyWorktree(t)
 	// The session's atBase folds case on macOS (trackedAtBase).
-	p := newAskPolicy(wt, func(f string) bool { return strings.EqualFold(f, "README.md") })
-	kind, ask, _ := p.classify("Bash", json.RawMessage(bashInput("rm readme.md")))
+	p := New(wt, func(f string) bool { return strings.EqualFold(f, "README.md") })
+	kind, ask, _ := p.Classify("Bash", json.RawMessage(bashInput("rm readme.md")))
 	if !ask || kind != "delete" {
 		t.Errorf("rm readme.md = (%q, %v), want a delete ask", kind, ask)
 	}
-	kind, ask, _ = p.classify("Write", json.RawMessage(fileInput(strings.ToUpper(wt)+"/x")))
+	kind, ask, _ = p.Classify("Write", json.RawMessage(fileInput(strings.ToUpper(wt)+"/x")))
 	if ask {
 		t.Errorf("the worktree named in another case read as outside: %q", kind)
 	}
@@ -181,8 +181,8 @@ func TestClassifyFollowsTheSessionsDirectory(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(wt, "src"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	p := newAskPolicy(wt, baseFiles)
-	call := func(cmd string) (string, bool, string) { return p.classify("Bash", json.RawMessage(bashInput(cmd))) }
+	p := New(wt, baseFiles)
+	call := func(cmd string) (string, bool, string) { return p.Classify("Bash", json.RawMessage(bashInput(cmd))) }
 	if _, ask, _ := call("cd src"); ask {
 		t.Fatal("cd src asked")
 	}
@@ -201,7 +201,7 @@ func TestClassifyFollowsTheSessionsDirectory(t *testing.T) {
 	if _, ask, _ := call("rm a.txt"); ask {
 		t.Error("an unanswered cd moved the directory")
 	}
-	p.allowed(after)
+	p.Allowed(after)
 	if kind, _, _ := call("rm a.txt"); kind != "outside" {
 		t.Errorf("after an allowed cd /tmp, rm a.txt = %q, want outside", kind)
 	}
@@ -221,9 +221,9 @@ func TestClassifyCdOnlyAcrossAndAndSemicolon(t *testing.T) {
 		{"cd src && ls", true}, {"cd src; ls", true}, {"cd src | ls", false}, {"cd src & ls", false},
 		{"cd src || ls", false},
 	} {
-		p := newAskPolicy(wt, baseFiles)
-		p.classify("Bash", json.RawMessage(bashInput(c.cmd)))
-		kind, _, _ := p.classify("Bash", json.RawMessage(bashInput("rm main.go")))
+		p := New(wt, baseFiles)
+		p.Classify("Bash", json.RawMessage(bashInput(c.cmd)))
+		kind, _, _ := p.Classify("Bash", json.RawMessage(bashInput("rm main.go")))
 		if got := kind == "delete"; got != c.inSrc {
 			t.Errorf("after %q, rm main.go = %q; in src = %v, want %v", c.cmd, kind, got, c.inSrc)
 		}

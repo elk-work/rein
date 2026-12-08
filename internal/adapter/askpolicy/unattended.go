@@ -1,4 +1,4 @@
-package claude
+package askpolicy
 
 import (
 	"encoding/json"
@@ -38,9 +38,9 @@ var safeWord = regexp.MustCompile(`^[A-Za-z0-9@._:/+,%~^-][A-Za-z0-9@._:/=+,%~^-
 type tool struct {
 	subs  map[string]bool
 	bare  map[string]bool
-	value map[string]func(p *askPolicy, cwd, v string) bool
+	value map[string]func(p *Policy, cwd, v string) bool
 	// arg checks each operand: a package, a URL, a remote.
-	arg func(p *askPolicy, cwd, v string) bool
+	arg func(p *Policy, cwd, v string) bool
 	// writesCwd: with no output flag, it writes a file in its directory.
 	writesCwd bool
 }
@@ -66,24 +66,24 @@ var unattendedTools = map[string]tool{
 	"brew install": {arg: pkgName},
 	"curl": {bare: set("-s", "-S", "-L", "-f", "-I", "-sS", "-sSL", "-fsSL", "-fsS", "--silent", "--show-error",
 		"--location", "--fail", "--head", "--compressed"),
-		value: map[string]func(*askPolicy, string, string) bool{
+		value: map[string]func(*Policy, string, string) bool{
 			"--max-time": number, "-m": number, "--retry": number, "-H": header, "--header": header,
 			"-o": insideFile, "--output": insideFile},
 		arg: httpURL},
 	"wget": {bare: set("-q", "--quiet"),
-		value: map[string]func(*askPolicy, string, string) bool{"-O": insideFile, "--output-document": insideFile},
+		value: map[string]func(*Policy, string, string) bool{"-O": insideFile, "--output-document": insideFile},
 		arg:   httpURL, writesCwd: true},
 	"git fetch": gitTool, "git pull": gitTool, "git ls-remote": gitTool,
 }
 
 var pipTool = tool{bare: set("-U", "--upgrade", "-q", "--quiet"),
-	value: map[string]func(*askPolicy, string, string) bool{"-r": insideFile}, arg: pkgName}
+	value: map[string]func(*Policy, string, string) bool{"-r": insideFile}, arg: pkgName}
 
 var gitTool = tool{bare: set("--all", "--prune", "--tags", "-q"), arg: gitRef}
 
 // pkgName is a package by name: never a path, a URL, a git spec or a tap
 // (`./x`, `/x`, `github:a/b`, `user/repo`), only `@scope/name` with a slash.
-func pkgName(_ *askPolicy, _, v string) bool {
+func pkgName(_ *Policy, _, v string) bool {
 	if strings.ContainsAny(v[:1], "-./~") || strings.Contains(v, ":") {
 		return false
 	}
@@ -100,32 +100,32 @@ func pkgName(_ *askPolicy, _, v string) bool {
 }
 
 // goModule is a module path (example.com/x@v1): no scheme, never relative.
-func goModule(_ *askPolicy, _, v string) bool {
+func goModule(_ *Policy, _, v string) bool {
 	return !strings.ContainsAny(v[:1], "-./~") && !strings.Contains(v, ":")
 }
 
 // gitRef is a remote or branch by name: no refspec (`a:b`, `+a`), no URL or
 // transport (`ext::`), no path.
-func gitRef(_ *askPolicy, _, v string) bool {
+func gitRef(_ *Policy, _, v string) bool {
 	return !strings.ContainsAny(v[:1], "-./~+") && !strings.ContainsAny(v, ":+")
 }
 
-func number(_ *askPolicy, _, v string) bool { _, err := strconv.Atoi(v); return err == nil }
+func number(_ *Policy, _, v string) bool { _, err := strconv.Atoi(v); return err == nil }
 
-func header(_ *askPolicy, _, v string) bool { return !strings.HasPrefix(v, "@") }
+func header(_ *Policy, _, v string) bool { return !strings.HasPrefix(v, "@") }
 
-func httpURL(_ *askPolicy, _, v string) bool { _, ok := urlHost(v); return ok }
+func httpURL(_ *Policy, _, v string) bool { _, ok := urlHost(v); return ok }
 
 // insideFile is a file inside the worktree, and not in its .git or .claude
 // folder: what a download may write or a requirements file be.
-func (p *askPolicy) insideFile(cwd, v string) bool { return p.fetchWrite(cwd, v) == "" }
+func (p *Policy) insideFile(cwd, v string) bool { return p.fetchWrite(cwd, v) == "" }
 
-func insideFile(p *askPolicy, cwd, v string) bool { return p.insideFile(cwd, v) }
+func insideFile(p *Policy, cwd, v string) bool { return p.insideFile(cwd, v) }
 
-// unattended reports whether a tool call may be answered without the person
+// Unattended reports whether a tool call may be answered without the person
 // on autonomy auto: only a Bash command the allowlist reads, run from the
 // policy's current directory.
-func (p *askPolicy) unattended(toolName string, input json.RawMessage) bool {
+func (p *Policy) Unattended(toolName string, input json.RawMessage) bool {
 	var in struct {
 		Command string `json:"command"`
 		URL     string `json:"url"`
@@ -154,7 +154,7 @@ func PlainURL(raw string) bool {
 		!strings.ContainsAny(raw, " \t\n")
 }
 
-func (p *askPolicy) unattendedCommand(cwd, cmd string) bool {
+func (p *Policy) unattendedCommand(cwd, cmd string) bool {
 	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
 		return false
 	}
@@ -187,7 +187,7 @@ func (p *askPolicy) unattendedCommand(cwd, cmd string) bool {
 	return true
 }
 
-func (p *askPolicy) unattendedWords(cwd string, words []string) bool {
+func (p *Policy) unattendedWords(cwd string, words []string) bool {
 	name, args := words[0], words[1:]
 	if (name == "python" || name == "python3") && len(args) >= 2 && args[0] == "-m" && args[1] == "pip" {
 		name, args = "pip", args[2:]
@@ -260,7 +260,7 @@ func downloadName(raw string) string {
 
 // cwdInside is the shell directory a caller names, made absolute against the
 // worktree, and whether it is inside it.
-func (p *askPolicy) cwdInside(dir string) (string, bool) {
+func (p *Policy) cwdInside(dir string) (string, bool) {
 	if dir == "" {
 		return p.cwd, true
 	}
@@ -273,7 +273,7 @@ func (p *askPolicy) cwdInside(dir string) (string, bool) {
 }
 
 // remotes are the worktree's configured git remotes, read once per policy.
-func (p *askPolicy) remotes() map[string]bool {
+func (p *Policy) remotes() map[string]bool {
 	if p.gitRemotes == nil {
 		p.gitRemotes = map[string]bool{}
 		out, _ := exec.Command("git", "-C", p.worktree, "remote").Output()
@@ -292,7 +292,7 @@ var cdWords = set("cd", "pushd", "popd", "chdir")
 // is there and inside the worktree. A cd that fails, is skipped (`false &&
 // cd x`, `true || cd x`), runs in a pipe, or hides in quotes leaves the shell
 // somewhere other than where the policy would place it.
-func (p *askPolicy) noteCd(cmd string) {
+func (p *Policy) noteCd(cmd string) {
 	cds := 0
 	for _, w := range strings.FieldsFunc(cmd, func(r rune) bool {
 		return unicode.IsSpace(r) || strings.ContainsRune(";&|()`\"'\\", r)

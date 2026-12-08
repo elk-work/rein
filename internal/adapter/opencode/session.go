@@ -11,7 +11,7 @@ import (
 
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/adapter/acp"
-	"github.com/elk-work/rein/internal/adapter/claude"
+	"github.com/elk-work/rein/internal/adapter/askpolicy"
 	"github.com/elk-work/rein/internal/secretenv"
 )
 
@@ -748,7 +748,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	var p permissionParams
 	_ = json.Unmarshal(params, &p)
 	tc := p.ToolCall
-	// The live ask policy (claude.ShellAsk) for a shell command; a fetch is
+	// The live ask policy (askpolicy.ShellAsk) for a shell command; a fetch is
 	// network; an edit asks only when OpenCode thinks it leaves the folder;
 	// anything else, or a command it does not show (a goal's first step's
 	// asks come with no input), asks as unknown.
@@ -764,10 +764,10 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 		_ = json.Unmarshal(tc.RawInput, &in)
 		if in.Command != "" {
 			dir := orString(in.Workdir, in.Cwd)
-			kind = claude.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
-			unattended = claude.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
-			leaves = claude.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
-			sends = claude.SendsAs(leaves, in.Command)
+			kind = askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
+			unattended = askpolicy.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
+			leaves = askpolicy.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
+			sends = askpolicy.SendsAs(leaves, in.Command)
 		}
 	case "fetch":
 		kind = "network"
@@ -780,7 +780,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 		// a plain http(s) URL.
 		var in struct{ URL string }
 		_ = json.Unmarshal(tc.RawInput, &in)
-		kind, unattended = "network", tc.Name == "websearch" || claude.PlainURL(in.URL)
+		kind, unattended = "network", tc.Name == "websearch" || askpolicy.PlainURL(in.URL)
 	}
 	if kind == "" {
 		s.answer(id, p.Options, true)

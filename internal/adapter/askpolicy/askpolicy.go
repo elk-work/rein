@@ -1,4 +1,7 @@
-package claude
+// Package askpolicy is a live build's ask policy: which tool calls run free
+// and which ask the person first, and of those which may run unasked on
+// autonomy auto. Claude Code and OpenCode sessions both answer through it.
+package askpolicy
 
 import (
 	"encoding/json"
@@ -29,15 +32,15 @@ import (
 
 // Ask kinds, PermissionRequest.Kind.
 const (
-	askInstall = "install"
-	askNetwork = "network"
-	// askUnknown is what the policy cannot read or place: it always asks.
-	askUnknown = "unknown"
-	// askUpload sends data from this Mac to a server: never run unasked.
-	askUpload  = "upload"
-	askPush    = "push"
-	askDelete  = "delete"
-	askOutside = "outside"
+	Install = "install"
+	Network = "network"
+	// Unknown is what the policy cannot read or place: it always asks.
+	Unknown = "unknown"
+	// Upload sends data from this Mac to a server: never run unasked.
+	Upload  = "upload"
+	Push    = "push"
+	Delete  = "delete"
+	Outside = "outside"
 )
 
 // freeTools never ask: they read, plan or keep track, and touch nothing.
@@ -57,14 +60,14 @@ var buildElkTools = map[string]bool{"mcp__elk__finish_build_task": true, "mcp__e
 	"mcp__elk__set_build_steps": true, "mcp__elk__ask_person": true,
 	"mcp__elk__read_capture": true, "mcp__elk__list_actions": true}
 
-// fileTools write the file their input names.
-var fileTools = map[string]string{
+// FileTools write the file their input names.
+var FileTools = map[string]string{
 	"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
 }
 
-// askPolicy is one session's policy. It keeps the Bash tool's working
+// Policy is one session's policy. It keeps the Bash tool's working
 // directory, which carries from one call to the next.
-type askPolicy struct {
+type Policy struct {
 	worktree string // resolved through symlinks
 	cwd      string
 	// atBase reports whether a worktree-relative, slash-separated path was
@@ -82,33 +85,38 @@ type askPolicy struct {
 	sends bool
 }
 
-func newAskPolicy(worktree string, atBase func(string) bool) *askPolicy {
+// New is one session's policy for the worktree; atBase is [TrackedAt]'s.
+func New(worktree string, atBase func(string) bool) *Policy {
 	wt := resolvePath(filepath.Clean(worktree))
-	return &askPolicy{worktree: wt, cwd: wt, atBase: atBase}
+	return &Policy{worktree: wt, cwd: wt, atBase: atBase}
 }
 
 // classify is one call against a fresh policy, for a session's first call
 // and for tests.
 func classify(tool string, input json.RawMessage, worktree string, atBase func(string) bool) (kind string, ask bool) {
-	kind, ask, _ = newAskPolicy(worktree, atBase).classify(tool, input)
+	kind, ask, _ = New(worktree, atBase).Classify(tool, input)
 	return kind, ask
 }
 
-// classify says whether a tool call asks the builder first, and what kind of
+// Sends reports whether the last call classified may send work or data off
+// this Mac.
+func (p *Policy) Sends() bool { return p.sends }
+
+// Classify says whether a tool call asks the builder first, and what kind of
 // ask it is. A free Bash call moves the policy's directory at once; an asked
-// one returns the directory it would leave the shell in, for [askPolicy.allowed]
+// one returns the directory it would leave the shell in, for [Policy.Allowed]
 // once the builder lets it run.
-func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, ask bool, after string) {
+func (p *Policy) Classify(tool string, input json.RawMessage) (kind string, ask bool, after string) {
 	p.sends = false
 	switch {
 	case freeTools[tool] || buildElkTools[tool]:
 		return "", false, ""
 	case tool == "WebFetch" || tool == "WebSearch":
-		return askNetwork, true, ""
-	case fileTools[tool] != "":
+		return Network, true, ""
+	case FileTools[tool] != "":
 		var in map[string]any
 		_ = json.Unmarshal(input, &in)
-		f, _ := in[fileTools[tool]].(string)
+		f, _ := in[FileTools[tool]].(string)
 		if k := p.write(p.cwd, f); k != "" {
 			return k, true, ""
 		}
@@ -119,19 +127,19 @@ func (p *askPolicy) classify(tool string, input json.RawMessage) (kind string, a
 		}
 		_ = json.Unmarshal(input, &in)
 		kind, after := p.command(in.Command)
-		p.sends = p.sends || mayLeave(in.Command, kind != askUnknown)
+		p.sends = p.sends || mayLeave(in.Command, kind != Unknown)
 		if kind == "" {
 			p.cwd = after
 			return "", false, ""
 		}
 		return kind, true, after
 	}
-	return askUnknown, true, ""
+	return Unknown, true, ""
 }
 
-// allowed applies an asked call's directory (from classify), now that the
+// Allowed applies an asked call's directory (from classify), now that the
 // builder let it run.
-func (p *askPolicy) allowed(after string) {
+func (p *Policy) Allowed(after string) {
 	if after != "" {
 		p.cwd = after
 	}
@@ -139,14 +147,14 @@ func (p *askPolicy) allowed(after string) {
 
 // write is the policy for a file a call writes: free inside the worktree,
 // except Claude Code's own settings, which decide what runs unasked.
-func (p *askPolicy) write(cwd, f string) string {
+func (p *Policy) write(cwd, f string) string {
 	f, ok := unquote(f)
 	if !ok || unplaceable(f) {
-		return askOutside
+		return Outside
 	}
 	rel, in := p.inside(cwd, f)
 	if !in || guarded(rel) {
-		return askOutside
+		return Outside
 	}
 	return ""
 }
@@ -198,7 +206,7 @@ func resolvePath(p string) string {
 
 // inside resolves f against cwd and says whether it is inside the worktree,
 // with its worktree-relative, slash-separated path.
-func (p *askPolicy) inside(cwd, f string) (string, bool) {
+func (p *Policy) inside(cwd, f string) (string, bool) {
 	if f == "" {
 		return "", false
 	}
@@ -219,24 +227,24 @@ func (p *askPolicy) inside(cwd, f string) (string, bool) {
 
 // Ask precedence when one command holds several: the kind a person most
 // needs to hear about wins.
-// askUnknown outranks install and network, so `npm install && sudo x` still
+// Unknown outranks install and network, so `npm install && sudo x` still
 // asks on autonomy auto.
-var askRank = map[string]int{askPush: 7, askDelete: 6, askOutside: 5, askUnknown: 4, askUpload: 3, askInstall: 2,
-	askNetwork: 1}
+var askRank = map[string]int{Push: 7, Delete: 6, Outside: 5, Unknown: 4, Upload: 3, Install: 2,
+	Network: 1}
 
 // command applies the policy to a shell command, segment by segment (split on
 // &&, ||, ;, | and &). Any segment that asks makes the whole command ask. It
 // also returns the directory the shell is left in: a cd counts for what
 // follows only across && and ;, never from a pipe, the background or ||,
 // where it runs in a subshell or may not have run.
-func (p *askPolicy) command(cmd string) (kind, cwd string) {
+func (p *Policy) command(cmd string) (kind, cwd string) {
 	cwd = p.cwd
 	cmd = strings.TrimSpace(stripQuotedHeredocs(cmd))
 	if cmd == "" {
 		return "", cwd
 	}
 	if strings.ContainsAny(cmd, "`\n(){}") || strings.Contains(cmd, "$(") || oddSpace(cmd) {
-		return askUnknown, cwd
+		return Unknown, cwd
 	}
 	// A stream sent to another stream writes no file. `&>` (both streams
 	// to a file) is one write, read as `>`, before & splits the command.
@@ -253,7 +261,7 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 			// a `;` runs where the shell was, not where the policy would
 			// place it (`cd ghost ; rm -rf src`).
 			if fi, err := os.Stat(segCwd); err != nil || !fi.IsDir() {
-				k = askUnknown
+				k = Unknown
 			}
 		}
 		if part.sep == "" || part.sep == "&&" || part.sep == ";" {
@@ -262,7 +270,7 @@ func (p *askPolicy) command(cmd string) (kind, cwd string) {
 		if askRank[k] > askRank[best] {
 			best = k
 		}
-		p.sends = p.sends || k == askPush || k == askUpload
+		p.sends = p.sends || k == Push || k == Upload
 	}
 	return best, cwd
 }
@@ -414,7 +422,7 @@ var localHosts = set("localhost", "127.0.0.1", "::1", "0.0.0.0")
 // fetch is a fetcher's command: free when every URL is on this Mac, network
 // when one is not (upload when it also sends data), and at least what its
 // output file asks.
-func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
+func (p *Policy) fetch(f fetcher, args []string, cwd string) string {
 	kind, urls, wrote, sends, remote := "", 0, false, false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -423,7 +431,7 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 		case f.out[flag] || f.value[flag] || f.send[flag] || f.dir[flag]:
 			if !inline {
 				if i+1 == len(args) {
-					return askUnknown
+					return Unknown
 				}
 				i++
 				val = args[i]
@@ -444,11 +452,11 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 		case f.long[a]:
 		case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.Trim(a[1:], f.bare) == "":
 		case strings.HasPrefix(a, "-"):
-			return askUnknown
+			return Unknown
 		default:
 			host, ok := urlHost(a)
 			if !ok {
-				return askUnknown
+				return Unknown
 			}
 			urls++
 			if !localHosts[host] {
@@ -457,13 +465,13 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 		}
 	}
 	if urls == 0 {
-		return askUnknown
+		return Unknown
 	}
 	switch {
 	case remote && sends:
-		kind = rankier(kind, askUpload)
+		kind = rankier(kind, Upload)
 	case remote:
-		kind = rankier(kind, askNetwork)
+		kind = rankier(kind, Network)
 	}
 	if f.writes && !wrote {
 		kind = rankier(kind, p.fetchWrite(cwd, "index.html"))
@@ -474,14 +482,14 @@ func (p *askPolicy) fetch(f fetcher, args []string, cwd string) string {
 // fetchWrite is a download's file: a write like any other, and outside when
 // it lands in a .claude or .git folder anywhere in the worktree, whose files decide what
 // runs unasked.
-func (p *askPolicy) fetchWrite(cwd, f string) string {
+func (p *Policy) fetchWrite(cwd, f string) string {
 	if k := p.write(cwd, f); k != "" {
 		return k
 	}
 	if rel, in := p.inside(cwd, f); in {
 		for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(rel)), "/") {
 			if part == ".claude" || part == ".git" {
-				return askOutside
+				return Outside
 			}
 		}
 	}
@@ -576,7 +584,7 @@ func flagValues(args []string, names ...string) []string {
 
 // writes is the worst of every write args make through names' values, and
 // whether there was one.
-func (p *askPolicy) writes(cwd string, args []string, names ...string) (string, bool) {
+func (p *Policy) writes(cwd string, args []string, names ...string) (string, bool) {
 	vals := flagValues(args, names...)
 	kind := ""
 	for _, v := range vals {
@@ -596,12 +604,12 @@ var nullDevices = map[string]bool{"/dev/null": true, "/dev/stdout": true, "/dev/
 // is a file like any other the command writes, resolved from cwd: inside the
 // worktree it is free. Reads (`<`, here-strings, heredocs) are free. A `<` or
 // `>` the policy cannot place asks.
-func (p *askPolicy) redirects(words []string, cwd string) (rest []string, kind string) {
+func (p *Policy) redirects(words []string, cwd string) (rest []string, kind string) {
 	for i := 0; i < len(words); i++ {
 		m := redirectWord.FindStringSubmatch(words[i])
 		if m == nil {
 			if strings.ContainsAny(words[i], "<>") {
-				kind = rankier(kind, askOutside)
+				kind = rankier(kind, Outside)
 			}
 			rest = append(rest, words[i])
 			continue
@@ -609,7 +617,7 @@ func (p *askPolicy) redirects(words []string, cwd string) (rest []string, kind s
 		target := m[3]
 		if target == "" {
 			if i+1 == len(words) {
-				return rest, rankier(kind, askOutside)
+				return rest, rankier(kind, Outside)
 			}
 			i++
 			target = words[i]
@@ -617,7 +625,7 @@ func (p *askPolicy) redirects(words []string, cwd string) (rest []string, kind s
 		if strings.ContainsAny(target, "<>&|") {
 			// Chained redirects in one word (`>ok>/Users/x/.zshrc`): which
 			// file each writes is not read here, so it asks.
-			kind = rankier(kind, askOutside)
+			kind = rankier(kind, Outside)
 			continue
 		}
 		if m[2][0] == '<' || nullDevices[target] {
@@ -635,12 +643,12 @@ func rankier(a, b string) string {
 	return a
 }
 
-func (p *askPolicy) segment(seg string, cwd *string) string {
+func (p *Policy) segment(seg string, cwd *string) string {
 	words, redirected := p.redirects(strings.Fields(seg), *cwd)
 	return rankier(p.words(words, cwd), redirected)
 }
 
-func (p *askPolicy) words(words []string, cwd *string) string {
+func (p *Policy) words(words []string, cwd *string) string {
 	if len(words) > 0 && words[0] == "!" {
 		words = words[1:]
 	}
@@ -650,14 +658,14 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 	// A leading VAR=value sets the command's environment, which can change
 	// what any command does (PATH, NODE_OPTIONS, GIT_DIR).
 	if strings.Contains(words[0], "=") {
-		return askUnknown
+		return Unknown
 	}
 	name, args := commandName(words[0]), words[1:]
 	// A flag hidden in quotes or escapes (`sort '-o' x`, `curl "-d@f"`,
 	// `git fetch --up""load-pack=x`) is not read as the flag it is.
 	for _, a := range args {
 		if strings.ContainsAny(a, `"'\`) && strings.HasPrefix(quoteStripper.Replace(a), "-") {
-			return askUnknown
+			return Unknown
 		}
 	}
 	sub := ""
@@ -666,30 +674,30 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 	}
 	switch {
 	case unreadable[name]:
-		return askUnknown
+		return Unknown
 	case readOnly[name]:
 		return ""
 	case name == "rg":
 		for _, a := range args {
 			if a == "--pre" || strings.HasPrefix(a, "--pre=") {
-				return askUnknown // runs a program on every file
+				return Unknown // runs a program on every file
 			}
 		}
 		return ""
 	case name == "sort" || name == "tree":
 		if clustered(args, "o") {
-			return askUnknown
+			return Unknown
 		}
 		if k, ok := p.writes(*cwd, args, "-o", "--output"); ok {
 			return k
 		}
 		return ""
 	case name == "uniq" && clustered(args, "fsw"):
-		return askUnknown
+		return Unknown
 	case name == "uniq" && slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "--") && a != "--" }):
 		// A long option may be an abbreviation of one taking a value
 		// (`--s 1`, `--c`): not guessed.
-		return askUnknown
+		return Unknown
 	case name == "uniq":
 		// Operands, past the values of -f, -s and -w (`uniq -f 1 in out`).
 		var operands []string
@@ -708,9 +716,9 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		return ""
 	case name == "npx" || name == "pnpx" || name == "bunx":
 		// Runs any package's binary, or any command (`npx -c`): not an install.
-		return askUnknown
+		return Unknown
 	case installCommands[name] != nil && installCommands[name][sub]:
-		return askInstall
+		return Install
 	case fetchers[name].bare != "":
 		return p.fetch(fetchers[name], args, *cwd)
 	case name == "cd":
@@ -722,13 +730,13 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 		return classifyGit(args)
 	case name == "gh":
 		if sub == "pr" && len(args) > 1 && args[1] == "create" {
-			return askPush
+			return Push
 		}
-		return askUnknown
+		return Unknown
 	case name == "docker" && sub == "push":
-		return askPush
+		return Push
 	case (name == "npm" || name == "pnpm" || name == "yarn" || name == "bun") && sub == "publish":
-		return askPush
+		return Push
 	case name == "npm" || name == "pnpm" || name == "yarn" || name == "bun":
 		// The package's tests, and the scripts that build or check it.
 		if sub == "test" || sub == "t" || sub == "run" && len(args) > 1 && freeScripts[args[1]] {
@@ -756,7 +764,7 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 				return ""
 			case "pip":
 				if len(args) > 2 && args[2] == "install" {
-					return askInstall
+					return Install
 				}
 			}
 		}
@@ -769,21 +777,21 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 				continue
 			}
 			if !freeTargets[a] {
-				return askUnknown
+				return Unknown
 			}
 			targets++
 		}
 		if targets == 0 {
-			return askUnknown
+			return Unknown
 		}
 		return ""
 	case name == "find":
 		for _, a := range args {
 			switch a {
 			case "-delete":
-				return askDelete
+				return Delete
 			case "-exec", "-execdir", "-ok", "-okdir":
-				return askUnknown
+				return Unknown
 			}
 		}
 		if k, ok := p.writes(*cwd, args, "-fprint", "-fprint0", "-fls", "-fprintf"); ok {
@@ -800,42 +808,42 @@ func (p *askPolicy) words(words []string, cwd *string) string {
 	case name == "rm" || name == "rmdir" || name == "unlink" || name == "truncate":
 		return p.remove(args, *cwd)
 	}
-	return askUnknown
+	return Unknown
 }
 
 // cd moves the shell, asking when it leaves the worktree.
-func (p *askPolicy) cd(args []string, cwd *string) string {
+func (p *Policy) cd(args []string, cwd *string) string {
 	dir := "~"
 	if len(args) > 0 {
 		dir = args[0]
 	}
 	dir, ok := unquote(dir)
 	if !ok || strings.HasPrefix(dir, "~") || strings.HasPrefix(dir, "$") || dir == "-" {
-		return askOutside
+		return Outside
 	}
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(*cwd, dir)
 	}
 	*cwd = filepath.Clean(dir)
 	if _, inside := p.inside(*cwd, "."); !inside {
-		return askOutside
+		return Outside
 	}
 	return ""
 }
 
 // allInside runs free when every path a command names is inside the
 // worktree.
-func (p *askPolicy) allInside(args []string, cwd string) string {
+func (p *Policy) allInside(args []string, cwd string) string {
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
 		a, ok := unquote(a)
 		if !ok || unplaceable(a) {
-			return askOutside
+			return Outside
 		}
 		if rel, in := p.inside(cwd, a); !in || guarded(rel) {
-			return askOutside
+			return Outside
 		}
 	}
 	return ""
@@ -843,7 +851,7 @@ func (p *askPolicy) allInside(args []string, cwd string) string {
 
 // remove asks for a delete of anything that existed before the build, and
 // for anything it cannot place.
-func (p *askPolicy) remove(args []string, cwd string) string {
+func (p *Policy) remove(args []string, cwd string) string {
 	paths := 0
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
@@ -852,18 +860,18 @@ func (p *askPolicy) remove(args []string, cwd string) string {
 		paths++
 		a, ok := unquote(a)
 		if !ok || unplaceable(a) {
-			return askDelete
+			return Delete
 		}
 		rel, in := p.inside(cwd, a)
 		if !in {
-			return askOutside
+			return Outside
 		}
 		if rel == "." || p.atBase(rel) {
-			return askDelete
+			return Delete
 		}
 	}
 	if paths == 0 {
-		return askDelete
+		return Delete
 	}
 	return ""
 }
@@ -877,7 +885,7 @@ func classifyGit(args []string) string {
 	// --config-env, --exec-path, --git-dir).
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		if !gitSafeOptions[args[0]] {
-			return askUnknown
+			return Unknown
 		}
 		args = args[1:]
 	}
@@ -901,7 +909,7 @@ func classifyGit(args []string) string {
 			name, _, _ := strings.Cut(a, "=")
 			if long := strings.HasPrefix(a, "--"); long && len(name) > 2 && strings.HasPrefix("--open-files-in-pager", name) ||
 				!long && strings.HasPrefix(a, "-") && strings.Contains(a, "O") {
-				return askUnknown
+				return Unknown
 			}
 		}
 		return ""
@@ -911,40 +919,40 @@ func classifyGit(args []string) string {
 	// Moving or dropping a ref loses work as surely as deleting a file.
 	case "branch":
 		if has("-D", "-d", "--delete", "-f", "--force", "-m", "-M", "--move", "-c", "-C", "--copy") {
-			return askDelete
+			return Delete
 		}
 		return ""
 	case "tag":
 		if has("-d", "--delete", "-f", "--force") {
-			return askDelete
+			return Delete
 		}
 		return ""
 	case "stash":
 		if len(args) > 1 && (args[1] == "clear" || args[1] == "drop") {
-			return askDelete
+			return Delete
 		}
 		return ""
 	case "switch":
 		if has("-C", "--force-create", "-f", "--force", "--discard-changes") {
-			return askDelete
+			return Delete
 		}
 		return ""
 	case "checkout":
 		if has("--", ".", "-f", "--force", "-B") {
-			return askDelete
+			return Delete
 		}
 		return ""
 	case "reset":
 		if has("--hard") {
-			return askDelete
+			return Delete
 		}
 		return ""
 	case "push":
-		return askPush
+		return Push
 	case "fetch", "pull", "ls-remote":
 		// --upload-pack, -u and --exec run a program of the caller's choosing
 		// (`git fetch --upload-pack='touch x' .`), in any spelling.
-		kind := askNetwork
+		kind := Network
 		for _, a := range args[1:] {
 			name, _, _ := strings.Cut(a, "=")
 			long := strings.HasPrefix(a, "--")
@@ -952,18 +960,18 @@ func classifyGit(args []string) string {
 			case long && len(name) > 2 && (strings.HasPrefix("--upload-pack", name) || strings.HasPrefix("--exec", name)),
 				!long && strings.HasPrefix(a, "-") && strings.Contains(a, "u"), // -u, -tu, -qu./p
 				strings.Contains(a, "::"):                                      // a transport that runs a program (ext::)
-				return askUnknown
+				return Unknown
 			case a == "-f" || long && len(name) > 2 && (strings.HasPrefix("--force", name) || strings.HasPrefix("--update-head-ok", name)),
 				strings.HasPrefix(a, "+"):
 				// A forced ref update loses work as surely as deleting a file.
-				kind = askDelete
+				kind = Delete
 			}
 		}
 		return kind
 	case "clean", "rm", "restore":
-		return askDelete
+		return Delete
 	}
-	return askUnknown
+	return Unknown
 }
 
 // stripQuotedHeredocs replaces each `$(cat <<'TAG'` … `TAG` `)` with a plain

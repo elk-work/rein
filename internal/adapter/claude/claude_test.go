@@ -468,3 +468,13 @@ func containsSeq(args, want []string) bool {
 	}
 	return false
 }
+
+// askPlain is the Bash tool's own description, and nothing for another tool.
+func TestAskPlain(t *testing.T) {
+	if got := askPlain("Bash", json.RawMessage(`{"command":"ls","description":"List the files"}`)); got != "List the files" {
+		t.Errorf("askPlain = %q", got)
+	}
+	if got := askPlain("Write", json.RawMessage(`{"description":"x"}`)); got != "" {
+		t.Errorf("askPlain of a non-Bash call = %q", got)
+	}
+}
