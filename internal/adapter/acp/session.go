@@ -296,7 +296,7 @@ func (s *Session) stopStatus(reason string) (adapter.ResultStatus, error) {
 func (s *Session) oneTurn() {
 	s.mu.Lock()
 	text := s.preamble + orString(s.spec.Prompt, continuePrompt)
-	s.preamble, s.inTurn = "", true
+	s.preamble, s.inTurn, s.lastEvent = "", true, time.Now()
 	s.mu.Unlock()
 	res, err := s.prompt(text)
 	if err != nil {
@@ -348,7 +348,7 @@ func (s *Session) Send(ctx context.Context, input string) error {
 		s.queued = append(s.queued, input)
 		return nil
 	}
-	s.inTurn = true
+	s.inTurn, s.lastEvent = true, time.Now()
 	text := s.preamble + input
 	s.preamble = ""
 	go s.liveTurn(text)
@@ -454,6 +454,7 @@ func (s *Session) cancelAsks() {
 	}
 	s.withdrawn = append(s.withdrawn, ids...)
 	s.asks = map[string][]option{}
+	s.lastEvent = time.Now() // the idle guard counts from the withdrawal
 	s.mu.Unlock()
 	for _, id := range ids {
 		_ = s.writeBounded(func() error {

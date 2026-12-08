@@ -58,18 +58,19 @@ func TestRegisteredAsGemini(t *testing.T) {
 }
 
 func TestBuildArgs(t *testing.T) {
-	base := []string{"--prompt", "", "--output-format", "stream-json"}
+	base := []string{"--experimental-acp", "--approval-mode"}
 	cases := []struct {
 		name string
 		mod  func(*adapter.RunSpec)
 		want []string
 	}{
-		{"full is yolo", func(*adapter.RunSpec) {},
-			append(append([]string{}, base...), "--approval-mode", "yolo", "--skip-trust")},
-		{"read only is plan", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionReadOnly },
-			append(append([]string{}, base...), "--approval-mode", "plan", "--skip-trust")},
-		{"model", func(s *adapter.RunSpec) { s.Model = "gemini-2.5-pro" },
-			append(append([]string{}, base...), "--approval-mode", "yolo", "--skip-trust", "--model", "gemini-2.5-pro")},
+		{"full is yolo", func(*adapter.RunSpec) {}, append(base, "yolo")},
+		{"read only is plan", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionReadOnly }, append(base, "plan")},
+		{"ask is default", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionAsk }, append(base, "default")},
+		// A live build asks the person whatever its mode: never yolo.
+		{"live full is default", func(s *adapter.RunSpec) { s.Live = true }, append(base, "default")},
+		{"live read only is default", func(s *adapter.RunSpec) { s.Live, s.PermissionMode = true, adapter.PermissionReadOnly }, append(base, "default")},
+		{"model", func(s *adapter.RunSpec) { s.Model = "gemini-2.5-pro" }, append(base, "yolo", "--model", "gemini-2.5-pro")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -90,21 +91,16 @@ func TestBuildArgs(t *testing.T) {
 			}
 		})
 	}
-	for _, m := range []adapter.PermissionMode{adapter.PermissionAsk, adapter.PermissionAcceptEdits} {
-		spec := baseSpec(t)
-		spec.PermissionMode = m
-		if _, err := buildArgs(spec); !errors.Is(err, adapter.ErrNotSupported) {
-			t.Errorf("%s: err = %v, want ErrNotSupported", m, err)
-		}
+	spec := baseSpec(t)
+	spec.PermissionMode = adapter.PermissionAcceptEdits
+	if _, err := buildArgs(spec); !errors.Is(err, adapter.ErrNotSupported) {
+		t.Errorf("accept_edits: err = %v, want ErrNotSupported (auto_edit was never probed)", err)
 	}
 }
 
-func TestPromptPutsTheSystemPromptFirst(t *testing.T) {
-	spec := baseSpec(t)
-	spec.SystemPrompt = "standing rules"
-	got := promptText(spec)
-	if !strings.HasPrefix(got, "standing rules") || !strings.HasSuffix(got, "do the thing") {
-		t.Errorf("prompt = %q", got)
+func TestGeminiServesLiveBuilds(t *testing.T) {
+	if !New().LiveSessions() {
+		t.Error("LiveSessions is false; the probe shows asks reach Rein in default mode")
 	}
 }
 
@@ -122,8 +118,7 @@ func TestStartRefuses(t *testing.T) {
 		{"the key in Env", func(s *adapter.RunSpec) { s.Env = map[string]string{"GEMINI_API_KEY": testKey} }, adapter.ErrNotPlanAuth, "GEMINI_API_KEY"},
 		{"GOOGLE_API_KEY in Env", func(s *adapter.RunSpec) { s.Env = map[string]string{"GOOGLE_API_KEY": testKey} }, adapter.ErrNotPlanAuth, "GOOGLE_API_KEY"},
 		{"hosted", func(s *adapter.RunSpec) { s.Hosted = true }, adapter.ErrNotAPIAuth, "Claude Code or Codex"},
-		{"ask", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionAsk }, adapter.ErrCapability, "approvals"},
-		{"accept edits", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionAcceptEdits }, adapter.ErrCapability, "approvals"},
+		{"accept edits", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionAcceptEdits }, adapter.ErrNotSupported, "accept_edits"},
 		{"resume", func(s *adapter.RunSpec) { s.ResumeID = "abc" }, adapter.ErrCapability, "resume"},
 		{"a tool list", func(s *adapter.RunSpec) { s.DeniedTools = []string{"run_shell_command"} }, adapter.ErrNotSupported, "tool"},
 		{"program missing", func(*adapter.RunSpec) {}, exec.ErrNotFound, NotSetUpLine},
@@ -461,84 +456,6 @@ func TestThePersonsOlderSignInSettingIsRead(t *testing.T) {
 	}
 	if personAuth(t.TempDir()) != nil {
 		t.Fatal("a home with no settings chose a sign-in")
-	}
-}
-
-func TestDecodeFixtures(t *testing.T) {
-	cases := []struct {
-		file    string
-		ok      bool
-		text    string
-		tools   []string
-		input   int64
-		failed  bool
-		errText string
-	}{
-		{file: "text.jsonl", ok: true, text: "Hello from fake.", input: 10},
-		{file: "tool.jsonl", ok: true, text: "Hello from fake.", tools: []string{"write_file"}, input: 20},
-		{file: "plan.jsonl", ok: true, text: "Hello from fake.", tools: []string{"write_file"}, input: 20, failed: true},
-		{file: "badkey.jsonl", ok: false, errText: "API key not valid"},
-	}
-	for _, c := range cases {
-		t.Run(c.file, func(t *testing.T) {
-			blob, err := os.ReadFile(filepath.Join("testdata", c.file))
-			must(t, err)
-			var text, sid string
-			var tools []string
-			var input int64
-			var res *turnResult
-			var failed bool
-			for _, l := range strings.Split(strings.TrimSpace(string(blob)), "\n") {
-				d, err := decode([]byte(l))
-				if err != nil {
-					t.Fatalf("%s: %v", l, err)
-				}
-				if d.sessionID != "" {
-					sid = d.sessionID
-				}
-				for _, ev := range d.events {
-					switch ev.Kind {
-					case adapter.EventText:
-						text += ev.Text
-					case adapter.EventToolUse:
-						tools = append(tools, ev.Tool.Name)
-					case adapter.EventUsage:
-						input += ev.Usage.InputTokens
-						if ev.Usage.Model == "" {
-							t.Error("usage has no model")
-						}
-					case adapter.EventProgress:
-						if strings.Contains(ev.Text, "failed") {
-							failed = true
-						}
-					}
-				}
-				if d.result != nil {
-					res = d.result
-				}
-			}
-			if sid == "" {
-				t.Error("no session id")
-			}
-			if res == nil || res.ok != c.ok {
-				t.Fatalf("result = %+v, want ok %v", res, c.ok)
-			}
-			if text != c.text {
-				t.Errorf("text = %q, want %q", text, c.text)
-			}
-			if strings.Join(tools, ",") != strings.Join(c.tools, ",") {
-				t.Errorf("tools = %v, want %v", tools, c.tools)
-			}
-			if input != c.input {
-				t.Errorf("input tokens = %d, want %d", input, c.input)
-			}
-			if failed != c.failed {
-				t.Errorf("a failed tool reported = %v, want %v", failed, c.failed)
-			}
-			if c.errText != "" && !strings.Contains(res.error, c.errText) {
-				t.Errorf("error = %q", res.error)
-			}
-		})
 	}
 }
 

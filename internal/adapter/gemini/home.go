@@ -194,6 +194,9 @@ func settingsFor(spec adapter.RunSpec, auth map[string]any) ([]byte, error) {
 		// A run must not update the program under the person, nor nag.
 		"general":  map[string]any{"enableAutoUpdate": false, "enableAutoUpdateNotification": false},
 		"security": map[string]any{"auth": auth},
+		// Gemini CLI 0.30.0 refuses `--approval-mode plan`, read_only's mode,
+		// unless plan mode is switched on (docs/adapter-gemini.md).
+		"experimental": map[string]any{"plan": true},
 	}
 	if len(spec.MCPServers) > 0 {
 		servers := map[string]any{}

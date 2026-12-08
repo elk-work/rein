@@ -1,0 +1,190 @@
+//go:build !windows
+
+package gemini
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/askpolicy"
+)
+
+// These replay testdata/acp-*.jsonl, recorded from Gemini CLI 0.30.0 over ACP
+// (docs/adapter-gemini.md), through the real Start: its command line, its
+// private home, and the stand-in playing the recording back.
+
+func next(t *testing.T, s adapter.Session, kind adapter.EventKind) adapter.Event {
+	t.Helper()
+	timeout := time.After(20 * time.Second)
+	for {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok {
+				t.Fatalf("the session ended waiting for %s", kind)
+			}
+			if ev.Kind == kind {
+				return ev
+			}
+			if ev.Kind == adapter.EventError {
+				t.Fatalf("waiting for %s: %v", kind, ev.Err)
+			}
+		case <-timeout:
+			t.Fatalf("no %s", kind)
+		}
+	}
+}
+
+func liveStart(t *testing.T, fixture string) (adapter.Session, string) {
+	t.Helper()
+	bin, rec := fakeGemini(t, fixture)
+	spec := baseSpec(t)
+	spec.Live = true // with PermissionFull: a live build still asks
+	s, err := testAdapter(t, bin).Start(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Interrupt(context.Background()); drain(t, s) })
+	return s, rec
+}
+
+func recorded(t *testing.T, rec, name string) string {
+	t.Helper()
+	b, _ := os.ReadFile(filepath.Join(rec, name))
+	return string(b)
+}
+
+// A live build's edit reaches the person as an ask, is answered once only,
+// and the session carries on into a second turn.
+func TestLiveBuildAsksForAnEditThenTakesASecondTurn(t *testing.T) {
+	s, rec := liveStart(t, "acp-edit-ask.jsonl")
+	if argv := recorded(t, rec, "argv"); !strings.Contains(argv, "--approval-mode\ndefault\n") {
+		t.Fatalf("a live build must run in default mode, argv:\n%s", argv)
+	}
+	ask := next(t, s, adapter.EventPermissionRequest)
+	if ask.Permission.Summary != "Writing to probe.txt" || ask.Permission.Kind != askpolicy.Unknown {
+		t.Errorf("ask = %+v", ask.Permission)
+	}
+	if err := s.Respond(context.Background(), adapter.PermissionResponse{ID: ask.Permission.ID, Allow: true}); err != nil {
+		t.Fatal(err)
+	}
+	if te := next(t, s, adapter.EventTurnEnd); te.Text != "Done: the tool answered." {
+		t.Errorf("first turn ended %q", te.Text)
+	}
+	if err := s.Send(context.Background(), "and now say pong"); err != nil {
+		t.Fatal(err)
+	}
+	if te := next(t, s, adapter.EventTurnEnd); te.Text != "pong" {
+		t.Errorf("second turn ended %q", te.Text)
+	}
+	stdin := recorded(t, rec, "stdin")
+	if !strings.Contains(stdin, `"optionId":"proceed_once"`) || strings.Contains(stdin, "proceed_always") {
+		t.Errorf("the answer was not once only:\n%s", stdin)
+	}
+}
+
+// `git push` asks the person; a denial answers Gemini's reject option.
+func TestAPushAsksThePerson(t *testing.T) {
+	s, rec := liveStart(t, "acp-shell-ask.jsonl")
+	ask := next(t, s, adapter.EventPermissionRequest)
+	if !strings.HasPrefix(ask.Permission.Summary, "git push origin HEAD") {
+		t.Errorf("ask = %+v", ask.Permission)
+	}
+	if err := s.Respond(context.Background(), adapter.PermissionResponse{ID: ask.Permission.ID}); err != nil {
+		t.Fatal(err)
+	}
+	next(t, s, adapter.EventTurnEnd)
+	if stdin := recorded(t, rec, "stdin"); !strings.Contains(stdin, `"optionId":"cancel"`) {
+		t.Errorf("the denial did not pick Gemini's reject option:\n%s", stdin)
+	}
+}
+
+// read_only runs Gemini's plan mode, where the write is refused inside the
+// agent and no ask reaches Rein.
+func TestReadOnlyRunsPlanMode(t *testing.T) {
+	bin, rec := fakeGemini(t, "acp-plan.jsonl")
+	spec := baseSpec(t)
+	spec.PermissionMode = adapter.PermissionReadOnly
+	s, err := testAdapter(t, bin).Start(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range drain(t, s) {
+		if ev.Kind == adapter.EventPermissionRequest {
+			t.Errorf("an ask reached Rein in plan mode: %+v", ev)
+		}
+	}
+	if res, err := s.Wait(); err != nil || res.Status != adapter.StatusSucceeded {
+		t.Errorf("res %+v err %v", res, err)
+	}
+	if argv := recorded(t, rec, "argv"); !strings.Contains(argv, "--approval-mode\nplan\n") {
+		t.Errorf("argv:\n%s", argv)
+	}
+	if set := recorded(t, rec, "settings.json"); !strings.Contains(set, `"plan": true`) {
+		t.Errorf("0.30.0 refuses plan mode without experimental.plan; settings:\n%s", set)
+	}
+}
+
+// A resume is refused: the recording shows Gemini replaying the history
+// after session/load has answered, inside the next prompt, where it would be
+// read as the new turn's answer.
+func TestResumeIsRefusedBecauseTheReplayOutlivesTheLoad(t *testing.T) {
+	spec := baseSpec(t)
+	spec.ResumeID = "c416ffc2-ab6b-4460-8445-e0354668e47b"
+	if _, err := testAdapter(t, "gemini").Start(context.Background(), spec); !errors.Is(err, adapter.ErrCapability) {
+		t.Fatalf("err = %v, want the resume refused", err)
+	}
+	raw, err := os.ReadFile("testdata/acp-resume.jsonl")
+	must(t, err)
+	prompted, replayedAfter := false, 0
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var f struct {
+			Dir   string
+			Frame struct {
+				Method string
+				Params struct {
+					Update struct{ SessionUpdate string }
+				}
+			}
+		}
+		must(t, json.Unmarshal([]byte(l), &f))
+		if f.Dir == "out" && f.Frame.Method == "session/prompt" {
+			prompted = true
+		}
+		if prompted && f.Frame.Params.Update.SessionUpdate == "user_message_chunk" {
+			replayedAfter++
+		}
+	}
+	if replayedAfter == 0 {
+		t.Error("the recording no longer replays history into the next prompt; resume may be possible now")
+	}
+}
+
+// A stored key the agent repeats never reaches the run.
+func TestAStoredKeyIsRedactedFromEveryEvent(t *testing.T) {
+	raw, err := os.ReadFile("testdata/acp-yolo.jsonl")
+	must(t, err)
+	fix := filepath.Join(t.TempDir(), "leak.jsonl")
+	must(t, os.WriteFile(fix, []byte(strings.ReplaceAll(string(raw), "Done: the tool answered.", "key "+testKey)), 0o600))
+	bin, _ := fakeGemini(t, fix)
+	spec := baseSpec(t)
+	spec.ProviderKey = testKey
+	s, err := testAdapter(t, bin).Start(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range drain(t, s) {
+		if b, _ := json.Marshal(ev); strings.Contains(string(b), testKey) || strings.Contains(ev.Text, testKey) {
+			t.Errorf("the key reached the run: %s", b)
+		}
+	}
+	if res, _ := s.Wait(); strings.Contains(res.Summary, testKey) || !strings.Contains(res.Summary, "key ") {
+		t.Errorf("summary %q", res.Summary)
+	}
+}

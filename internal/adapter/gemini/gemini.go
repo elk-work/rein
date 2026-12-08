@@ -125,22 +125,24 @@ func geminiCLIManifest() adapter.Manifest {
 			adapter.CapMCP:              adapter.SupportYes,
 			adapter.CapResume:           adapter.SupportNo,
 			adapter.CapStructuredEvents: adapter.SupportYes,
-			adapter.CapApprovals:        adapter.SupportNo,
+			adapter.CapApprovals:        adapter.SupportYes,
 			adapter.CapSteer:            adapter.SupportNo,
 		},
 		// Windows since ark:rein#151: the same program from npm (gemini.cmd),
 		// the same settings and environment; a run is killed by process tree.
 		Platforms: []adapter.Platform{adapter.AnyArch("darwin"), adapter.AnyArch("linux"), adapter.AnyArch("windows")},
 		Notes: "Runs on the person's own Gemini CLI, on their own Google AI Studio or Google " +
-			"Cloud key, never a personal Google sign-in (Casey, 2026-11-11). approvals is `no`: headless Gemini CLI cannot ask, so the usable " +
-			"modes are read_only (`--approval-mode plan`, measured: write_file denied) and " +
-			"full (`--approval-mode yolo`, measured: write_file and run_shell_command ran). " +
-			"resume is `no`: each run has its own private Gemini CLI home, which holds the " +
-			"person's key setup and the run's MCP servers, and Gemini CLI keeps " +
-			"its sessions there. mcp is `yes` for allow-listed servers; the Elk run " +
-			"connector is not offered, as for Codex and Grok, because Rein has not verified " +
-			"Gemini CLI's excludeTools against its proxy. worktree is `partial`: in full " +
-			"mode the agent can reach outside the worktree.",
+			"Cloud key, never a personal Google sign-in (Casey, 2026-11-11). Driven over ACP " +
+			"(`--experimental-acp`, probed on 0.30.0, docs/adapter-gemini.md). approvals is `yes`: " +
+			"in `--approval-mode default` edits and shell commands reach Rein as " +
+			"session/request_permission, so live builds run in that mode and ask the person; " +
+			"read_only is `--approval-mode plan` (measured: write_file denied by policy) and a " +
+			"one-turn full run is `--approval-mode yolo`. resume is `no`: Gemini CLI 0.30.0 " +
+			"replays history after session/load answers, into the next turn, and each run's " +
+			"private home is removed at its end. No token usage: the ACP prompt result carries " +
+			"none. mcp is `yes` for allow-listed servers, through the private home's settings; " +
+			"the Elk run connector is not offered, as for Codex and Grok. worktree is `partial`: " +
+			"in full mode the agent can reach outside the worktree.",
 	}
 }
 
@@ -247,52 +249,42 @@ func (a *Adapter) root() (string, error) {
 
 // ----------------------------------------------------------------- start ---
 
-// approvalMode maps Rein's mode onto Gemini CLI's. Only the two modes that
-// decide up front are reachable: CheckSupport refuses ask and accept_edits
-// because approvals is `no`.
-func approvalMode(m adapter.PermissionMode) (string, error) {
-	switch m {
-	case adapter.PermissionReadOnly:
-		// Gemini CLI's own read-only mode. Measured: a write_file to the
-		// worktree was refused ("Access denied: plan path … must be within
-		// the designated plans directory") and no file appeared.
+// approvalMode maps Rein's mode onto Gemini CLI's (docs/adapter-gemini.md,
+// "Permissions"). A live build always runs in `default`, where every edit and
+// shell command reaches Rein as an ask, so a push asks the person; never in
+// `yolo`, whatever its permission mode.
+func approvalMode(m adapter.PermissionMode, live bool) (string, error) {
+	switch {
+	case live || m == adapter.PermissionAsk:
+		return "default", nil
+	case m == adapter.PermissionReadOnly:
+		// Measured over ACP: write_file "denied by policy", no ask, no file.
 		return "plan", nil
-	case adapter.PermissionFull:
+	case m == adapter.PermissionFull:
 		return "yolo", nil
-	default:
-		return "", fmt.Errorf("%w: permission mode %q has no Gemini CLI mapping: headless Gemini CLI cannot ask, so only read_only and full can be honoured",
-			adapter.ErrNotSupported, string(m))
 	}
+	return "", fmt.Errorf("%w: permission mode %q has no Gemini CLI mapping", adapter.ErrNotSupported, string(m))
 }
 
-// buildArgs is the command line. The prompt is never on it — it goes on stdin,
-// which `-p` appends to — and neither is the key.
+// buildArgs is the command line. Neither the prompt nor the key is on it: the
+// prompt goes over ACP.
 func buildArgs(spec adapter.RunSpec) ([]string, error) {
-	mode, err := approvalMode(spec.PermissionMode)
+	mode, err := approvalMode(spec.PermissionMode, spec.Live)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"--prompt", "", "--output-format", "stream-json", "--approval-mode", mode,
-		// The documented headless switch for a folder Gemini CLI has not been
-		// told to trust (geminicli.com/docs/cli/trusted-folders). Without it a
-		// headless run exits 55 before it starts, and an untrusted folder
-		// connects no MCP server (ark:rein#119). GEMINI_CLI_TRUST_WORKSPACE is
-		// set as well (home.go).
-		"--skip-trust"}
+	// No --skip-trust: Gemini CLI 0.30.0 refuses it as an unknown argument.
+	// GEMINI_CLI_TRUST_WORKSPACE trusts the worktree instead (home.go).
+	args := []string{"--experimental-acp", "--approval-mode", mode}
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
 	}
 	return args, nil
 }
 
-// promptText is what goes on stdin. Gemini CLI has no flag for an appended
-// system prompt, so the standing instructions go first, as the contract asks.
-func promptText(spec adapter.RunSpec) string {
-	if spec.SystemPrompt == "" {
-		return spec.Prompt
-	}
-	return spec.SystemPrompt + "\n\n---\n\n" + spec.Prompt
-}
+// LiveSessions implements [adapter.LiveCapable]: asks reach Rein in the mode a
+// live build runs in (approvalMode).
+func (a *Adapter) LiveSessions() bool { return true }
 
 // Start implements [adapter.Adapter].
 func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Session, error) {
@@ -344,7 +336,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err != nil {
 		return nil, fmt.Errorf("gemini: %w", err)
 	}
-	s, err := a.startProcess(spec, bin, args, h, key)
+	s, err := a.startACP(ctx, spec, bin, args, h, key)
 	if err != nil {
 		h.remove()
 		return nil, err
