@@ -17,8 +17,9 @@ import (
 // shell command and a fetch are read; any other tool asks as unknown). On a
 // one-turn run nobody answers asks, so the permission mode does, and
 // read_only allows them: safe only where Start runs the agent in a sandbox
-// that refuses writes, as Grok's does. Not yet in the session: usage from
-// the prompt result, redaction of provider keys, the idle timeout.
+// that refuses writes, as Grok's does. The session enforces Timeouts.Idle
+// itself. Not yet in the session: usage from the prompt result, redaction of
+// provider keys.
 type Profile struct {
 	// Kind is the agent kind, the prefix of every error the session makes.
 	Kind string

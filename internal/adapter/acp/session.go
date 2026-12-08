@@ -317,6 +317,12 @@ func (s *Session) oneTurn() {
 	if s.wasInterrupted() && status == adapter.StatusSucceeded {
 		status = adapter.StatusInterrupted
 	}
+	s.mu.Lock()
+	timedOut := s.timedOut
+	s.mu.Unlock()
+	if timedOut != "" { // the idle guard's cancel, answered as cancelled
+		status, ferr = adapter.StatusTimedOut, fmt.Errorf("%s: %s", s.p.Kind, timedOut)
+	}
 	s.finish(status, ferr)
 }
 
@@ -520,6 +526,7 @@ func (s *Session) watch(idle time.Duration) {
 			_ = s.cancel()
 			_ = s.conn.Close()
 			s.killLater(10 * time.Second)
+			s.endedByUs()
 			return
 		}
 	}
@@ -836,6 +843,7 @@ func (s *Session) Respond(ctx context.Context, resp adapter.PermissionResponse) 
 	s.mu.Lock()
 	options, ok := s.asks[resp.ID]
 	delete(s.asks, resp.ID)
+	s.lastEvent = time.Now() // the idle guard counts from the answer
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("%s: no permission request %q is waiting", s.p.Kind, resp.ID)

@@ -630,3 +630,43 @@ func TestIdleTurnTimesOut(t *testing.T) {
 		t.Error("the idle guard sent no session/cancel")
 	}
 }
+
+// An ask open longer than Idle is the person thinking: answering it does not
+// end the session, and the guard counts from the answer.
+func TestIdleWaitsOutAnOpenAsk(t *testing.T) {
+	spec := liveSpec(t)
+	spec.Timeouts.Idle = 200 * time.Millisecond
+	s, _, err := start(t, spec, loadRecording(t, "install-asks")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventPermissionRequest)
+	time.Sleep(600 * time.Millisecond)
+	if err := s.Respond(t.Context(), adapter.PermissionResponse{ID: evs[len(evs)-1].Permission.ID}); err != nil {
+		t.Fatalf("the session ended while the ask was open: %v", err)
+	}
+	until(t, s, adapter.EventTurnEnd)
+	closeSession(t, s)
+}
+
+// A one-turn run gone quiet ends timed out, even when the agent answers the
+// guard's cancel as an ordinary cancelled turn.
+func TestOneTurnIdleTimesOut(t *testing.T) {
+	script := untilPrompt(loadRecording(t, "install-asks")[0])
+	promptID := script[len(script)-1].recID
+	script = append(script, op{await: "session/cancel"},
+		op{frame: map[string]json.RawMessage{"jsonrpc": json.RawMessage(`"2.0"`),
+			"result": json.RawMessage(`{"stopReason":"cancelled"}`)}, inResp: promptID})
+	spec := liveSpec(t)
+	spec.Live = false
+	spec.Timeouts.Idle = 300 * time.Millisecond
+	s, _, err := start(t, spec, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(t, s)
+	r, werr := s.Wait()
+	if r.Status != adapter.StatusTimedOut || werr == nil || !strings.Contains(werr.Error(), "no event from the agent") {
+		t.Errorf("end = %s / %v, want timed out", r.Status, werr)
+	}
+}
