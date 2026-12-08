@@ -80,11 +80,13 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 		return nil, s.mapErr(err)
 	}
 	s.Session = as
+	// The relay first: the session's events are already flowing, and an Emit
+	// waits on them.
+	go s.relay()
 	if spec.Effort != "" {
 		as.Emit(adapter.Event{Kind: adapter.EventProgress,
 			Text: fmt.Sprintf("effort %s was not applied: Gemini CLI has no effort setting", spec.Effort)})
 	}
-	go s.relay()
 	return s, nil
 }
 
