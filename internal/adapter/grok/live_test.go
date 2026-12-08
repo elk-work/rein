@@ -23,14 +23,19 @@ func (w exitOnClose) Close() error {
 	return err
 }
 
-// A live session ends its turn with a turn end, never the session: the same
-// process stays open for the next message until it is interrupted. No
-// multi-turn recording of Grok exists, so this replays the one-turn pong.
+// Live builds are off: full mode is yoloMode, so a build would never ask.
+func TestGrokServesNoLiveBuilds(t *testing.T) {
+	if live, ok := adapter.Adapter(New()).(adapter.LiveCapable); ok && live.LiveSessions() {
+		t.Fatal("grok serves live builds, whose asks would never arrive")
+	}
+}
+
+// The live path, through the grok profile though the runner never takes it
+// yet: a turn ends with a turn end, never the session, and the same process
+// stays open until it is interrupted. No multi-turn recording of Grok
+// exists, so this replays the one-turn pong.
 func TestLiveSessionOutlivesItsTurn(t *testing.T) {
 	a, _ := replayAdapter(t, "pong.jsonl")
-	if live, ok := adapter.Adapter(a).(adapter.LiveCapable); !ok || !live.LiveSessions() {
-		t.Fatal("grok does not serve live builds")
-	}
 	inner := a.spawn
 	a.spawn = func(ctx context.Context, spec adapter.RunSpec) (*process, error) {
 		proc, err := inner(ctx, spec)

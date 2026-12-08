@@ -129,11 +129,10 @@ func (a *Adapter) Manifest() adapter.Manifest {
 			"the packet's servers: every session runs under a private GROK_HOME, so " +
 			"the developer's own config.toml servers — the Elk connector that " +
 			"submitted a deliverable under his identity — do not load " +
-			"(ark:rein#21, home.go). Live builds (RunSpec.Live) hold one process across " +
-			"turns through the shared ACP session (internal/adapter/acp): a turn ends with a " +
-			"turn end, a message sent mid-turn waits and runs as the next turn, and Stop is " +
-			"session/cancel. Live mode is not yet verified against the real agent: no " +
-			"multi-turn recording of Grok exists.",
+			"(ark:rein#21, home.go). Live builds are off (LiveSessions is false): a build " +
+			"runs in full mode, which Grok can only express as yoloMode, so its asks, a " +
+			"git push included, would never arrive. Enabling them needs a probe of the " +
+			"real agent showing asks without yoloMode.",
 	}
 }
 
@@ -303,10 +302,12 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	return s, nil
 }
 
-// LiveSessions implements [adapter.LiveCapable]: a live session holds one
-// `grok agent stdio` across turns (acp.Session). A message sent mid-turn waits
-// and runs as the next turn.
-func (a *Adapter) LiveSessions() bool { return true }
+// LiveSessions implements [adapter.LiveCapable]: false. A build runs in full
+// mode, and full is yoloMode, Grok's only way to stop asking; so a live build
+// would never ask, not even for a git push, which must always ask. The live
+// path (acp.Session) is there; turning it on needs a probe of the real agent
+// showing asks without yoloMode.
+func (a *Adapter) LiveSessions() bool { return false }
 
 // permissionMode is how one Rein mode is expressed to Grok: a sandbox profile
 // for the process, and the session `_meta` flags.

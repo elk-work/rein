@@ -79,6 +79,8 @@ type Session struct {
 	stopping    bool
 	queued      []string
 	interrupted bool
+	lastEvent   time.Time // the agent's last word, for the idle guard
+	timedOut    string    // why the idle guard ended the session
 	result      adapter.Result
 	err         error
 }
@@ -222,10 +224,16 @@ func (s *Session) run() {
 			select {
 			case <-s.done:
 			case <-t.C:
+				s.mu.Lock()
+				s.timedOut = fmt.Sprintf("session exceeded its total timeout of %s", total)
+				s.mu.Unlock()
 				_ = s.Interrupt(context.Background())
-				s.finish(adapter.StatusTimedOut, fmt.Errorf("%s: session exceeded its total timeout of %s", s.p.Kind, total))
+				s.endedByUs()
 			}
 		}()
+	}
+	if idle := s.spec.Timeouts.Idle; idle > 0 {
+		go s.watch(idle)
 	}
 	if !s.spec.Live {
 		go s.oneTurn()
@@ -239,6 +247,9 @@ func (s *Session) run() {
 // ------------------------------------------------------------------ turns ---
 
 func (s *Session) prompt(text string) (json.RawMessage, error) {
+	s.mu.Lock()
+	s.lastEvent = time.Now()
+	s.mu.Unlock()
 	var res json.RawMessage
 	err := s.conn.Call(context.Background(), "session/prompt", map[string]any{
 		"sessionId": s.ID(), "prompt": []map[string]string{{"type": "text", "text": text}}}, &res)
@@ -293,6 +304,11 @@ func (s *Session) oneTurn() {
 		if s.wasInterrupted() {
 			status = adapter.StatusInterrupted
 		}
+		s.mu.Lock()
+		if s.timedOut != "" {
+			status = adapter.StatusTimedOut
+		}
+		s.mu.Unlock()
 		s.finish(status, s.startupError("session/prompt", err))
 		return
 	}
@@ -357,20 +373,28 @@ func (s *Session) liveTurn(text string) {
 			s.Emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: "the agent withdrew its ask",
 				Permission: &adapter.PermissionRequest{ID: id, Withdrawn: true}})
 		}
-		var rpcErr *RPCError
-		if err != nil && (!errors.As(err, &rpcErr) || rpcErr.Code == CodeRequestFailed) {
-			// The connection is gone; the process's exit ends the session.
+		if err != nil && s.conn.Closed() {
+			// The connection is gone, even with the process alive (a line
+			// that is not JSON ends the read loop): nothing more can arrive,
+			// so the session ends here rather than waiting on an exit.
 			s.mu.Lock()
 			s.inTurn = false
 			s.mu.Unlock()
+			if !s.endedByUs() {
+				s.finish(adapter.StatusFailed, s.startupError("session/prompt", err))
+			}
 			return
 		}
 		te := adapter.TurnEnd{}
 		switch {
 		case err != nil:
-			// The agent refused the prompt; the session survives it, and the
-			// person reads the agent's own words.
-			te.Text = rpcErr.Message
+			// The agent refused the prompt, whatever its code; the session
+			// survives it, and the person reads the agent's own words.
+			te.Text = err.Error()
+			var rpcErr *RPCError
+			if errors.As(err, &rpcErr) {
+				te.Text = rpcErr.Message
+			}
 		case !skipped:
 			if _, ferr := s.stopStatus(s.endTurn(res)); ferr != nil && !s.isStopping() {
 				te.Text = ferr.Error()
@@ -411,17 +435,104 @@ func (s *Session) StopTurn(ctx context.Context) error {
 	s.stopping, s.queued = true, nil
 	s.mu.Unlock()
 	s.cancelAsks()
-	return s.conn.Notify("session/cancel", map[string]any{"sessionId": s.ID()})
+	return s.cancel()
 }
 
+// cancelAsks answers every open ask cancelled. The writes happen outside the
+// lock: an agent that has stopped reading must not hold the session.
 func (s *Session) cancelAsks() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var ids []string
 	for id := range s.asks {
-		_ = s.conn.Reply(json.RawMessage(id), map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
-		s.withdrawn = append(s.withdrawn, id)
+		ids = append(ids, id)
 	}
+	s.withdrawn = append(s.withdrawn, ids...)
 	s.asks = map[string][]option{}
+	s.mu.Unlock()
+	for _, id := range ids {
+		_ = s.writeBounded(func() error {
+			return s.conn.Reply(json.RawMessage(id), map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+		})
+	}
+}
+
+// cancel sends session/cancel, best effort.
+func (s *Session) cancel() error {
+	id := s.ID()
+	return s.writeBounded(func() error {
+		return s.conn.Notify("session/cancel", map[string]any{"sessionId": id})
+	})
+}
+
+// writeBounded runs a write to the agent for at most writeBound: an agent
+// that has stopped reading its stdin blocks a write forever. A write still
+// blocked is left to the close or kill that follows.
+func (s *Session) writeBounded(write func() error) error {
+	errc := make(chan error, 1)
+	go func() { errc <- write() }()
+	select {
+	case err := <-errc:
+		return err
+	case <-time.After(writeBound):
+		return fmt.Errorf("%s: the agent is not reading its input", s.p.Kind)
+	}
+}
+
+const writeBound = 2 * time.Second
+
+// endedByUs reports whether an interrupt or the idle guard ended the
+// session, and if so finishes it as that: a failed prompt is then the end
+// asked for, not a fault.
+func (s *Session) endedByUs() bool {
+	s.mu.Lock()
+	interrupted, timedOut := s.interrupted, s.timedOut
+	s.mu.Unlock()
+	switch {
+	case timedOut != "":
+		s.finish(adapter.StatusTimedOut, fmt.Errorf("%s: %s", s.p.Kind, timedOut))
+	case interrupted:
+		s.finish(adapter.StatusInterrupted, nil)
+	default:
+		return false
+	}
+	return true
+}
+
+// watch is the idle guard, as opencode's: a turn with no word from the agent
+// for idle, while no ask waits on a person, is cancelled and the session ends
+// timed out. Between turns the person is thinking, not the agent gone silent.
+func (s *Session) watch(idle time.Duration) {
+	t := time.NewTicker(max(idle/10, 10*time.Millisecond))
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+		}
+		s.mu.Lock()
+		quiet := s.inTurn && len(s.asks) == 0 && time.Since(s.lastEvent) > idle
+		if quiet {
+			s.timedOut = fmt.Sprintf("no event from the agent for %s in a turn", idle)
+		}
+		s.mu.Unlock()
+		if quiet {
+			_ = s.cancel()
+			_ = s.conn.Close()
+			s.killLater(10 * time.Second)
+			return
+		}
+	}
+}
+
+func (s *Session) killLater(after time.Duration) {
+	go func() {
+		select {
+		case <-s.done:
+		case <-time.After(after):
+			s.proc.Kill()
+		}
+	}()
 }
 
 func (s *Session) isStopping() bool {
@@ -441,6 +552,7 @@ func (s *Session) wasInterrupted() bool {
 // OnNotification implements [Handler].
 func (s *Session) OnNotification(method string, params json.RawMessage) {
 	s.mu.Lock()
+	s.lastEvent = time.Now()
 	if s.replaying {
 		s.replayed++
 		s.mu.Unlock()
@@ -623,6 +735,9 @@ func (s *Session) OnRequest(id json.RawMessage, method string, params json.RawMe
 		_ = s.conn.ReplyError(id, CodeMethodNotFound, "rein: "+method+" is not implemented by this client")
 		return
 	}
+	s.mu.Lock()
+	s.lastEvent = time.Now()
+	s.mu.Unlock()
 	var p permissionParams
 	_ = json.Unmarshal(params, &p)
 	tc := p.ToolCall
@@ -632,7 +747,7 @@ func (s *Session) OnRequest(id json.RawMessage, method string, params json.RawMe
 		// allows too, because its sandbox has already refused the writes and
 		// a denial would only make the agent retry.
 		allow := s.spec.PermissionMode == adapter.PermissionFull || s.spec.PermissionMode == adapter.PermissionReadOnly
-		s.answer(id, p.Options, allow)
+		s.answer(id, p.Options, allow, true)
 		verb := "denied"
 		if allow {
 			verb = "auto-approved"
@@ -643,7 +758,7 @@ func (s *Session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	}
 	kind, unattended, sends := s.classify(tc.Kind, tc.RawInput)
 	if kind == "" {
-		s.answer(id, p.Options, true)
+		s.answer(id, p.Options, true, false)
 		return
 	}
 	s.mu.Lock()
@@ -674,12 +789,16 @@ func (s *Session) classify(kind string, input json.RawMessage) (ask string, unat
 	return askpolicy.Unknown, false, ""
 }
 
-// pick is the option to answer with: the once kind wanted, else the always
-// one.
-func pick(options []option, allow bool) (string, bool) {
+// pick is the option to answer with: the once kind wanted, else, with
+// standing, the always one. Only a permission mode answers standing: a
+// person's or the policy's answer is for this call alone.
+func pick(options []option, allow, standing bool) (string, bool) {
 	want := []string{"reject_once", "reject_always"}
 	if allow {
 		want = []string{"allow_once", "allow_always"}
+	}
+	if !standing {
+		want = want[:1]
 	}
 	for _, k := range want {
 		for _, o := range options {
@@ -693,9 +812,9 @@ func pick(options []option, allow bool) (string, bool) {
 
 // answer replies to an ask. With no option of the kind wanted it answers
 // cancelled, which never grants anything by accident.
-func (s *Session) answer(id json.RawMessage, options []option, allow bool) {
+func (s *Session) answer(id json.RawMessage, options []option, allow, standing bool) {
 	outcome := map[string]any{"outcome": "cancelled"}
-	if opt, ok := pick(options, allow); ok {
+	if opt, ok := pick(options, allow, standing); ok {
 		outcome = map[string]any{"outcome": "selected", "optionId": opt}
 	}
 	_ = s.conn.Reply(id, map[string]any{"outcome": outcome})
@@ -721,7 +840,7 @@ func (s *Session) Respond(ctx context.Context, resp adapter.PermissionResponse) 
 	if !ok {
 		return fmt.Errorf("%s: no permission request %q is waiting", s.p.Kind, resp.ID)
 	}
-	s.answer(json.RawMessage(resp.ID), options, resp.Allow)
+	s.answer(json.RawMessage(resp.ID), options, resp.Allow, false)
 	return nil
 }
 
@@ -737,11 +856,11 @@ func (s *Session) ID() string {
 // Events implements [adapter.Session].
 func (s *Session) Events() <-chan adapter.Event { return s.events }
 
-// Interrupt implements [adapter.Session]. A one-turn session sends
-// session/cancel, ACP's own interrupt, whose answer is the prompt returning
-// cancelled. A live session closes the agent's stdin, which ends an ACP agent
-// turn and all; it sends no cancel first, which would block on an agent that
-// has stopped reading. Killing the process is the backstop for both.
+// Interrupt implements [adapter.Session]. It sends session/cancel, ACP's own
+// interrupt, best effort and bounded; a one-turn session's answer is the
+// prompt returning cancelled. A live session then closes the agent's stdin,
+// which ends an ACP agent, turn and all. Killing the process is the backstop
+// for both.
 func (s *Session) Interrupt(ctx context.Context) error {
 	select {
 	case <-s.done:
@@ -751,20 +870,13 @@ func (s *Session) Interrupt(ctx context.Context) error {
 	s.mu.Lock()
 	s.interrupted = true
 	s.mu.Unlock()
-	var err error
+	s.cancelAsks()
+	err := s.cancel()
 	if s.spec.Live {
 		_ = s.conn.Close()
-	} else {
-		s.cancelAsks()
-		err = s.conn.Notify("session/cancel", map[string]any{"sessionId": s.ID()})
+		err = nil
 	}
-	go func() {
-		select {
-		case <-s.done:
-		case <-time.After(15 * time.Second):
-			s.proc.Kill()
-		}
-	}()
+	s.killLater(15 * time.Second)
 	return err
 }
 
@@ -794,8 +906,15 @@ func (s *Session) processExited(waitErr error) {
 			msg += "\nagent stderr:\n" + tail
 		}
 	}
+	s.mu.Lock()
+	timedOut := s.timedOut
+	s.mu.Unlock()
 	status := adapter.StatusFailed
-	if s.wasInterrupted() {
+	switch {
+	case timedOut != "":
+		s.finish(adapter.StatusTimedOut, fmt.Errorf("%s: %s", s.p.Kind, timedOut))
+		return
+	case s.wasInterrupted():
 		if s.spec.Live { // Interrupt closed its stdin: the end it asked for
 			s.finish(adapter.StatusInterrupted, nil)
 			return

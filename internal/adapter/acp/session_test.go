@@ -32,6 +32,7 @@ type op struct {
 	recID  string // the recorded id of the awaited client request
 	frame  map[string]json.RawMessage
 	inResp string // for a frame answering a client request: its recorded id
+	raw    string // or a line written as it is
 }
 
 // loadRecording splits a recording into one script per process.
@@ -172,6 +173,10 @@ func (p *peer) play(script []op) {
 			if !next(func(m Message) bool { return m.Method == "" && string(m.ID) == o.reply }) {
 				return
 			}
+		case o.raw != "":
+			p.outMu.Lock()
+			_, _ = io.WriteString(p.out, o.raw)
+			p.outMu.Unlock()
 		default:
 			frame := map[string]json.RawMessage{}
 			for k, v := range o.frame {
@@ -413,16 +418,215 @@ func TestStopTurnKeepsTheSession(t *testing.T) {
 
 func TestPick(t *testing.T) {
 	opts := []option{{OptionID: "r", Kind: "reject_once"}, {OptionID: "a", Kind: "allow_once"}}
-	if got, ok := pick(opts, true); !ok || got != "a" {
+	if got, ok := pick(opts, true, false); !ok || got != "a" {
 		t.Errorf("pick allow = %q/%v", got, ok)
 	}
-	if got, ok := pick(opts, false); !ok || got != "r" {
+	if got, ok := pick(opts, false, false); !ok || got != "r" {
 		t.Errorf("pick reject = %q/%v", got, ok)
 	}
-	if got, ok := pick([]option{{OptionID: "x", Kind: "allow_always"}}, true); !ok || got != "x" {
-		t.Errorf("pick falls back to always = %q/%v", got, ok)
+	always := []option{{OptionID: "x", Kind: "allow_always"}}
+	if got, ok := pick(always, true, true); !ok || got != "x" {
+		t.Errorf("a permission mode falls back to always = %q/%v", got, ok)
 	}
-	if _, ok := pick(nil, true); ok {
+	if got, ok := pick(always, true, false); ok {
+		t.Errorf("a once-only answer picked a standing grant %q", got)
+	}
+	if _, ok := pick(nil, true, true); ok {
 		t.Error("an empty option list produced a choice")
+	}
+}
+
+// untilPrompt is script up to and including the first prompt, then nothing.
+func untilPrompt(script []op) []op {
+	for i, o := range script {
+		if o.await == "session/prompt" {
+			return append([]op(nil), script[:i+1]...)
+		}
+	}
+	return script
+}
+
+// drain reads s to its end and returns its last event.
+func drain(t *testing.T, s *Session) adapter.Event {
+	t.Helper()
+	var last adapter.Event
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok {
+				return last
+			}
+			last = ev
+		case <-timeout:
+			t.Fatal("the session did not end")
+		}
+	}
+}
+
+// An install raises an install ask; the person's answer, either way, is the
+// once option, never a standing grant.
+func TestInstallAsks(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		s, p, err := start(t, liveSpec(t), loadRecording(t, "install-asks")[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs := until(t, s, adapter.EventPermissionRequest)
+		ask := evs[len(evs)-1].Permission
+		if ask.Kind != "install" {
+			t.Fatalf("ask = %+v, want an install ask", ask)
+		}
+		if err := s.Respond(t.Context(), adapter.PermissionResponse{ID: ask.ID, Allow: allow}); err != nil {
+			t.Fatal(err)
+		}
+		until(t, s, adapter.EventTurnEnd)
+		want := `"optionId":"reject"`
+		if allow {
+			want = `"optionId":"once"`
+		}
+		if got := p.answers(); len(got) != 1 || !strings.Contains(got[0], want) {
+			t.Errorf("allow=%v: answers = %v, want %s", allow, got, want)
+		}
+		closeSession(t, s)
+	}
+}
+
+// A stop with an ask open answers it cancelled and reports it withdrawn.
+func TestStopWithdrawsTheAsk(t *testing.T) {
+	s, p, err := start(t, liveSpec(t), loadRecording(t, "install-asks")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventPermissionRequest)
+	id := evs[len(evs)-1].Permission.ID
+	if err := s.StopTurn(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	evs = until(t, s, adapter.EventTurnEnd)
+	withdrawn := false
+	for _, ev := range evs {
+		if ev.Permission != nil && ev.Permission.ID == id && ev.Permission.Withdrawn {
+			withdrawn = true
+		}
+	}
+	if !withdrawn || !evs[len(evs)-1].TurnEnd.Stopped {
+		t.Errorf("events = %v, want the ask withdrawn and a stopped turn end", evs)
+	}
+	if got := p.answers(); len(got) != 1 || !strings.Contains(got[0], `"cancelled"`) {
+		t.Errorf("answers = %v, want cancelled", got)
+	}
+	closeSession(t, s)
+}
+
+// The policy answers a free command for this call only: offered nothing but
+// allow_always, it answers cancelled rather than grant a standing permission.
+func TestPolicyNeverGrantsAStandingPermission(t *testing.T) {
+	script := loadRecording(t, "install-asks")[0]
+	for i, o := range script {
+		var method string
+		_ = json.Unmarshal(o.frame["method"], &method)
+		if method == "session/request_permission" {
+			frame := map[string]json.RawMessage{}
+			for k, v := range o.frame {
+				frame[k] = v
+			}
+			frame["params"] = json.RawMessage(`{"sessionId":"s","toolCall":{"toolCallId":"t","title":"ls",` +
+				`"kind":"execute","rawInput":{"command":"ls"}},"options":[{"optionId":"always","kind":"allow_always"}]}`)
+			script[i].frame = frame
+		}
+	}
+	s, p, err := start(t, liveSpec(t), script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, s, adapter.EventTurnEnd)
+	if got := p.answers(); len(got) != 1 || !strings.Contains(got[0], `"cancelled"`) {
+		t.Errorf("answers = %v, want cancelled", got)
+	}
+	closeSession(t, s)
+}
+
+// A provider's refusal ends the turn in the provider's words; the session
+// takes the next message.
+func TestProviderRefusalEndsTheTurn(t *testing.T) {
+	s, _, err := start(t, liveSpec(t), loadRecording(t, "provider-refusal")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for turn := 0; turn < 2; turn++ {
+		if turn == 1 {
+			if err := s.Send(t.Context(), "again"); err != nil {
+				t.Fatalf("the session did not survive the refusal: %v", err)
+			}
+		}
+		evs := until(t, s, adapter.EventTurnEnd)
+		if te := evs[len(evs)-1].TurnEnd; !strings.Contains(te.Text, "This request requires more credits") {
+			t.Errorf("turn end = %+v, want the provider's words", te)
+		}
+	}
+	closeSession(t, s)
+}
+
+// A prompt answered with -32000, the code the connection also uses for its
+// own end, is still the agent refusing: the turn ends, the session lives.
+func TestRequestFailedCodeEndsOnlyTheTurn(t *testing.T) {
+	script := loadRecording(t, "provider-refusal")[0]
+	for i, o := range script {
+		if e, ok := o.frame["error"]; ok {
+			frame := map[string]json.RawMessage{}
+			for k, v := range o.frame {
+				frame[k] = v
+			}
+			frame["error"] = json.RawMessage(strings.Replace(string(e), "-32603", "-32000", 1))
+			script[i].frame = frame
+		}
+	}
+	s, _, err := start(t, liveSpec(t), script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if te := evs[len(evs)-1].TurnEnd; !strings.Contains(te.Text, "This request requires more credits") {
+		t.Errorf("turn end = %+v, want the agent's message", te)
+	}
+	if err := s.Send(t.Context(), "again"); err != nil {
+		t.Fatalf("the session did not survive: %v", err)
+	}
+	closeSession(t, s)
+}
+
+// A line that is not JSON ends the read loop while the process lives: the
+// session ends failed rather than wait on a turn that can never end.
+func TestGarbageOnStdoutEndsTheSession(t *testing.T) {
+	script := append(untilPrompt(loadRecording(t, "install-asks")[0]), op{raw: "not json\n"})
+	s, _, err := start(t, liveSpec(t), script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := drain(t, s)
+	r, werr := s.Wait()
+	if last.Kind != adapter.EventError || r.Status != adapter.StatusFailed || werr == nil {
+		t.Errorf("end = %v / %s / %v, want failed", last.Kind, r.Status, werr)
+	}
+}
+
+// A turn with no word from the agent for Timeouts.Idle ends the session
+// timed out.
+func TestIdleTurnTimesOut(t *testing.T) {
+	spec := liveSpec(t)
+	spec.Timeouts.Idle = 300 * time.Millisecond
+	s, p, err := start(t, spec, untilPrompt(loadRecording(t, "install-asks")[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := drain(t, s)
+	r, werr := s.Wait()
+	if last.Kind != adapter.EventError || r.Status != adapter.StatusTimedOut || werr == nil ||
+		!strings.Contains(werr.Error(), "no event from the agent for 300ms") {
+		t.Errorf("end = %v / %s / %v, want timed out", last.Kind, r.Status, werr)
+	}
+	if len(p.sent("session/cancel")) != 1 {
+		t.Error("the idle guard sent no session/cancel")
 	}
 }
