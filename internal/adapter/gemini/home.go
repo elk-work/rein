@@ -120,7 +120,7 @@ func keyAuth(geminiDir string, storedKey bool) (map[string]any, error) {
 		return map[string]any{"selectedType": apiKeyAuth, "enforcedType": apiKeyAuth}, nil
 	}
 	if auth != nil {
-		return nil, notSetUp("its settings choose a Google sign-in, which Rein never drives, and it has no key")
+		return nil, notSetUp("its settings choose a Google sign-in, which a run never uses, and it has no key")
 	}
 	return nil, notSetUp("it has no Google AI Studio or Google Cloud key")
 }
@@ -353,7 +353,7 @@ func checkAuthFile(path, who, what string, allowed ...string) error {
 		Legacy any `json:"selectedAuthType"`
 	}
 	if err := json.Unmarshal(stripJSONComments(raw), &s); err != nil {
-		return refusal(who, what+" is not JSON Rein can read, so its sign-in cannot be checked")
+		return refusal(who, what+" cannot be read as settings, so its sign-in cannot be checked")
 	}
 	for _, k := range []string{"selectedType", "enforcedType"} {
 		if v, ok := s.Security.Auth[k]; ok {

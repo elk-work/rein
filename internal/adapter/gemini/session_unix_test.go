@@ -275,6 +275,23 @@ func TestAMissingKeyIsNotSetUp(t *testing.T) {
 	}
 }
 
+// What the real Gemini CLI says over ACP with no key (0.30.0 and 0.73.0,
+// probed with the integration test): session/new fails, and Start says it
+// is not set up.
+func TestAMissingKeyOverACPIsNotSetUp(t *testing.T) {
+	raw, err := os.ReadFile("testdata/acp-yolo.jsonl")
+	must(t, err)
+	lines := strings.Split(string(raw), "\n")
+	lines[3] = `{"dir": "in", "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Gemini API key is missing or not configured."}}}`
+	fix := filepath.Join(t.TempDir(), "nokey.jsonl")
+	must(t, os.WriteFile(fix, []byte(strings.Join(lines[:4], "\n")), 0o600))
+	bin, _ := fakeGemini(t, fix)
+	_, err = testAdapter(t, bin).Start(context.Background(), baseSpec(t))
+	if !errors.Is(err, adapter.ErrLoginRequired) || !strings.Contains(err.Error(), NotSetUpLine) {
+		t.Fatalf("err=%v, want the not-set-up line", err)
+	}
+}
+
 // A computer whose Gemini CLI system settings choose a sign-in is refused
 // before anything starts.
 func TestSystemSettingsThatChooseASignInAreRefused(t *testing.T) {

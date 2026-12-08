@@ -2,7 +2,6 @@ package gemini
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -38,7 +37,9 @@ type session struct {
 var signInMarkers = []string{"Opening authentication page", "Waiting for auth", "Code Assist login required",
 	"Please visit the following URL to authorize"}
 
-const noKeyMarker = "must specify the GEMINI_API_KEY"
+// noKeyMarkers are Gemini CLI's words when it has no key: the stream-json
+// path's, and over ACP session/new's (0.30.0 and 0.73.0, probed).
+var noKeyMarkers = []string{"must specify the GEMINI_API_KEY", "Gemini API key is missing"}
 
 // heartbeat is how often a long stream of text reaches the run as progress.
 const heartbeat = 5 * time.Second
@@ -61,7 +62,8 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 			cmd.Env = h.childEnv(spec.InheritedEnv(), spec.Env, key)
 			setProcAttr(cmd)
 			// A Google sign-in nobody is there to finish stops the session at once.
-			stderr.onSignIn = func() { s.signIn.Store(true); kill(cmd) }
+			exited := make(chan struct{})
+			stderr.onSignIn = func() { s.signIn.Store(true); kill(cmd, exited) }
 			cmd.Stderr = stderr
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
@@ -76,11 +78,11 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 			}
 			var once sync.Once
 			var waitErr error
-			waitProc = func() error { once.Do(func() { waitErr = cmd.Wait() }); return waitErr }
+			waitProc = func() error { once.Do(func() { waitErr = cmd.Wait(); close(exited) }); return waitErr }
 			return &acp.Process{Stdin: stdin, Stdout: stdout,
 				Stderr:   func() string { return lastLines(s.red.String(stderr.String()), 20) },
 				Wait:     waitProc,
-				Kill:     func() { kill(cmd) },
+				Kill:     func() { kill(cmd, exited) },
 				ExitCode: func() int { return exitCode(cmd) },
 				Cleanup:  h.remove}, nil
 		}}
@@ -109,10 +111,17 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 }
 
 // kill ends the process group, twice: a child forked at the instant of the
-// first SIGKILL can miss it and keep stdout open.
-func kill(cmd *exec.Cmd) {
+// first SIGKILL can miss it and keep stdout open. Not the second time once
+// the process has been waited for: its group id may be another's by then.
+func kill(cmd *exec.Cmd, exited <-chan struct{}) {
 	_ = killProcess(cmd)
-	time.AfterFunc(killRepeat, func() { _ = killProcess(cmd) })
+	time.AfterFunc(killRepeat, func() {
+		select {
+		case <-exited:
+		default:
+			_ = killProcess(cmd)
+		}
+	})
 }
 
 const killRepeat = 250 * time.Millisecond
@@ -131,17 +140,30 @@ func (s *session) mapErr(err error) error {
 		return nil
 	}
 	if s.signIn.Load() {
-		return notSetUp("Gemini CLI started a Google sign-in, which Rein never drives")
+		return notSetUp("Gemini CLI started a Google sign-in, which a run never uses")
 	}
 	text := s.red.String(err.Error())
-	if strings.Contains(strings.ToLower(text+s.stderr.String()), strings.ToLower(noKeyMarker)) {
-		return notSetUp("Gemini CLI found no Gemini API key on this computer")
+	said := strings.ToLower(text + s.stderr.String())
+	for _, m := range noKeyMarkers {
+		if strings.Contains(said, strings.ToLower(m)) {
+			return notSetUp("Gemini CLI found no Gemini API key on this computer")
+		}
 	}
 	if text != err.Error() {
-		return errors.New(text)
+		return &redacted{text: text, err: err}
 	}
 	return err
 }
+
+// redacted is an error with a stored key taken out of its words, and its
+// chain kept, so the run loop still routes it.
+type redacted struct {
+	text string
+	err  error
+}
+
+func (e *redacted) Error() string { return e.text }
+func (e *redacted) Unwrap() error { return e.err }
 
 // relay passes the session's events on with a stored key redacted from every
 // field that carries the agent's words.

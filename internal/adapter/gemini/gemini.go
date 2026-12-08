@@ -323,7 +323,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		return nil, err
 	}
 	if len(spec.AllowedTools) > 0 || len(spec.DeniedTools) > 0 {
-		return nil, fmt.Errorf("%w: Rein drives no per-run tool list for Gemini CLI, so a run that narrows its tools cannot be honoured",
+		return nil, fmt.Errorf("%w: a Gemini CLI run takes no list of tools, so a run that narrows its tools cannot be honoured",
 			adapter.ErrNotSupported)
 	}
 	// Optional: with none, Gemini CLI runs on its own key setup.
