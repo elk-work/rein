@@ -24,6 +24,11 @@ import (
 // to launchd). Whatever listens on TCP among them and answers `GET /`, at the
 // address it listens on, with HTML is the app; the lowest such port wins.
 // That holds for any runtime and any framework.
+//
+// Never the coding agent itself: Rein starts it in the build's folder, and
+// one (`opencode acp`) serves its own web page on a loopback port. The agent
+// is Rein's own child; anything the build starts is the agent's child or
+// launchd's, so a listener whose parent is Rein is skipped (2026-12-07).
 
 // previewGetTimeout bounds each port's `GET /`.
 const previewGetTimeout = 2 * time.Second
@@ -51,7 +56,7 @@ func scanPreview(ctx context.Context, dir string) preview {
 			pids[pid] = true
 		}
 	}
-	ls, err := listeningOn(ctx, pids)
+	ls, err := listeningOn(ctx, pids, self)
 	if err != nil {
 		return preview{}
 	}
@@ -71,8 +76,9 @@ type listener struct {
 // or every address.
 var loopbackHosts = map[string]bool{"127.0.0.1": true, "[::1]": true, "*": true}
 
-// listeningOn is what pids listen on, by port.
-func listeningOn(ctx context.Context, pids map[int]bool) ([]listener, error) {
+// listeningOn is what pids listen on, by port, but for the processes whose
+// parent is agentParent (the coding agents Rein started).
+func listeningOn(ctx context.Context, pids map[int]bool, agentParent int) ([]listener, error) {
 	if len(pids) == 0 {
 		return nil, nil
 	}
@@ -82,7 +88,7 @@ func listeningOn(ctx context.Context, pids map[int]bool) ([]listener, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", strings.Join(list, ","), "-Fpn").Output()
+	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", strings.Join(list, ","), "-FpRn").Output()
 	if len(out) == 0 && err != nil {
 		// lsof exits 1 when nothing matched, which is an answer.
 		if _, ok := err.(*exec.ExitError); ok {
@@ -90,19 +96,23 @@ func listeningOn(ctx context.Context, pids map[int]bool) ([]listener, error) {
 		}
 		return nil, err
 	}
-	return parseListening(string(out), pids), nil
+	return parseListening(string(out), pids, agentParent), nil
 }
 
-// parseListening reads lsof -Fpn (`p501`, then `n*:5173`, `n127.0.0.1:3000`,
-// `n[::1]:24678`), keeping only the sockets of pids, ordered by port.
-func parseListening(out string, pids map[int]bool) []listener {
+// parseListening reads lsof -FpRn (`p501`, `R400`, then `n*:5173`,
+// `n127.0.0.1:3000`, `n[::1]:24678`), keeping only the sockets of pids whose
+// parent is not agentParent, ordered by port.
+func parseListening(out string, pids map[int]bool, agentParent int) []listener {
 	var ls []listener
-	pid := 0
+	pid, parent := 0, 0
 	for _, line := range strings.Split(out, "\n") {
 		switch {
 		case strings.HasPrefix(line, "p"):
 			pid, _ = strconv.Atoi(line[1:])
-		case strings.HasPrefix(line, "n") && pids[pid]:
+			parent = 0
+		case strings.HasPrefix(line, "R"):
+			parent, _ = strconv.Atoi(line[1:])
+		case strings.HasPrefix(line, "n") && pids[pid] && parent != agentParent:
 			i := strings.LastIndexByte(line, ':')
 			p, err := strconv.Atoi(line[i+1:])
 			if i <= 1 || err != nil || p <= 0 || !loopbackHosts[line[1:i]] {

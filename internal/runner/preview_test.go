@@ -3,9 +3,9 @@
 package runner
 
 import (
+	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,11 +25,14 @@ import (
 // process working inside the build's folder, lowest port first.
 
 func TestListeningPortsParsesLsof(t *testing.T) {
-	out := "p501\nf12\nn*:5173\np502\nf8\nn127.0.0.1:3000\nf9\nn[::1]:24678\nf10\nn*:5173\np999\nf3\nn127.0.0.1:80\np501\nf4\nn192.168.1.5:9000\n"
-	got := parseListening(out, map[int]bool{501: true, 502: true})
+	// 503 is the coding agent Rein started (its parent is Rein, 400): its own
+	// server is never the Preview, the build's servers (parent 1 or 503) are.
+	out := "p501\nR503\nf12\nn*:5173\np502\nR1\nf8\nn127.0.0.1:3000\nf9\nn[::1]:24678\nf10\nn*:5173\n" +
+		"p999\nR1\nf3\nn127.0.0.1:80\np501\nR503\nf4\nn192.168.1.5:9000\np503\nR400\nf5\nn127.0.0.1:2000\n"
+	got := parseListening(out, map[int]bool{501: true, 502: true, 503: true}, 400)
 	want := []listener{{502, "127.0.0.1", 3000}, {501, "*", 5173}, {502, "*", 5173}, {502, "[::1]", 24678}}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("listeners = %+v, want %+v (and never another process's port 80)", got, want)
+		t.Errorf("listeners = %+v, want %+v (never another process's port 80, never the agent's 2000)", got, want)
 	}
 }
 
@@ -105,38 +109,67 @@ func TestPreviewProbesTheBuildsOwnAddress(t *testing.T) {
 	}
 }
 
+// htmlServerIn starts a static HTML server working in dir and returns its
+// port. As a direct child of the test it stands in for the coding agent Rein
+// starts; viaShell makes it a grandchild, as the servers a build starts are.
+//
+// Not `python3 -m http.server`: its HTTPServer.server_bind calls
+// socket.getfqdn between bind and listen, a reverse lookup that hangs on
+// hosted macOS runners (CI, 2026-12-07: the socket sat bound, never
+// listening, for the whole 20 s). TCPServer binds and listens at once.
+func htmlServerIn(t *testing.T, dir string, viaShell bool) (port, pid int) {
+	t.Helper()
+	py := "import http.server as h, socketserver as s; " +
+		"srv = s.TCPServer(('127.0.0.1', 0), h.SimpleHTTPRequestHandler); " +
+		"print(srv.server_address[1], flush=True); srv.serve_forever()"
+	cmd := exec.Command("python3", "-c", py)
+	if viaShell {
+		cmd = exec.Command("sh", "-c", `python3 -c "$0" & wait`, py)
+	}
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() })
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatalf("the server never said its port: %v", err)
+	}
+	port, err = strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port, cmd.Process.Pid
+}
+
 func TestPreviewFindsAServerStartedInTheWorktree(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not on PATH")
 	}
 	dir := t.TempDir()
-	// Not `python3 -m http.server`: its HTTPServer.server_bind calls
-	// socket.getfqdn between bind and listen, a reverse lookup that hangs on
-	// hosted macOS runners (CI, 2026-12-07: the socket sat bound, never
-	// listening, for the whole 20 s). TCPServer binds and listens at once.
-	cmd := exec.Command("python3", "-c", "import http.server as h, socketserver as s; "+
-		"s.TCPServer(('127.0.0.1', 0), h.SimpleHTTPRequestHandler).serve_forever()")
-	cmd.Dir = dir
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	// The agent's own page (OpenCode serves one, 2026-12-07) is never the
+	// Preview, whatever its port.
+	agentPort, _ := htmlServerIn(t, dir, false)
+	port, pid := htmlServerIn(t, dir, true)
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		if p := scanPreview(context.Background(), dir); p.port > 0 && strings.HasPrefix(p.url, "http://127.0.0.1:") {
+		p := scanPreview(context.Background(), dir)
+		if p.port == agentPort {
+			t.Fatalf("the Preview is the agent's own server on %d", agentPort)
+		}
+		if p.port == port && p.url == "http://127.0.0.1:"+strconv.Itoa(port)+"/" {
 			return
 		}
 		if time.Now().After(deadline) {
 			procs, perr := worktree.ProcessesIn(dir)
-			ls, lerr := listeningOn(context.Background(), map[int]bool{cmd.Process.Pid: true})
-			var gets []string
-			for _, l := range ls {
-				ct, err := getContentType("http://" + l.host + ":" + strconv.Itoa(l.port) + "/")
-				gets = append(gets, fmt.Sprintf("%s:%d %q %v", l.host, l.port, ct, err))
-			}
-			raw, rerr := exec.Command("lsof", "-nP", "-a", "-iTCP", "-p", strconv.Itoa(cmd.Process.Pid), "-Fpn").CombinedOutput()
-			t.Fatalf("the server in the worktree was never found (pid %d; processes in %s: %q, %v; listening %+v %v; gets %q; lsof %q %v)",
-				cmd.Process.Pid, dir, procs, perr, ls, lerr, gets, raw, rerr)
+			raw, rerr := exec.Command("lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-g", strconv.Itoa(pid), "-FpRn").CombinedOutput()
+			t.Fatalf("the server in the worktree was never found (got %+v, want %d; processes in %s: %q, %v; lsof %q %v)",
+				p, port, dir, procs, perr, raw, rerr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

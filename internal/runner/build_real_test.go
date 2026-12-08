@@ -67,15 +67,18 @@ func startServer(t *testing.T, dir string) (cmd *exec.Cmd, done <-chan struct{})
 	}
 	addr := ln.Addr().String()
 	_ = ln.Close()
-	cmd = exec.Command("python3", "-m", "http.server", strings.TrimPrefix(addr, "127.0.0.1:"), "--bind", "127.0.0.1")
+	// Through a shell, so the server is a grandchild as an agent's is: a
+	// child of Rein's own is the agent itself, never the Preview.
+	cmd = exec.Command("sh", "-c", `"$@" & wait`, "sh",
+		"python3", "-m", "http.server", strings.TrimPrefix(addr, "127.0.0.1:"), "--bind", "127.0.0.1")
 	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no terminal, as an agent's server
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no terminal, as an agent's server; kill the group
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	gone := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(gone) }()
-	t.Cleanup(func() { _ = cmd.Process.Kill(); <-gone })
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); <-gone })
 	eventually(t, "the server serving", time.Minute, func() bool {
 		c, err := net.DialTimeout("tcp", addr, time.Second)
 		if err == nil {
@@ -186,7 +189,7 @@ func TestPreviewReportsOnlyChanges(t *testing.T) {
 	if got := h.previewPorts(); len(got) != 1 {
 		t.Fatalf("an unchanged preview was sent again: %v", got)
 	}
-	_ = cmd.Process.Kill()
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	<-gone
 	eventually(t, "the preview cleared", 90*time.Second, func() bool { return len(h.previewPorts()) == 2 })
 	if got := h.previewPorts(); got[1] != 0 {
