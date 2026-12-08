@@ -1623,3 +1623,355 @@ func TestAutonomyAutoMovesIntoTheSandbox(t *testing.T) {
 		t.Errorf("responses = %+v, want only the unknown call allowed", r)
 	}
 }
+
+// Sessions that survive restarts and hibernate when idle (scout plan
+// 2026-12-08-ao-borrow-list, Task B2).
+
+// fastBuildTick shortens a build's tick and puts its clock under the test.
+func fastBuildTick(t *testing.T) *sleepClock {
+	t.Helper()
+	clock := &sleepClock{wall: time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC), awake: time.Hour}
+	t.Cleanup(runner.SetBuildClock(clock))
+	old := *runner.BuildTick
+	*runner.BuildTick = 10 * time.Millisecond
+	t.Cleanup(func() { *runner.BuildTick = old })
+	return clock
+}
+
+func (c *sleepClock) pass(d time.Duration) {
+	c.mu.Lock()
+	c.awake += d
+	c.mu.Unlock()
+}
+
+// A build with nothing happening for 30 minutes stops its session and keeps
+// its record; the next message resumes the same session.
+func TestBuildHibernatesAfterIdleAndResumesOnComment(t *testing.T) {
+	clock := fastBuildTick(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	first := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+
+	clock.pass(29 * time.Minute)
+	time.Sleep(100 * time.Millisecond)
+	if n := first.Interrupts(); n != 0 {
+		t.Fatalf("the session stopped after 29 idle minutes (%d)", n)
+	}
+	clock.pass(2 * time.Minute)
+	waitFor(t, "the session hibernated", func() bool { return first.Interrupts() == 1 })
+	if _, err := os.Stat(filepath.Join(h.state(), "builds", "run-1.json")); err != nil {
+		t.Fatalf("hibernating lost the record: %v", err)
+	}
+
+	b.push(comment("wake up and carry on"))
+	second := h.session(1)
+	if sp := second.Spec(); sp.ResumeID != first.ID() {
+		t.Errorf("resume id = %q, want the same session %q", sp.ResumeID, first.ID())
+	}
+	waitFor(t, "the message in the resumed session", func() bool {
+		sent := second.Sent()
+		return len(sent) == 1 && strings.Contains(sent[0], "wake up and carry on")
+	})
+	waitFor(t, "the second turn's end", func() bool { return len(h.reports("turn_end")) == 2 })
+	if got := h.reports("turn_end"); got[1] != "Done for now" {
+		t.Errorf("turn ends = %q", got)
+	}
+	for _, c := range h.elk.CallsTo("update_build") {
+		if c.Arg("trouble") != "" {
+			t.Errorf("hibernating showed trouble %q", c.Arg("trouble"))
+		}
+	}
+	if n := len(h.agent.Sessions()); n != 2 {
+		t.Errorf("sessions = %d, want the first and one resume", n)
+	}
+}
+
+// A turn a restart cut short is continued in the resumed session, not
+// closed as Stopped. An open ask is still retracted.
+func TestRestartMidTurnContinuesTurn(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"queue"`, `"in_turn":true,"open_ask":true,"queue"`, 1))
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	if sp := s.Spec(); sp.ResumeID != "sess-1" {
+		t.Fatalf("resume id = %q", sp.ResumeID)
+	}
+	waitFor(t, "the continue", func() bool { return len(s.Sent()) == 1 })
+	if got := s.Sent()[0]; got != "The app restarted during your last turn. Continue where you left off." {
+		t.Errorf("sent = %q", got)
+	}
+	waitFor(t, "the continued turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	if got := h.reports("turn_end"); got[0] != "Done for now" {
+		t.Errorf("turn ends = %q, want the continued turn's own end and no Stopped", got)
+	}
+	if n := len(h.reports("retract")); n != 1 {
+		t.Errorf("retracts = %d, want the open ask retracted", n)
+	}
+}
+
+// An upgrade lets a running turn finish before the restart.
+func TestUpgradeWaitsForTurnEnd(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	r, stop := h.startRunner(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the turn under way", func() bool { return len(h.reports("say")) == 1 })
+	r.DrainForTest("test: a newer Rein is installed")
+	time.Sleep(200 * time.Millisecond)
+	if s.StopTurns() != 0 || s.Interrupts() != 0 {
+		t.Fatalf("the upgrade cut the turn short (stops %d, interrupts %d)", s.StopTurns(), s.Interrupts())
+	}
+	if err := s.Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the build to let go", func() bool { return s.Interrupts() == 1 })
+	if err := stop(); !errors.Is(err, runner.ErrRestartForUpgrade) {
+		t.Fatalf("Run returned %v, want the restart", err)
+	}
+	if got := h.reports("turn_end"); len(got) != 1 || got[0] != "Done for now" {
+		t.Errorf("turn ends = %q", got)
+	}
+	blob, err := os.ReadFile(filepath.Join(h.state(), "builds", "run-1.json"))
+	if err != nil || strings.Contains(string(blob), `"in_turn": true`) {
+		t.Errorf("record = %s (%v), want the finished turn closed", blob, err)
+	}
+}
+
+// The wait is bounded: after 20 minutes the turn is stopped and left for
+// the next start to continue.
+func TestUpgradeStopsATurnAfterTwentyMinutes(t *testing.T) {
+	clock := fastBuildTick(t)
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	r, stop := h.startRunner(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the turn under way", func() bool { return len(h.reports("say")) == 1 })
+	r.DrainForTest("test: a newer Rein is installed")
+	time.Sleep(100 * time.Millisecond)
+	if s.StopTurns() != 0 {
+		t.Fatal("the upgrade stopped the turn at once")
+	}
+	clock.pass(21 * time.Minute)
+	waitFor(t, "the turn stopped", func() bool { return s.StopTurns() == 1 && s.Interrupts() == 1 })
+	if err := stop(); !errors.Is(err, runner.ErrRestartForUpgrade) {
+		t.Fatalf("Run returned %v, want the restart", err)
+	}
+	blob, err := os.ReadFile(filepath.Join(h.state(), "builds", "run-1.json"))
+	if err != nil || !strings.Contains(string(blob), `"in_turn": true`) {
+		t.Errorf("record = %s (%v), want the turn kept for the next start", blob, err)
+	}
+}
+
+// A goal set on a hibernated build resumes the same session for it.
+func TestGoalWakesAHibernatedBuild(t *testing.T) {
+	clock := fastBuildTick(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	first := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	clock.pass(31 * time.Minute)
+	waitFor(t, "the session hibernated", func() bool { return first.Interrupts() == 1 })
+
+	b.setGoal(1, goalText)
+	second := h.session(1)
+	if sp := second.Spec(); sp.ResumeID != first.ID() {
+		t.Errorf("resume id = %q, want the same session %q", sp.ResumeID, first.ID())
+	}
+	waitFor(t, "the goal set", func() bool { return len(second.Goals()) == 1 })
+	for _, s := range h.reports("step") {
+		if strings.Contains(s, "isn't running") {
+			t.Errorf("step = %q", s)
+		}
+	}
+}
+
+// writeTurnRecord writes a build record with a turn the last start left
+// open, plus extra fields.
+func writeTurnRecord(t *testing.T, h *harness, extra string) string {
+	t.Helper()
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	writeRecord(t, h, filepath.Join(t.TempDir(), "wt"))
+	path := filepath.Join(h.state(), "builds", "run-1.json")
+	blob, _ := os.ReadFile(path)
+	blob = []byte(strings.Replace(string(blob), `"queue"`, `"in_turn":true,`+extra+`"queue"`, 1))
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func recordSays(t *testing.T, path, want string) bool {
+	t.Helper()
+	blob, _ := os.ReadFile(path)
+	return strings.Contains(string(blob), want)
+}
+
+// The vendor reports a lost session only after the resume starts. A continue
+// sent to it ends the turn as Stopped: no new session re-runs the work order.
+func TestRestartContinueToALostSessionEndsTheTurn(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return nil } // the turn stays open
+	path := writeTurnRecord(t, h, "")
+	h.startLoop(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the continue", func() bool { return len(s.Sent()) == 1 })
+	s.End(fmt.Errorf("%w: gone", adapter.ErrSessionNotFound))
+	waitFor(t, "Stopped", func() bool { return slices.Contains(h.reports("turn_end"), "Stopped") })
+	waitFor(t, "the turn closed in the record", func() bool { return !recordSays(t, path, `"in_turn": true`) })
+	time.Sleep(100 * time.Millisecond)
+	if n := len(h.agent.Sessions()); n != 1 {
+		t.Errorf("sessions = %d, want the lost resume alone", n)
+	}
+}
+
+// The same for a goal that woke a hibernated build: the goal stops with the
+// turn.
+func TestGoalWakeOfALostSessionStopsTheGoal(t *testing.T) {
+	clock := fastBuildTick(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = onGoal() // the goal's turn stays open
+	h.startLoop(runner.Options{})
+	first := h.session(0)
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	clock.pass(31 * time.Minute)
+	waitFor(t, "the session hibernated", func() bool { return first.Interrupts() == 1 })
+	b.setGoal(1, goalText)
+	second := h.session(1)
+	waitFor(t, "working", func() bool { return slices.Contains(h.goalStates(), "working") })
+	second.End(fmt.Errorf("%w: gone", adapter.ErrSessionNotFound))
+	waitFor(t, "Stopped", func() bool { return slices.Contains(h.reports("turn_end"), "Stopped") })
+	waitFor(t, "the goal stopped", func() bool {
+		states := h.goalStates()
+		return states[len(states)-1] == "stopped"
+	})
+	if n := len(h.agent.Sessions()); n != 2 {
+		t.Errorf("sessions = %d, want no new session", n)
+	}
+}
+
+// A turn is continued across at most two restarts in a row; the third
+// closes it.
+func TestRestartContinuesAtMostTwice(t *testing.T) {
+	t.Run("second", func(t *testing.T) {
+		h := newHarness(t)
+		h.buildElk(nil)
+		h.agent.Turn = func(string) []adapter.Event { return nil }
+		path := writeTurnRecord(t, h, `"continues":1,`)
+		h.startLoop(runner.Options{})
+		waitFor(t, "the continue", func() bool { return len(h.session(0).Sent()) == 1 })
+		waitFor(t, "counted", func() bool { return recordSays(t, path, `"continues": 2`) })
+	})
+	t.Run("third", func(t *testing.T) {
+		h := newHarness(t)
+		h.buildElk(nil)
+		path := writeTurnRecord(t, h, `"continues":2,`)
+		h.startLoop(runner.Options{})
+		waitFor(t, "Stopped", func() bool { return slices.Contains(h.reports("turn_end"), "Stopped") })
+		waitFor(t, "the record cleared", func() bool {
+			return !recordSays(t, path, `"in_turn"`) && !recordSays(t, path, `"continues"`)
+		})
+		if n := len(h.session(0).Sent()); n != 0 {
+			t.Errorf("sent %d, want no third continue", n)
+		}
+	})
+}
+
+// A turn left open with no session to resume ends Stopped.
+func TestRestartWithNoSessionStopsTheTurn(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	h.agent.StartErr = errors.New("claude is not installed")
+	path := writeTurnRecord(t, h, "")
+	h.startLoop(runner.Options{})
+	waitFor(t, "Stopped", func() bool { return slices.Contains(h.reports("turn_end"), "Stopped") })
+	waitFor(t, "the turn closed in the record", func() bool { return !recordSays(t, path, `"in_turn"`) })
+}
+
+// A build with a Preview up, or an open ask, does not hibernate.
+func TestBuildDoesNotHibernateWithAPreviewOrAnAsk(t *testing.T) {
+	t.Run("preview", func(t *testing.T) {
+		clock := fastBuildTick(t)
+		t.Cleanup(runner.SetPreviewScan(func(string) (int, string) { return 5173, "http://localhost:5173" }))
+		h := newHarness(t)
+		h.buildElk(nil)
+		h.startLoop(runner.Options{})
+		s := h.session(0)
+		waitFor(t, "the Preview", func() bool {
+			for _, c := range h.elk.CallsTo("update_build") {
+				if c.Arg("preview_url") != "" {
+					return true
+				}
+			}
+			return false
+		})
+		clock.pass(31 * time.Minute)
+		time.Sleep(150 * time.Millisecond)
+		if n := s.Interrupts(); n != 0 {
+			t.Errorf("a build with a Preview hibernated (%d)", n)
+		}
+	})
+	t.Run("ask", func(t *testing.T) {
+		clock := fastBuildTick(t)
+		h := newHarness(t)
+		h.buildElk(nil)
+		h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{askTurn("p1")} }
+		h.startLoop(runner.Options{})
+		s := h.session(0)
+		waitFor(t, "the ask", func() bool { return len(h.reports("ask")) == 1 })
+		clock.pass(31 * time.Minute)
+		time.Sleep(150 * time.Millisecond)
+		if n := s.Interrupts(); n != 0 {
+			t.Errorf("a build with an open ask hibernated (%d)", n)
+		}
+	})
+}
+
+// A goal set while an upgrade waits on the turn is not taken: Elk shows it
+// stopped, and Keep going sets it again after the restart.
+func TestGoalDuringUpgradeWaitIsStopped(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	r, stop := h.startRunner(runner.Options{})
+	s := h.session(0)
+	waitFor(t, "the turn under way", func() bool { return len(h.reports("say")) == 1 })
+	r.DrainForTest("test: a newer Rein is installed")
+	b.setGoal(1, goalText)
+	waitFor(t, "the goal taken", func() bool {
+		for _, c := range h.elk.CallsTo("run_inbox") {
+			if v, _ := c.Args["goal_rev"].(float64); v == 1 {
+				return true
+			}
+		}
+		return false
+	})
+	if err := s.Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the build to let go", func() bool { return s.Interrupts() == 1 })
+	if err := stop(); !errors.Is(err, runner.ErrRestartForUpgrade) {
+		t.Fatalf("Run returned %v", err)
+	}
+	if states := h.goalStates(); len(states) != 1 || states[0] != "stopped" {
+		t.Errorf("goal states = %q, want the dropped goal stopped", states)
+	}
+	if n := len(s.Goals()); n != 0 {
+		t.Errorf("goals set = %d", n)
+	}
+}
