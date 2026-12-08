@@ -24,6 +24,7 @@ type session struct {
 	signIn atomic.Bool
 	events chan adapter.Event
 	model  string // the queue's model: Gemini CLI 0.30.0 names none over ACP
+	stderr *stderrWatch
 }
 
 // signInMarkers are Gemini CLI's words when it is not signed in and starts a
@@ -42,6 +43,8 @@ const heartbeat = 5 * time.Second
 func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string, args []string, h *home, key string) (adapter.Session, error) {
 	s := &session{red: secretenv.NewRedactor(keyValues(key)), events: make(chan adapter.Event), model: spec.Model}
 	stderr := &stderrWatch{limit: 64 << 10, markers: signInMarkers, fold: true}
+	s.stderr = stderr
+	var waitProc func() error
 	p := acp.Profile{Kind: Kind, Heartbeat: heartbeat,
 		Start: func(context.Context, adapter.RunSpec) (*acp.Process, error) {
 			cmd := exec.Command(bin, args...)
@@ -64,9 +67,10 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 			}
 			var once sync.Once
 			var waitErr error
+			waitProc = func() error { once.Do(func() { waitErr = cmd.Wait() }); return waitErr }
 			return &acp.Process{Stdin: stdin, Stdout: stdout,
 				Stderr:   func() string { return lastLines(s.red.String(stderr.String()), 20) },
-				Wait:     func() error { once.Do(func() { waitErr = cmd.Wait() }); return waitErr },
+				Wait:     waitProc,
 				Kill:     func() { kill(cmd) },
 				ExitCode: func() int { return exitCode(cmd) },
 				Cleanup:  h.remove}, nil
@@ -77,6 +81,11 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 	acpSpec.MCPServers = nil
 	as, err := acp.NewSession(ctx, p, acpSpec)
 	if err != nil {
+		if waitProc != nil {
+			// The session has killed it; once it is gone its stderr is all
+			// read, and says whether it wanted a key or a sign-in.
+			_ = waitProc()
+		}
 		return nil, s.mapErr(err)
 	}
 	s.Session = as
@@ -116,7 +125,7 @@ func (s *session) mapErr(err error) error {
 		return notSetUp("Gemini CLI started a Google sign-in, which Rein never drives")
 	}
 	text := s.red.String(err.Error())
-	if strings.Contains(strings.ToLower(text), strings.ToLower(noKeyMarker)) {
+	if strings.Contains(strings.ToLower(text+s.stderr.String()), strings.ToLower(noKeyMarker)) {
 		return notSetUp("Gemini CLI found no Gemini API key on this computer")
 	}
 	if text != err.Error() {
