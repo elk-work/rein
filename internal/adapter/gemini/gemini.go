@@ -91,13 +91,7 @@ type Adapter struct {
 	// Root is where the adapter keeps each run's private Gemini CLI home.
 	// Empty is <Rein's config dir>/gemini.
 	Root string
-
-	// InterruptGrace is how long Interrupt waits after SIGINT before killing
-	// the process group. Zero is [defaultInterruptGrace].
-	InterruptGrace time.Duration
 }
-
-const defaultInterruptGrace = 10 * time.Second
 
 // New returns the Gemini adapter.
 func New() *Adapter { return &Adapter{binary: Binary} }
@@ -110,9 +104,8 @@ func (a *Adapter) Manifest() adapter.Manifest { return geminiCLIManifest() }
 
 // geminiCLIManifest is Gemini CLI's manifest.
 //
-// Checked against Gemini CLI 0.64 on darwin/arm64, 2026-11-04, against a local
-// stand-in for the Gemini API (no real key exists for Rein's tests) and once
-// against Google's own API with a key Google refused.
+// Checked over ACP against Gemini CLI 0.30.0 on darwin/arm64, 2026-12-08,
+// against a local stand-in for the Gemini API (docs/adapter-gemini.md).
 func geminiCLIManifest() adapter.Manifest {
 	return adapter.Manifest{
 		Kind:   Kind,
@@ -252,14 +245,15 @@ func (a *Adapter) root() (string, error) {
 // approvalMode maps Rein's mode onto Gemini CLI's (docs/adapter-gemini.md,
 // "Permissions"). A live build always runs in `default`, where every edit and
 // shell command reaches Rein as an ask, so a push asks the person; never in
-// `yolo`, whatever its permission mode.
+// `yolo`. A read_only build stays in `plan`, where nothing asks.
 func approvalMode(m adapter.PermissionMode, live bool) (string, error) {
 	switch {
+	case m == adapter.PermissionReadOnly:
+		// Measured over ACP: write_file "denied by policy", no ask, no file;
+		// a shell command, no ask either.
+		return "plan", nil
 	case live || m == adapter.PermissionAsk:
 		return "default", nil
-	case m == adapter.PermissionReadOnly:
-		// Measured over ACP: write_file "denied by policy", no ask, no file.
-		return "plan", nil
 	case m == adapter.PermissionFull:
 		return "yolo", nil
 	}
@@ -291,6 +285,13 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	spec.AgentKind = Kind
 	if err := spec.Validate(); err != nil {
 		return nil, err
+	}
+	// Not found, so a build that rested starts afresh: each run's private home
+	// is removed with its session, and Gemini CLI 0.30.0's session/load replays
+	// the history into the next turn (docs/adapter-gemini.md).
+	if spec.ResumeID != "" {
+		return nil, fmt.Errorf("%w: Gemini CLI keeps no session between runs, so %s cannot be resumed",
+			adapter.ErrSessionNotFound, spec.ResumeID)
 	}
 	if err := adapter.CheckSupport(geminiCLIManifest(), spec); err != nil {
 		return nil, err

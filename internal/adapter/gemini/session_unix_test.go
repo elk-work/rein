@@ -82,7 +82,7 @@ func personsHome(t *testing.T, auth string, env bool) string {
 
 func testAdapter(t *testing.T, bin string) *Adapter {
 	return &Adapter{binary: bin, Root: filepath.Join(t.TempDir(), "gemini"), RealHome: t.TempDir(),
-		Items: items{KeyService + "/" + KeyName: testKey}, InterruptGrace: time.Second}
+		Items: items{KeyService + "/" + KeyName: testKey}}
 }
 
 func drain(t *testing.T, s adapter.Session) []adapter.Event {

@@ -69,7 +69,7 @@ func TestBuildArgs(t *testing.T) {
 		{"ask is default", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionAsk }, append(base, "default")},
 		// A live build asks the person whatever its mode: never yolo.
 		{"live full is default", func(s *adapter.RunSpec) { s.Live = true }, append(base, "default")},
-		{"live read only is default", func(s *adapter.RunSpec) { s.Live, s.PermissionMode = true, adapter.PermissionReadOnly }, append(base, "default")},
+		{"live read only stays plan", func(s *adapter.RunSpec) { s.Live, s.PermissionMode = true, adapter.PermissionReadOnly }, append(base, "plan")},
 		{"model", func(s *adapter.RunSpec) { s.Model = "gemini-2.5-pro" }, append(base, "yolo", "--model", "gemini-2.5-pro")},
 	}
 	for _, c := range cases {
@@ -119,7 +119,7 @@ func TestStartRefuses(t *testing.T) {
 		{"GOOGLE_API_KEY in Env", func(s *adapter.RunSpec) { s.Env = map[string]string{"GOOGLE_API_KEY": testKey} }, adapter.ErrNotPlanAuth, "GOOGLE_API_KEY"},
 		{"hosted", func(s *adapter.RunSpec) { s.Hosted = true }, adapter.ErrNotAPIAuth, "Claude Code or Codex"},
 		{"accept edits", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionAcceptEdits }, adapter.ErrNotSupported, "accept_edits"},
-		{"resume", func(s *adapter.RunSpec) { s.ResumeID = "abc" }, adapter.ErrCapability, "resume"},
+		{"resume", func(s *adapter.RunSpec) { s.ResumeID = "abc" }, adapter.ErrSessionNotFound, "no session"},
 		{"a tool list", func(s *adapter.RunSpec) { s.DeniedTools = []string{"run_shell_command"} }, adapter.ErrNotSupported, "tool"},
 		{"program missing", func(*adapter.RunSpec) {}, exec.ErrNotFound, NotSetUpLine},
 		{"program missing, no key", func(s *adapter.RunSpec) { s.ProviderKey = "" }, exec.ErrNotFound, NotSetUpLine},

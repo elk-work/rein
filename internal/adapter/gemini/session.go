@@ -48,6 +48,8 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 			cmd.Dir = spec.WorktreeDir
 			cmd.Env = h.childEnv(spec.InheritedEnv(), spec.Env, key)
 			setProcAttr(cmd)
+			// A Google sign-in nobody is there to finish stops the session at once.
+			stderr.onSignIn = func() { s.signIn.Store(true); kill(cmd) }
 			cmd.Stderr = stderr
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
@@ -60,8 +62,6 @@ func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string
 			if err := cmd.Start(); err != nil {
 				return nil, fmt.Errorf("gemini: starting %s: %w", bin, err)
 			}
-			// A Google sign-in nobody is there to finish stops the session at once.
-			stderr.onSignIn = func() { s.signIn.Store(true); kill(cmd) }
 			var once sync.Once
 			var waitErr error
 			return &acp.Process{Stdin: stdin, Stdout: stdout,

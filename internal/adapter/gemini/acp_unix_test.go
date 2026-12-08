@@ -131,14 +131,14 @@ func TestReadOnlyRunsPlanMode(t *testing.T) {
 	}
 }
 
-// A resume is refused: the recording shows Gemini replaying the history
+// A resume is not found, so a rested build starts afresh: the recording shows Gemini replaying the history
 // after session/load has answered, inside the next prompt, where it would be
 // read as the new turn's answer.
 func TestResumeIsRefusedBecauseTheReplayOutlivesTheLoad(t *testing.T) {
 	spec := baseSpec(t)
 	spec.ResumeID = "c416ffc2-ab6b-4460-8445-e0354668e47b"
-	if _, err := testAdapter(t, "gemini").Start(context.Background(), spec); !errors.Is(err, adapter.ErrCapability) {
-		t.Fatalf("err = %v, want the resume refused", err)
+	if _, err := testAdapter(t, "gemini").Start(context.Background(), spec); !errors.Is(err, adapter.ErrSessionNotFound) {
+		t.Fatalf("err = %v, want the session not found", err)
 	}
 	raw, err := os.ReadFile("testdata/acp-resume.jsonl")
 	must(t, err)

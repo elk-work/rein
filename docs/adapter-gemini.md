@@ -156,8 +156,9 @@ Google sign-in, which Rein never drives. Recordings, paths scrubbed, are in
 `accept_edits` (`auto_edit`) was not probed and is refused.
 
 **Live builds: on.** The asks arrive in the mode a live build runs in, so a
-push or an upload asks the person. A live build never runs with `yolo`,
-whatever its permission mode. Gemini's shell asks carry no `rawInput`, only a
+push or an upload asks the person. A live build never runs with `yolo`; a
+read_only one stays in `plan`, where a shell command was denied with no ask
+too. Gemini's shell asks carry no `rawInput`, only a
 title (`git push origin HEAD [current working directory …] (push)`), so the
 ask policy cannot read the command and every shell call asks the person as
 `unknown`; that over-asks, and never under-asks. Edits ask as `unknown` too.
@@ -167,8 +168,9 @@ Rein answers asks once only (`proceed_once`), never "Allow All Edits".
 *after* it answers (`streamHistory` is not awaited): the recording
 (`acp-resume.jsonl`) shows one replayed update before the reply and the rest
 arriving inside the next prompt, where they would read as the new turn's
-answer. Each run's home is also removed at its end. So a resume is refused, as
-before.
+answer. Each run's home is also removed at its end. So a resume answers
+"session not found", and a build that rested starts a fresh session (it keeps
+its worktree, not its conversation).
 
 **MCP:** servers go in the private home's settings, as before, and not in
 `session/new`, so each server is offered once.
