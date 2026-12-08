@@ -36,8 +36,12 @@ import (
 // A build survives the daemon. Its record (<state>/builds/<run>.json) is
 // written before the first turn and whenever it changes; at the next start
 // the queue resumes every build Elk still has running, in the same worktree,
-// with the same session. Shutdown therefore hands nothing back and removes
-// nothing.
+// with the same session, and a turn the restart cut short carries on. Shutdown
+// therefore hands nothing back and removes nothing. An upgrade lets a running
+// turn end first, for up to buildUpgradeWait.
+//
+// A build idle for buildIdleHibernate hibernates: its session stops and its
+// record stays, and the next message resumes the same session.
 //
 // Between turns a build holds no slot and no power assertion: it is a person
 // thinking. Each turn takes both, from its first message to its end.
@@ -61,8 +65,22 @@ const (
 // the Preview.
 var buildTick = 30 * time.Second
 
-// buildClock is what a goal's turn time is measured on.
+// buildClock is what a goal's turn time, a build's idle time and an
+// upgrade's wait are measured on.
 var buildClock power.Clock = power.System
+
+// buildIdleHibernate is how long a build sits with no turn, no open ask and
+// no event before its session stops. The record stays, so the next message
+// resumes the same session.
+const buildIdleHibernate = 30 * time.Minute
+
+// buildUpgradeWait is the longest an upgrade waits for a running turn to
+// end before stopping it for the next start to continue.
+const buildUpgradeWait = 20 * time.Minute
+
+// buildRestartContinue is what a resumed session is told when a restart cut
+// its turn short. The agent reads it; the builder does not.
+const buildRestartContinue = "Rein restarted during your last turn. Continue where you left off."
 
 // buildRecord is what survives a restart.
 type buildRecord struct {
@@ -668,6 +686,16 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// session moves into the sandbox at the next turn boundary. Once: a
 		// sandbox that does not start is not tried at every turn.
 		wantSandbox bool
+		// lastActive is when the session or the inbox last said something,
+		// on the awake clock: what hibernating is measured from.
+		lastActive = buildClock.Awake()
+		// upgradeAt is when an upgrade began waiting for the running turn,
+		// on the awake clock; upgrading is whether one is.
+		upgradeAt time.Duration
+		upgrading bool
+		// upgradeCh is the runner's upgrade signal, nil once heard: it stays
+		// closed, and would otherwise fire on every pass of the loop.
+		upgradeCh = qr.r.upgradeStarted
 	)
 	// A turn holds a slot and keeps the Mac awake, except while it waits on
 	// the builder's answer to an ask: then it holds neither.
@@ -787,6 +815,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 	defer stopSession()
+	// resume starts the build's session again, idle; one the agent no
+	// longer has leaves the next message to start a new one.
+	resume := func(why string) {
+		if err := start("", true); err != nil {
+			qr.logf("build %s: resuming session %s (%s): %v", runID, rec.SessionID, why, err)
+			fresh = errors.Is(err, adapter.ErrSessionNotFound)
+		}
+	}
 	closeAsk := func() {
 		askID, rec.AskStep, rec.OpenAsk = "", 0, false
 		askStep.Store(0)
@@ -874,9 +910,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			startFresh("", false)
 		}
 	} else {
-		// A resume: the session comes back idle, and whatever it was doing
-		// when the last Rein stopped is over. With no session established
-		// there is nothing to resume; the next message starts one.
+		// A resume: the session comes back idle. A turn the last Rein left
+		// running carries on below, once any open ask is retracted and any
+		// goal cleared; with no session to resume it is over. With no
+		// session established there is nothing to resume; the next message
+		// starts one.
 		if rec.SessionID != "" {
 			if err := start("", true); err != nil {
 				qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
@@ -887,7 +925,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			post(elk.Progress{Kind: elk.ProgressRetract, Body: "The session restarted before an answer."})
 			rec.AskStep, rec.OpenAsk = 0, false
 		}
-		if rec.InTurn {
+		if rec.InTurn && sess == nil {
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Stopped"})
 			rec.InTurn = false
 		}
@@ -904,10 +942,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 		}
 		qr.saveBuild(rec)
+		if rec.InTurn {
+			// The record keeps the turn until this one begins, so a restart
+			// before then continues it again.
+			tell(buildRestartContinue)
+		}
 	}
 
 	// startGoal gives the session the goal, in a turn of its own.
 	startGoal := func(text string) {
+		if sess == nil && rec.SessionID != "" && !fresh {
+			resume("a goal came") // hibernated, or ended on its own
+		}
 		gs, ok := sess.(adapter.GoalSetter)
 		switch {
 		case sess == nil:
@@ -986,10 +1032,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		qr.logf("build %s: %s; restarting its session", runID, why)
 		stopSession()
-		if err := start("", true); err != nil {
-			qr.logf("build %s: resuming session %s: %v", runID, rec.SessionID, err)
-			fresh = errors.Is(err, adapter.ErrSessionNotFound)
-		}
+		resume(why)
 	}
 	// switchModels moves an opencode build to the models the builder chose,
 	// between turns: a new do model restarts the session on a config that
@@ -1049,6 +1092,13 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		scan := previewScan // read on the loop: a test swaps it
 		go func() { previews <- scan(ctx, wt.Dir) }()
 	}
+	// hibernate stops an idle build's session and keeps its record: sess
+	// stays nil until tell or startGoal resumes the same session.
+	hibernate := func() {
+		qr.logf("build %s: idle for %s; stopping its session until the next message", runID, buildIdleHibernate)
+		stopSession()
+		lookForPreview() // the tick stops looking without a session
+	}
 	// Snapshots of the Preview, while the builder has them on: taken off the
 	// loop, one at a time, at each turn end, when the Preview moves, and when
 	// they are switched on. A look asked for while one runs follows it.
@@ -1073,7 +1123,27 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 	}
 
+	// leaveForUpgrade hands the build to the newer Rein: an open ask is
+	// retracted, since the builder may never answer, and a running turn is
+	// stopped. The record keeps the turn for the next start to continue.
+	leaveForUpgrade := func() {
+		qr.logf("build %s: leaving it for the restart", runID)
+		if askID != "" || rec.OpenAsk {
+			retract("Stopped for an update; ask again after it.")
+		}
+		if turn && sess != nil {
+			if s, ok := sess.(adapter.TurnStopper); ok {
+				_ = s.StopTurn(ctx)
+			}
+		}
+	}
+
 	for !over {
+		// An upgrade waits for the running turn, never for the builder.
+		if upgrading && (!turn || askID != "" || rec.OpenAsk || buildClock.Awake()-upgradeAt >= buildUpgradeWait) {
+			leaveForUpgrade()
+			return nil
+		}
 		// A message Elk handed back on a report's reply rather than on
 		// run_inbox: report_progress delivers comments too.
 		if c := qr.takeComments(); c != "" {
@@ -1124,6 +1194,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				lookForPreview()
 			}
 			now := buildClock.Awake()
+			if sess != nil && !turn && askID == "" && !rec.OpenAsk && !upgrading && now-lastActive >= buildIdleHibernate {
+				hibernate()
+			}
 			if rec.Goal != "" && turn && hold != nil {
 				// Turn time only: not while an ask waits on the builder.
 				if goalBusy += now - lastAwake; goalBusy >= GoalTimeCap {
@@ -1132,22 +1205,16 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			lastAwake = now
 
-		case <-qr.r.upgradeStarted:
-			// A newer Rein takes over, and does not wait on a builder who
-			// may never answer: the ask is retracted and the turn stopped,
-			// and the record keeps the turn for the next start to close.
-			qr.logf("build %s: leaving it for the restart", runID)
-			if askID != "" || rec.OpenAsk {
-				retract("Stopped for an update; ask again after it.")
+		case <-upgradeCh:
+			// A newer Rein takes over once the running turn ends (the top
+			// of the loop), for up to buildUpgradeWait.
+			upgradeCh, upgrading, upgradeAt = nil, true, buildClock.Awake()
+			if turn {
+				qr.logf("build %s: waiting for its turn to end before the restart", runID)
 			}
-			if turn && sess != nil {
-				if s, ok := sess.(adapter.TurnStopper); ok {
-					_ = s.StopTurn(ctx)
-				}
-			}
-			return nil
 
 		case in := <-inbox:
+			lastActive = buildClock.Awake()
 			rec.Cursor = in.Cursor
 			qr.saveBuild(rec)
 			if in.Status != "" && in.Status != "running" {
@@ -1231,6 +1298,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				events = nil
 				continue
 			}
+			lastActive = buildClock.Awake()
 			if !ev.Kind.Terminal() {
 				noteSession()
 				resent = "" // the resumed session is alive and has it
@@ -1358,6 +1426,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					trouble("no_key", time.Time{})
 				}
 				endTurn()
+				if upgrading {
+					break // the loop's top hands the build over
+				}
 				switchModels()
 				sandboxNow()
 				if g := pendingGoal; g != "" {
