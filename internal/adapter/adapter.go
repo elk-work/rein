@@ -684,6 +684,17 @@ var (
 	ErrWorkOrder = errors.New("adapter: the work order cannot be run as written")
 )
 
+// Refusal is a start refused for a reason the person can act on. Line says
+// it in plain words, for the person to read as it is; Err is the sentinel it
+// matches, usually [ErrNotSupported].
+type Refusal struct {
+	Line string
+	Err  error
+}
+
+func (e *Refusal) Error() string { return e.Line }
+func (e *Refusal) Unwrap() error { return e.Err }
+
 // APIAuthError is a refusal of hosted API-key billing.
 type APIAuthError struct{ Because string }
 

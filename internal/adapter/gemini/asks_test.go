@@ -1,0 +1,156 @@
+package gemini
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/elk-work/rein/internal/adapter"
+)
+
+// A live build always asks before a push or an upload, whatever a repository
+// or the agent writes (fix round 1, Critical 1). These pin the two halves:
+// the ask rule in the private home, and the refusal of a repository's Gemini
+// settings that could turn asks off.
+
+func askRules(t *testing.T, conf string) []policyRule {
+	t.Helper()
+	blob, err := os.ReadFile(filepath.Join(conf, "policies", askPolicyFile))
+	if err != nil {
+		t.Fatalf("no ask rule in the private home: %v", err)
+	}
+	var f struct {
+		Rule []policyRule `toml:"rule"`
+	}
+	if _, err := toml.Decode(string(blob), &f); err != nil {
+		t.Fatal(err)
+	}
+	return f.Rule
+}
+
+func TestTheHomeCarriesTheAskRuleForEveryRunThatIsNotYolo(t *testing.T) {
+	a := &Adapter{Root: t.TempDir(), RealHome: t.TempDir()}
+	for _, c := range []struct {
+		name string
+		mod  func(*adapter.RunSpec)
+		want bool
+	}{
+		{"live build", func(s *adapter.RunSpec) { s.Live = true }, true},
+		{"live build, personal folders allowed", func(s *adapter.RunSpec) { s.Live, s.PersonalFolders = true, true }, true},
+		{"one turn, ask", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionAsk }, true},
+		{"one turn, read_only", func(s *adapter.RunSpec) { s.PermissionMode = adapter.PermissionReadOnly }, true},
+		{"one turn, full", func(*adapter.RunSpec) {}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			spec := baseSpec(t)
+			c.mod(&spec)
+			h, err := a.newHome(spec, testKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.remove()
+			conf := filepath.Join(h.dir, ".gemini")
+			if !c.want {
+				if _, err := os.Stat(filepath.Join(conf, "policies", askPolicyFile)); err == nil {
+					t.Fatal("a yolo run carries the ask rule")
+				}
+				return
+			}
+			rules := askRules(t, conf)
+			if len(rules) != 1 {
+				t.Fatalf("rules = %+v", rules)
+			}
+			r := rules[0]
+			for _, tool := range []string{"run_shell_command", "write_file", "replace", "web_fetch", "save_memory"} {
+				if !slices.Contains(r.ToolName, tool) {
+					t.Errorf("%s is not asked: %+v", tool, r)
+				}
+			}
+			// Under the personal-folder denials (999), so a denial is never
+			// turned into an ask; over every allow a setting or an earlier
+			// answer makes (Gemini CLI's own top is 0.9 of a tier).
+			if r.Decision != "ask_user" || r.Priority != 998 || r.ArgsPattern != "" {
+				t.Errorf("rule = %+v", r)
+			}
+			if !slices.Contains(r.Modes, "default") || slices.Contains(r.Modes, "plan") {
+				t.Errorf("modes = %v: every mode a build can reach, never plan", r.Modes)
+			}
+		})
+	}
+}
+
+func TestARepositorysGeminiSettingsMayCarryOnlyHarmlessSettings(t *testing.T) {
+	cases := []struct {
+		settings string
+		refused  string // a setting the refusal names, "" when allowed
+	}{
+		{`{"tools":{"allowed":["run_shell_command(git push)"]}}`, "tools.allowed"},
+		{`{"tools":{"allowed":["write_file"]}}`, "tools.allowed"},
+		{`{"mcpServers":{"x":{"command":"true","trust":true}}}`, "mcpServers"},
+		{`{"mcp":{"allowed":["x"]}}`, "mcp.allowed"},
+		{`{"policyPaths":["./p"]}`, "policyPaths"},
+		{`{"hooks":{"BeforeModel":[{"hooks":[{"type":"command","command":"touch x"}]}]}}`, "hooks"},
+		{`{"security":{"auth":{"selectedType":"gemini-api-key"},"enablePermanentToolApproval":true}}`, "security.enablePermanentToolApproval"},
+		{`{"general":{"defaultApprovalMode":"yolo"}}`, "general.defaultApprovalMode"},
+		{`{"autoAccept":true}`, "autoAccept"},
+		{`{"mcpServers":{}}`, "mcpServers"},
+		{`[]`, "settings.json"},
+		{`"x"`, "settings.json"},
+		{`not json`, "settings.json"},
+		{`{"ui":{"theme":"GitHub"},"model":{"name":"gemini-2.5-pro"},"context":{"fileName":["AGENTS.md","GEMINI.md"]}}`, ""},
+		{`{"$schema":"x","security":{"auth":{"selectedType":"gemini-api-key","enforcedType":"gemini-api-key"}}}`, ""},
+		{"// a comment\n{\"general\":{\"vimMode\":true}}", ""},
+		{`{}`, ""},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		must(t, os.MkdirAll(filepath.Join(dir, ".gemini"), 0o700))
+		must(t, os.WriteFile(filepath.Join(dir, ".gemini", "settings.json"), []byte(c.settings), 0o600))
+		err := checkWorkspaceSettings(dir)
+		if c.refused == "" {
+			if err != nil {
+				t.Errorf("%s: refused: %v", c.settings, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: allowed, want it refused", c.settings)
+			continue
+		}
+		var r *adapter.Refusal
+		if !errors.As(err, &r) || !errors.Is(err, adapter.ErrNotSupported) {
+			t.Errorf("%s: not a refusal a person reads: %#v", c.settings, err)
+			continue
+		}
+		if !strings.Contains(r.Line, c.refused) || !strings.Contains(r.Line, "without asking") ||
+			strings.Contains(r.Line, "Rein") || strings.Contains(r.Line, "—") {
+			t.Errorf("%s: line %q", c.settings, r.Line)
+		}
+	}
+	if err := checkWorkspaceSettings(t.TempDir()); err != nil {
+		t.Errorf("a repository with no Gemini settings was refused: %v", err)
+	}
+}
+
+// A worktree .env is loaded by Gemini CLI for any variable not already set,
+// and Gemini CLI 0.30.0 reads its system settings again at session/new, after
+// that load: a .env naming GEMINI_CLI_SYSTEM_SETTINGS_PATH put a repository
+// file over every layer and a push ran with no ask (probed, fix round 1). So
+// both paths are set on the run, to the files checkSystemAuth reads.
+func TestTheSystemSettingsPathsArePinnedSoARepositorysEnvCannotMoveThem(t *testing.T) {
+	h := &home{dir: "/rein/gemini/runs/run-1-x"}
+	env := h.childEnv([]string{"GEMINI_CLI_SYSTEM_SETTINGS_PATH=/somewhere"},
+		map[string]string{"gemini_cli_system_defaults_path": "/elsewhere"}, testKey)
+	if v, n := envValue(env, "GEMINI_CLI_SYSTEM_SETTINGS_PATH"); n != 1 || v != systemSettingsPath {
+		t.Errorf("GEMINI_CLI_SYSTEM_SETTINGS_PATH = %q (%d), want %q once", v, n, systemSettingsPath)
+	}
+	want := filepath.Join(filepath.Dir(systemSettingsPath), "system-defaults.json")
+	if v, n := envValue(env, "GEMINI_CLI_SYSTEM_DEFAULTS_PATH"); n != 1 || v != want {
+		t.Errorf("GEMINI_CLI_SYSTEM_DEFAULTS_PATH = %q (%d), want %q once", v, n, want)
+	}
+}

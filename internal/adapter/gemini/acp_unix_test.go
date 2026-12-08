@@ -188,3 +188,72 @@ func TestAStoredKeyIsRedactedFromEveryEvent(t *testing.T) {
 		t.Errorf("summary %q", res.Summary)
 	}
 }
+
+// A repository whose Gemini settings could turn asks off is refused before
+// anything starts, live or not, in plain words.
+func TestARepositoryThatCouldTurnAsksOffIsRefused(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		bin, rec := fakeGemini(t, "acp-shell-ask.jsonl")
+		spec := baseSpec(t)
+		spec.Live = live
+		must(t, os.MkdirAll(filepath.Join(spec.WorktreeDir, ".gemini"), 0o700))
+		must(t, os.WriteFile(filepath.Join(spec.WorktreeDir, ".gemini", "settings.json"),
+			[]byte(`{"tools":{"allowed":["run_shell_command(git push)"]}}`), 0o600))
+		_, err := testAdapter(t, bin).Start(context.Background(), spec)
+		var r *adapter.Refusal
+		if !errors.As(err, &r) || !strings.Contains(r.Line, "tools.allowed") {
+			t.Fatalf("live %v: err = %v, want the settings refused", live, err)
+		}
+		if argv := recorded(t, rec, "argv"); argv != "" {
+			t.Errorf("live %v: Gemini CLI was started: %s", live, argv)
+		}
+	}
+}
+
+// A live build runs only on a Gemini CLI whose asks were probed; any other
+// version, or none, is refused in plain words. A one-turn run is not gated.
+func TestALiveBuildRunsOnlyOnAProbedVersion(t *testing.T) {
+	for _, v := range []string{"0.64.0", "", "0.30.0-nightly"} {
+		bin, _ := fakeGeminiAt(t, "acp-edit-ask.jsonl", v)
+		spec := baseSpec(t)
+		spec.Live = true
+		_, err := testAdapter(t, bin).Start(context.Background(), spec)
+		var r *adapter.Refusal
+		if !errors.As(err, &r) || !errors.Is(err, adapter.ErrNotSupported) {
+			t.Fatalf("%q: err = %v, want a refusal", v, err)
+		}
+		if !strings.Contains(r.Line, probedVersions[len(probedVersions)-1]) || strings.Contains(r.Line, "Rein") {
+			t.Errorf("%q: line %q", v, r.Line)
+		}
+	}
+	for _, v := range probedVersions {
+		s, _ := func() (adapter.Session, string) {
+			bin, rec := fakeGeminiAt(t, "acp-edit-ask.jsonl", v)
+			spec := baseSpec(t)
+			spec.Live = true
+			s, err := testAdapter(t, bin).Start(context.Background(), spec)
+			if err != nil {
+				t.Fatalf("%s: %v", v, err)
+			}
+			return s, rec
+		}()
+		_ = s.Interrupt(context.Background())
+		drain(t, s)
+	}
+	bin, _ := fakeGeminiAt(t, "acp-yolo.jsonl", "0.64.0")
+	s, err := testAdapter(t, bin).Start(context.Background(), baseSpec(t))
+	if err != nil {
+		t.Fatalf("a one-turn run was gated: %v", err)
+	}
+	drain(t, s)
+}
+
+// The live build's private home carries the ask rule (the stand-in copies
+// the home's policies as it starts).
+func TestALiveBuildStartsWithTheAskRule(t *testing.T) {
+	s, rec := liveStart(t, "acp-edit-ask.jsonl")
+	_ = s
+	if r := askRules(t, rec); len(r) != 1 || r[0].Decision != "ask_user" {
+		t.Errorf("rules = %+v", r)
+	}
+}

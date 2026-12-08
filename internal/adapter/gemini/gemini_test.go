@@ -431,9 +431,12 @@ func TestTheSettingsAndAuthOverridesNeverReachARun(t *testing.T) {
 	}
 	env := h.childEnv(base, over, testKey)
 	for _, n := range names {
-		if _, c := envValue(env, n); c != 0 {
+		if v, _ := envValue(env, n); v == "/somewhere" || v == "/elsewhere" {
 			t.Errorf("%s reached the run: %v", n, env)
 		}
+	}
+	if _, c := envValue(env, "GEMINI_CLI_AUTH_OVERRIDE"); c != 0 {
+		t.Errorf("GEMINI_CLI_AUTH_OVERRIDE reached the run: %v", env)
 	}
 }
 

@@ -42,6 +42,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -276,6 +277,25 @@ func buildArgs(spec adapter.RunSpec) ([]string, error) {
 	return args, nil
 }
 
+// probedVersions are the Gemini CLI versions whose asks were probed over ACP
+// for a live build (docs/adapter-gemini.md, "Probed versions"), oldest first.
+var probedVersions = []string{"0.30.0", "0.73.0"}
+
+// checkProbed refuses a live build on a Gemini CLI whose asks were not
+// probed: a version that names no probed one, or none read, fails closed.
+func checkProbed(version string) error {
+	if slices.Contains(probedVersions, version) {
+		return nil
+	}
+	have := "an unknown version of Gemini CLI"
+	if version != "" {
+		have = "Gemini CLI " + version
+	}
+	return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "This computer has " + have +
+		", which has not been checked to ask you before it pushes or uploads, so the build did not start. " +
+		"Install Gemini CLI " + probedVersions[len(probedVersions)-1] + " to build with it."}
+}
+
 // LiveSessions implements [adapter.LiveCapable]: asks reach Rein in the mode a
 // live build runs in (approvalMode).
 func (a *Adapter) LiveSessions() bool { return true }
@@ -314,8 +334,12 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err := checkArgs(spec); err != nil {
 		return nil, err
 	}
-	// A repository's own Gemini settings outrank the private home's.
+	// A repository's own Gemini settings outrank the private home's: they
+	// may choose only a key, and carry nothing that could turn asks off.
 	if err := checkWorkspaceAuth(spec.WorktreeDir); err != nil {
+		return nil, err
+	}
+	if err := checkWorkspaceSettings(spec.WorktreeDir); err != nil {
 		return nil, err
 	}
 	// So do this computer's system settings.
@@ -332,6 +356,11 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	bin, err := a.resolveBinary()
 	if err != nil {
 		return nil, err
+	}
+	if spec.Live {
+		if err := checkProbed(adapter.ReadProgramVersion(ctx, bin)); err != nil {
+			return nil, err
+		}
 	}
 	h, err := a.newHome(spec, key)
 	if err != nil {

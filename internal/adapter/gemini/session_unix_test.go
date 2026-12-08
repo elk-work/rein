@@ -24,6 +24,12 @@ import (
 // file is reachable.
 func fakeGemini(t *testing.T, fixture string) (bin, rec string) {
 	t.Helper()
+	return fakeGeminiAt(t, fixture, probedVersions[0])
+}
+
+// fakeGeminiAt is fakeGemini answering --version with version.
+func fakeGeminiAt(t *testing.T, fixture, version string) (bin, rec string) {
+	t.Helper()
 	dir := t.TempDir()
 	rec = filepath.Join(dir, "rec")
 	must(t, os.MkdirAll(rec, 0o700))
@@ -37,8 +43,9 @@ func fakeGemini(t *testing.T, fixture string) (bin, rec string) {
 	must(t, err)
 	script := `#!/bin/sh
 rec="` + rec + `"
-if [ "$1" = "--version" ]; then echo 0.64.0; exit 0; fi
+if [ "$1" = "--version" ]; then echo "` + version + `"; exit 0; fi
 printf '%s\n' "$@" > "$rec/argv"
+cp -R "$GEMINI_CLI_HOME/.gemini/policies" "$rec/policies" 2>/dev/null
 printf '%s' "$GEMINI_CLI_HOME" > "$rec/home"
 s="$GEMINI_CLI_HOME/.gemini/settings.json"
 cp "$s" "$rec/settings.json" 2>/dev/null

@@ -8,7 +8,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/elk-work/rein/internal/adapter"
 )
@@ -169,6 +173,10 @@ func (a *Adapter) newHome(spec adapter.RunSpec, key string) (*home, error) {
 		h.remove()
 		return nil, err
 	}
+	if err := writeAskPolicy(conf, spec); err != nil {
+		h.remove()
+		return nil, err
+	}
 	if real != "" {
 		for _, f := range keyFiles {
 			src := filepath.Join(real, f)
@@ -221,11 +229,12 @@ func (h *home) remove() {
 	}
 }
 
-// ownNames are the variables Rein sets on a Gemini CLI session itself, and
+// ownNames are the variables Rein sets on a Gemini CLI session itself (the
+// system settings paths among them, pinned to the files Rein checks), and
 // those that could move a run off the key it checked: GOOGLE_GENAI_USE_GCA
-// chooses a Google sign-in, and the system settings paths and the auth
-// override would let a run read settings Rein never looked at. Nothing
-// inherited or from a queue may set them.
+// chooses a Google sign-in, and the auth override would let a run read
+// settings Rein never looked at. Nothing inherited or from a queue may set
+// them.
 var ownNames = []string{"GEMINI_CLI_HOME", "GEMINI_CLI_TRUST_WORKSPACE", KeyName, "GOOGLE_GENAI_USE_GCA",
 	"GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "GEMINI_CLI_AUTH_OVERRIDE"}
 
@@ -260,9 +269,17 @@ func (h *home) childEnv(base []string, over map[string]string, key string) []str
 	}
 	out = append(out,
 		"GEMINI_CLI_HOME="+h.dir,
-		// Documented alongside --skip-trust; both, so a build that drops one
-		// still trusts the worktree.
-		"GEMINI_CLI_TRUST_WORKSPACE=true")
+		// Trusts the worktree, so the run's own MCP servers connect (Gemini
+		// CLI 0.64 and later; 0.30.0 trusts any folder it runs in without a
+		// terminal). A trusted worktree's settings are read, which is why
+		// checkWorkspaceSettings refuses any that could turn asks off.
+		"GEMINI_CLI_TRUST_WORKSPACE=true",
+		// Set, so a .env Gemini CLI loads from the worktree cannot: it sets
+		// only what is unset, and 0.30.0 reads these again at session/new
+		// (probed: a .env naming a repository file silenced a push's ask).
+		// The files are the ones checkSystemAuth reads.
+		"GEMINI_CLI_SYSTEM_SETTINGS_PATH="+systemSettingsPath,
+		"GEMINI_CLI_SYSTEM_DEFAULTS_PATH="+filepath.Join(filepath.Dir(systemSettingsPath), "system-defaults.json"))
 	if key != "" {
 		out = append(out, KeyName+"="+key)
 	}
@@ -352,6 +369,103 @@ func checkAuthFile(path, who, what string, allowed ...string) error {
 		return refusal(who, what+" sets security.auth.useExternal")
 	}
 	return nil
+}
+
+// askPolicyFile is the ask rule's file in the private home's policies folder.
+const askPolicyFile = "rein-asks.toml"
+
+// askTools are Gemini CLI's built-in tools that change something or reach
+// the network: a shell command (a push), a write, a fetch, a memory.
+var askTools = []string{"run_shell_command", "write_file", "replace", "web_fetch", "save_memory"}
+
+// writeAskPolicy writes the rule that makes each of askTools ask the person,
+// for every run that is not one-turn yolo. A repository's or the agent's
+// settings turn a tool into an allow rule (tools.allowed, a trusted MCP
+// server, an "always" answer), and an allow is never asked; this rule sits
+// over all of them. Gemini CLI's own allow rules top out at 0.9 of the user
+// tier (0.64 and later; 0.95 on 0.30.0), and a workspace's policy files are
+// a tier below. 998, not 999: the personal-folder denials hold 999, so a
+// denial is never turned into an ask. Plan is left out: there it would turn
+// plan's denials into asks. The other modes are in, because a session can
+// change mode (enter_plan_mode, then exit_plan_mode) and must still ask.
+// Probed on 0.30.0 and 0.73.0 (docs/adapter-gemini.md).
+func writeAskPolicy(conf string, spec adapter.RunSpec) error {
+	if mode, err := approvalMode(spec.PermissionMode, spec.Live); err != nil || mode == "yolo" {
+		return nil // an unmapped mode is refused before the home is made
+	}
+	var b bytes.Buffer
+	b.WriteString("# Written by Rein for this run: edits, shell commands and fetches ask first.\n")
+	rule := policyRule{ToolName: askTools, Decision: "ask_user", Priority: 998, Modes: []string{"default", "autoEdit", "yolo"}}
+	if err := toml.NewEncoder(&b).Encode(map[string]any{"rule": []policyRule{rule}}); err != nil {
+		return fmt.Errorf("encoding the ask rule: %w", err)
+	}
+	dir := filepath.Join(conf, "policies")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("writing the ask rule: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, askPolicyFile), b.Bytes(), 0o600); err != nil {
+		return fmt.Errorf("writing the ask rule: %w", err)
+	}
+	return nil
+}
+
+// harmlessSettings are the only settings a worktree's .gemini/settings.json
+// may carry, each with everything under it. Gemini CLI reads a trusted
+// worktree's settings over the private home's, and many of them would let
+// the agent act without asking: tools.allowed and trusted MCP servers become
+// allow rules, hooks and MCP servers run commands, policyPaths replaces the
+// private home's rules, and the agent can write the file itself. So the list
+// is short and anything else is refused: failing closed is the point. The
+// sign-in choices are checked by checkWorkspaceAuth.
+var harmlessSettings = []string{
+	"$schema", "selectedAuthType", "security.auth.selectedType", "security.auth.enforcedType",
+	"context.fileName", "model.name", "ui.theme", "general.vimMode",
+}
+
+// checkWorkspaceSettings refuses a worktree whose .gemini/settings.json
+// carries anything but harmlessSettings, or that cannot be read.
+func checkWorkspaceSettings(worktree string) error {
+	raw, err := os.ReadFile(filepath.Join(worktree, ".gemini", "settings.json"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	var v any
+	if err == nil {
+		err = json.Unmarshal(stripJSONComments(raw), &v)
+	}
+	top, ok := v.(map[string]any)
+	if err != nil || !ok {
+		return settingsRefusal([]string{"settings.json, which cannot be read as settings"})
+	}
+	var bad []string
+	unharmful("", top, &bad)
+	if len(bad) > 0 {
+		sort.Strings(bad)
+		return settingsRefusal(bad)
+	}
+	return nil
+}
+
+// unharmful appends to bad each setting under prefix that is not in
+// harmlessSettings.
+func unharmful(prefix string, m map[string]any, bad *[]string) {
+	for k, v := range m {
+		path := prefix + k
+		if slices.Contains(harmlessSettings, path) {
+			continue
+		}
+		if sub, ok := v.(map[string]any); ok && len(sub) > 0 {
+			unharmful(path+".", sub, bad) // named down to the setting
+			continue
+		}
+		*bad = append(*bad, path)
+	}
+}
+
+func settingsRefusal(what []string) error {
+	return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "This repository's Gemini settings file " +
+		"(.gemini/settings.json) sets " + strings.Join(what, ", ") + ", which could let the agent act " +
+		"without asking you first, so nothing was started. Remove those settings to run Gemini here."}
 }
 
 // signInError is a refusal to let a repository move a run onto a Google

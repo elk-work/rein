@@ -51,10 +51,11 @@ const policyDenyMessage = "Rein keeps this worker out of the person's own folder
 // policyRule is one `[[rule]]` of a Gemini CLI policy file.
 type policyRule struct {
 	ToolName    []string `toml:"toolName"`
-	ArgsPattern string   `toml:"argsPattern"`
+	ArgsPattern string   `toml:"argsPattern,omitempty"`
 	Decision    string   `toml:"decision"`
 	Priority    int      `toml:"priority"`
-	DenyMessage string   `toml:"denyMessage"`
+	Modes       []string `toml:"modes,omitempty"`
+	DenyMessage string   `toml:"denyMessage,omitempty"`
 }
 
 // writePersonalFolderPolicy writes the deny rules into conf (the private
