@@ -406,7 +406,8 @@ func (s *Session) liveTurn(text string) {
 			}
 		case !skipped:
 			if _, ferr := s.stopStatus(s.endTurn(res)); ferr != nil && !s.isStopping() {
-				te.Text = ferr.Error()
+				// max_tokens, max_turn_requests, refusal, none or unknown.
+				te.Text, te.Failed = ferr.Error(), true
 			}
 		}
 		s.mu.Lock()

@@ -666,8 +666,8 @@ func TestNonProviderErrorIsNotRefusal(t *testing.T) {
 	}
 	evs := until(t, s, adapter.EventTurnEnd)
 	te := evs[len(evs)-1].TurnEnd
-	if te.Refused {
-		t.Errorf("turn end = %+v, want no refusal for a non-provider error", te)
+	if te.Refused || !te.Failed {
+		t.Errorf("turn end = %+v, want a failure, not a refusal, for a non-provider error", te)
 	}
 	if !strings.HasPrefix(te.Text, "This request requires more credits") {
 		t.Errorf("turn end text = %q, want the error's words", te.Text)

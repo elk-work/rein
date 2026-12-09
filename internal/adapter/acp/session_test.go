@@ -596,6 +596,32 @@ func TestRequestFailedCodeEndsOnlyTheTurn(t *testing.T) {
 	closeSession(t, s)
 }
 
+// A turn that stops for anything but end_turn or cancelled (here the token
+// limit) is Failed: the run loop must not report it as "Done for now".
+func TestBadStopReasonTurnEndIsFailed(t *testing.T) {
+	script := loadRecording(t, "plan-then-build")[0]
+	for i, o := range script {
+		if r, ok := o.frame["result"]; ok && strings.Contains(string(r), `"stopReason":"end_turn"`) {
+			frame := map[string]json.RawMessage{}
+			for k, v := range o.frame {
+				frame[k] = v
+			}
+			frame["result"] = json.RawMessage(strings.Replace(string(r), `"end_turn"`, `"max_tokens"`, 1))
+			script[i].frame = frame
+			break
+		}
+	}
+	s, _, err := start(t, liveSpec(t), script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if te := evs[len(evs)-1].TurnEnd; !te.Failed || !strings.Contains(te.Text, "token limit") {
+		t.Errorf("turn end = %+v, want Failed at the token limit", te)
+	}
+	closeSession(t, s)
+}
+
 // A line that is not JSON ends the read loop while the process lives: the
 // session ends failed rather than wait on a turn that can never end.
 func TestGarbageOnStdoutEndsTheSession(t *testing.T) {

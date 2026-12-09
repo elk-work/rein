@@ -331,8 +331,19 @@ func TestLimitTurnEndCarriesResetTime(t *testing.T) {
 	if ev.TurnEnd.LimitUntil.Unix() != reset {
 		t.Errorf("LimitUntil = %v, want %v", ev.TurnEnd.LimitUntil, time.Unix(reset, 0))
 	}
-	if ev.TurnEnd.Stopped {
-		t.Error("a limit turn read as a stop")
+	if ev.TurnEnd.Stopped || ev.TurnEnd.Failed {
+		t.Errorf("a limit turn read as a stop or a failure: %+v", ev.TurnEnd)
+	}
+}
+
+// A turn that ends on an error result, with no Stop and no limit, is Failed:
+// the run loop must not report it as an ordinary "Done for now".
+func TestErrorTurnEndIsFailed(t *testing.T) {
+	failed := `{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"live-1","result":"boom"}`
+	s := startLive(t, liveStub(t, `echo '`+failed+`'`), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if !ev.TurnEnd.Failed || ev.TurnEnd.Stopped || !ev.TurnEnd.LimitUntil.IsZero() {
+		t.Errorf("turn end = %+v, want Failed", ev.TurnEnd)
 	}
 }
 

@@ -437,6 +437,7 @@ func (s *session) turn(text, mode, goal string) {
 			// Only an error OpenCode marks as the provider's is a refusal;
 			// anything else ends the turn with its words.
 			te.Text, te.Refused = strings.TrimPrefix(rpcErr.Message, "Internal error: "), providerRefusal(rpcErr)
+			te.Failed = !te.Refused
 		} else if !skipped {
 			s.reportUsage(res, s.modelFor(mode))
 			s.mu.Lock()
