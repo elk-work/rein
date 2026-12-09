@@ -116,6 +116,9 @@ func TestShipPushesAndOpensPR(t *testing.T) {
 	if !r.onOrigin() {
 		t.Error("the branch is not on origin")
 	}
+	if got, want := r.ship().HeadSHA, sh(t, r.origin, "rev-parse", r.wt.Branch); got != want {
+		t.Errorf("HeadSHA = %q, want the pushed %q", got, want)
+	}
 	creates := r.ghCalls("pr create")
 	if len(creates) != 1 {
 		t.Fatalf("pr create calls = %q", creates)
@@ -265,5 +268,22 @@ func TestShipBodyClosesFinishedTasks(t *testing.T) {
 	log, _ := os.ReadFile(r.ghLog)
 	if !strings.Contains(string(log), "Closes elk:act-1\nCloses elk:act-7\n") {
 		t.Errorf("body = %s", log)
+	}
+}
+
+// The reviewer reads exactly the pushed range, through the source
+// repository's git records.
+func TestReviewDiffReadsThePushedRange(t *testing.T) {
+	r := newShipRig(t)
+	got := r.ship()
+	writeMode(t, filepath.Join(r.wt.Dir, "later.css"), "p{}\n", 0o644)
+	sh(t, r.wt.Dir, "add", "-A")
+	sh(t, r.wt.Dir, "commit", "-qm", "after the push")
+	diff, err := reviewDiff(context.Background(), r.wt, "origin/main", got.HeadSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diff, "+++ b/dark.css") || strings.Contains(diff, "later.css") {
+		t.Errorf("diff = %q", diff)
 	}
 }

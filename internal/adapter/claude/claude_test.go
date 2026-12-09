@@ -478,3 +478,35 @@ func TestAskPlain(t *testing.T) {
 		t.Errorf("askPlain of a non-Bash call = %q", got)
 	}
 }
+
+// A build's review: no tools and no setting sources, so no project hooks
+// (the reviewer's probe, 2.1.340: project hooks and an unlisted command both
+// ran under plan mode alone). Rein's own watchdog hooks stay.
+func TestBuildArgsNoToolsNoProjectSettings(t *testing.T) {
+	a := &Adapter{}
+	spec := adapter.RunSpec{WorktreeDir: t.TempDir(), Prompt: "review", PermissionMode: adapter.PermissionReadOnly,
+		NoTools: true, NoProjectSettings: true}
+	args, err := a.buildArgs(spec, "plan", testSession(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][]string{{"--tools", ""}, {"--setting-sources", ""}} {
+		if !containsSeq(args, want) {
+			t.Errorf("argv missing %q\ngot: %q", want, args)
+		}
+	}
+	i := slices.Index(args, "--settings")
+	if i < 0 {
+		t.Fatalf("no --settings: %q", args)
+	}
+	blob, _ := os.ReadFile(args[i+1])
+	var got map[string]any
+	_ = json.Unmarshal(blob, &got)
+	if got["disableAllHooks"] != nil || got["hooks"] == nil {
+		t.Errorf("settings = %s", blob)
+	}
+	plain, _ := a.buildArgs(adapter.RunSpec{WorktreeDir: t.TempDir(), Prompt: "go", PermissionMode: adapter.PermissionFull}, "bypassPermissions", testSession(t))
+	if slices.Contains(plain, "--tools") || !containsSeq(plain, []string{"--setting-sources", DefaultSettingSources}) {
+		t.Errorf("an ordinary session changed: %q", plain)
+	}
+}

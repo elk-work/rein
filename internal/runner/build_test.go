@@ -47,6 +47,11 @@ type buildElk struct {
 	// autonomy is the build's on the claim: "ask" unless a test sets it, so
 	// the ask tests' installs still reach the builder.
 	autonomy string
+	// prFeedback is the claim's build_pr_feedback flag, left off the claim
+	// when unset, as an Elk from before it does; feedback is what
+	// update_build's pr_feedback answers (sent, held, ...).
+	prFeedback *bool
+	feedback   string
 }
 
 func (b *buildElk) setSnapshots(on bool) {
@@ -87,13 +92,14 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		reply := elktest.Reply{Text: `Queue "` + queue + `" is clear: no runs waiting in "` + space + `".`}
 		once.Do(func() {
 			b.mu.Lock()
-			snapshots, autonomy := b.snapshots, b.autonomy
+			snapshots, autonomy, prFeedback := b.snapshots, b.autonomy, b.prFeedback
 			b.mu.Unlock()
-			reply = elktest.Reply{Text: order("run-1"), Structured: map[string]any{
-				"run_id": "run-1",
-				"build": map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID,
-					"snapshots": snapshots, "autonomy": autonomy},
-			}}
+			build := map[string]any{"id": "bld-1", "branch": buildBranch, "repository": "scout", "session_id": sessionID,
+				"snapshots": snapshots, "autonomy": autonomy}
+			if prFeedback != nil {
+				build["pr_feedback"] = *prFeedback
+			}
+			reply = elktest.Reply{Text: order("run-1"), Structured: map[string]any{"run_id": "run-1", "build": build}}
 		})
 		return reply
 	})
@@ -145,6 +151,15 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 			b.mu.Lock()
 			b.ship = false
 			b.mu.Unlock()
+		}
+		if args["pr_feedback"] != nil {
+			b.mu.Lock()
+			outcome := b.feedback
+			b.mu.Unlock()
+			if outcome == "" {
+				outcome = "sent"
+			}
+			return elktest.Reply{Text: "Build `bld-1` feedback " + outcome + ".", Structured: map[string]any{"pr_feedback": outcome}}
 		}
 		return elktest.Reply{Text: "Build updated."}
 	})
@@ -1245,19 +1260,34 @@ type fakeShip struct {
 	mu    sync.Mutex
 	calls []string
 	gate  chan struct{}
+	// head is the sha each ship pushes, "sha-1" unless a test moves it.
+	head string
 }
 
 func (f *fakeShip) install(t *testing.T) {
-	t.Cleanup(runner.SetShip(func(branch, title, actionID string) (string, string) {
+	t.Cleanup(runner.SetShip(func(branch, title, actionID string) (string, string, string) {
 		f.mu.Lock()
 		f.calls = append(f.calls, branch+" "+actionID)
-		gate := f.gate
+		gate, head := f.gate, orSHA(f.head)
 		f.mu.Unlock()
 		if gate != nil {
 			<-gate
 		}
-		return prURL, ""
+		return prURL, "", head
 	}))
+}
+
+func orSHA(s string) string {
+	if s == "" {
+		return "sha-1"
+	}
+	return s
+}
+
+func (f *fakeShip) setHead(sha string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.head = sha
 }
 
 func (f *fakeShip) n() int {

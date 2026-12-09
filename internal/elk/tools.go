@@ -531,6 +531,10 @@ type BuildOrder struct {
 	// Autonomy is "auto" (installs and network calls run unasked) or "ask";
 	// "" from an Elk that does not say it, which is auto.
 	Autonomy string
+	// PRFeedback is the workspace's build_pr_feedback flag at the claim:
+	// whether a ship is reviewed and its finding sent back (scout 0957).
+	// False from an Elk that does not say it.
+	PRFeedback bool
 }
 
 // ActionIDIn reads the List item id out of a work order's text, "" when it
@@ -736,6 +740,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			Snapshots  bool        `json:"snapshots"`
 			PlanModel  *string     `json:"plan_model"`
 			Autonomy   string      `json:"autonomy"`
+			PRFeedback bool        `json:"pr_feedback"`
 		} `json:"build"`
 	}
 	if json.Unmarshal(res.Structured, &b) == nil && b.Build != nil && b.Build.ID != "" {
@@ -754,6 +759,7 @@ func (c *Client) ClaimRun(ctx context.Context, req ClaimRequest) (*WorkOrder, er
 			wo.Build.PlanModel = strings.TrimSpace(*b.Build.PlanModel)
 		}
 		wo.Build.Autonomy = strings.TrimSpace(b.Build.Autonomy)
+		wo.Build.PRFeedback = b.Build.PRFeedback
 	}
 	return wo, nil
 }
@@ -852,13 +858,16 @@ const (
 	// ProgressGoalCheck is one check of a build's goal by the runtime's
 	// evaluator, its note redacted (scout 0914).
 	ProgressGoalCheck ProgressKind = "goal_check"
+	// ProgressReview is a build's review of what its ship pushed, the
+	// reviewer's findings as the body (scout 0957).
+	ProgressReview ProgressKind = "review"
 )
 
 // Valid reports whether k is one of Elk's kinds.
 func (k ProgressKind) Valid() bool {
 	switch k {
 	case ProgressStep, ProgressTool, ProgressQuestion, ProgressGate, ProgressSay, ProgressAsk, ProgressTurnEnd, ProgressRetract,
-		ProgressGoalCheck:
+		ProgressGoalCheck, ProgressReview:
 		return true
 	}
 	return false
@@ -1108,6 +1117,15 @@ type BuildUpdate struct {
 	// Snapshot is a snapshot's path, uploaded to the URL
 	// [Client.CreateSnapshotUpload] signed: Elk records it on the build.
 	Snapshot string
+	// PRFeedback is a finding on the build's pull request for its agent.
+	// Elk decides whether it reaches the agent (scout 0957).
+	PRFeedback *PRFeedback
+}
+
+// PRFeedback is update_build's pr_feedback: Kind `ci`, `review` or
+// `conflict`; Signature is what makes a repeat a duplicate (a head sha).
+type PRFeedback struct {
+	Kind, Signature, Text string
 }
 
 // UpdateBuild records a build's session id, changes or trouble on the build
@@ -1139,6 +1157,9 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 	putIf(args, "goal_state", u.GoalState)
 	putIf(args, "pr_url", u.PRURL)
 	putIf(args, "snapshot", u.Snapshot)
+	if f := u.PRFeedback; f != nil {
+		args["pr_feedback"] = map[string]any{"kind": f.Kind, "signature": f.Signature, "text": f.Text}
+	}
 	if u.ShipDone {
 		args["ship_done"] = true
 	}

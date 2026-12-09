@@ -150,6 +150,13 @@ type buildRecord struct {
 	// Autonomy is the build's as Elk last said it: "ask", or "auto" ("" is
 	// auto), when installs and network calls run unasked.
 	Autonomy string `json:"autonomy,omitempty"`
+	// PRFeedback is the claim's build_pr_feedback flag: whether a ship is
+	// reviewed (review_build.go). ReviewedSHA is the last pushed head a
+	// review started on, so a restart never reviews it again.
+	// Reviews counts the reviews started, at most maxReviews.
+	PRFeedback  bool   `json:"pr_feedback,omitempty"`
+	ReviewedSHA string `json:"reviewed_sha,omitempty"`
+	Reviews     int    `json:"reviews,omitempty"`
 }
 
 // autoAllowed is whether an ask runs without reaching the person, on
@@ -557,7 +564,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			Branch: wt.Branch, Repo: wt.Repo, BaseSHA: wt.BaseSHA, Queue: qr.r.opts.Config.QueueLabel(qr.q),
 			CampInstructions: wo.Build.CampInstructions, FirstPrompt: wo.Text, GoalRev: wo.Build.GoalRev,
 			BaseRef: wt.BaseRef, ActionID: wo.ActionID, Title: wo.Direction, StartedAt: time.Now(), Tasks: wo.Build.Tasks,
-			Model: model, PlanModel: planModel, Autonomy: wo.Build.Autonomy}
+			Model: model, PlanModel: planModel, Autonomy: wo.Build.Autonomy, PRFeedback: wo.Build.PRFeedback}
 		// A goal set before a new build's first claim is taken from the
 		// inbox like any other. A build that already had a session (a
 		// Continue) keeps its old goal where it was, met or stopped: the
@@ -1048,6 +1055,70 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			capSentence = ""
 		}
 	}
+	// A ship's review (review_build.go), on a build whose claim said
+	// build_pr_feedback, by an agent whose read_only holds: off the loop,
+	// one at a time, once per pushed head. A head pushed while one runs is
+	// reviewed after it.
+	type reviewed struct {
+		sha, findings string
+		mustFix       bool
+		usage         adapter.Usage
+		err           error
+	}
+	reviews := make(chan reviewed, 1)
+	reviewCtx, stopReview := context.WithCancel(ctx)
+	reviewing, reviewNext, saidNoReview := false, "", false
+	defer func() {
+		// Never left running past the build: stopped, and waited for.
+		stopReview()
+		if reviewing {
+			<-reviews
+		}
+	}()
+	review := func(sha string) {
+		switch {
+		case rec.PRFeedback && !reviewKinds[qr.q.AgentKind]:
+			if !saidNoReview {
+				saidNoReview = true
+				qr.logf("build %s: no review after the ship: %s's read-only mode is not trusted to stop a push", runID, qr.q.AgentKind)
+			}
+		case !rec.PRFeedback || sha == "" || sha == rec.ReviewedSHA || rec.Reviews >= maxReviews:
+		case reviewing:
+			reviewNext = sha
+		default:
+			// The pull request's base as Ship opened it (ship.go), else the
+			// commit the branch was cut from; never a guessed branch.
+			base := rec.BaseSHA
+			if strings.HasPrefix(rec.BaseRef, "origin/") {
+				base = rec.BaseRef
+			}
+			diff, err := reviewDiff(ctx, wt, base, sha)
+			if err != nil {
+				qr.logf("build %s: reading the diff to review %s: %v", runID, sha, err)
+				post(elk.Progress{Kind: elk.ProgressStep, Body: "The review of the pushed changes didn't run."})
+				return
+			}
+			if strings.TrimSpace(diff) == "" {
+				return // nothing to review, and no review spent
+			}
+			// Recorded before it starts: a restart mid-review does not
+			// spend a second one on the same head.
+			rec.ReviewedSHA, reviewing = sha, true
+			rec.Reviews++
+			qr.saveBuild(rec)
+			// The model the build runs on (the claim's, or a switch), else
+			// the queue's.
+			model := spec.Model
+			if model == "" {
+				model = qr.runModelChoice().Model
+			}
+			rs := spec
+			go func() {
+				f, m, u, err := reviewBuild(reviewCtx, a, rs, wt.Dir, base, sha, diff, model)
+				reviews <- reviewed{sha, f, m, u, err}
+			}()
+		}
+	}
 	// ship pushes what the agent committed and opens the pull request, with
 	// no slot and no session: the tap and its confirm were the ask.
 	ship := func() {
@@ -1076,6 +1147,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		rec.Shipping = false
 		qr.saveBuild(rec)
+		if res.PRURL != "" {
+			review(res.HeadSHA)
+		}
 	}
 	// restart resumes the session on spec as it now stands, between turns.
 	restart := func(why string) {
@@ -1261,6 +1335,36 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			if snapAgain {
 				snapAgain = false
 				snapshot()
+			}
+
+		case r := <-reviews:
+			reviewing = false
+			u := r.usage
+			pending.Add(elk.Usage{CostUSD: u.CostUSD, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+				CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
+				ReasoningTokens: u.ReasoningTokens, Model: u.Model, Provider: qr.provider(u.Model), Billing: qr.billing()})
+			if r.err != nil {
+				// Never in the build's way: one line, and the build goes on.
+				qr.logf("build %s: reviewing %s: %v", runID, r.sha, r.err)
+				post(elk.Progress{Kind: elk.ProgressStep, Body: "The review of the pushed changes didn't run."})
+			} else {
+				if _, ok := parseVerdict(r.findings); !ok {
+					qr.logf("build %s: the review of %s ended without a verdict; taken as nothing to fix", runID, r.sha)
+				}
+				findings := qr.redactString(r.findings)
+				post(elk.Progress{Kind: elk.ProgressReview, Body: findings})
+				if r.mustFix {
+					// Elk decides: sent wakes the agent, held waits for the
+					// builder, capped or duplicate does nothing (scout 0957).
+					f := &elk.PRFeedback{Kind: "review", Signature: r.sha, Text: clip(findings, maxFeedbackText)}
+					if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, PRFeedback: f}); err != nil {
+						qr.logf("build %s: update_build pr_feedback: %v", runID, err)
+					}
+				}
+			}
+			if next := reviewNext; next != "" {
+				reviewNext = ""
+				review(next)
 			}
 
 		case err := <-shotsDone:
