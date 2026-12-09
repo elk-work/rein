@@ -146,7 +146,12 @@ the private Grok home, and Rein's own Grok session archive. `TMPDIR`, `TMP`,
 and `TEMP` point at private scratch under that home: there is no blanket
 `/tmp` or macOS user-temp write grant. Global configuration, hook sources,
 the profile itself and the login link remain write-protected. `/dev/null`
-and `/dev/tty` are the only writable device exceptions.
+and `/dev/tty` are the only writable device exceptions. As in
+`sandbox.Profile`, the checkout and its Git roots are pinned in place, and the
+worktree's `.git` and its entry's `commondir` and `config.worktree` are denied
+(`sandbox.GitDenies`): rewritten, they handed Rein's unsandboxed git at the
+ship a config whose clean filter ran as the person (B7 review, round 4).
+`TestMacSandboxKeepsGitsPointers` tries each of them five ways.
 
 This is a filesystem write boundary: normal reads, network and IPC remain
 available, including Keychain IPC used by Git credential helpers. Grok's TOML
