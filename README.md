@@ -962,10 +962,10 @@ onto metered API billing:
   `_VERTEX` / `_FOUNDRY` switches. No run
   inherits one; config naming one in `inherit_env`, `capabilities`, a secrets
   map or an MCP server is refused at load; and every login adapter refuses a spec
-  carrying one. The Claude adapter also refuses a repository whose loaded
-  settings set `apiKeyHelper` or put a metered key in their `env` block, or
-  whose own settings' `env` block could send the login's traffic to another
-  host (a base URL, a proxy, extra CA certificates, `NODE_*`, `CLAUDE_CODE_*`).
+  carrying one. A Claude session loads no settings file (`--setting-sources
+  ""`), so a repository's `apiKeyHelper`, `env` block or hooks never reach it;
+  only its permission lists are applied. Repository hooks, Ark's run-recording
+  hook included, do not run in builds or Do runs.
 - A local Claude or Codex queue can instead select `auth = "api_key"` and map
   its one key variable (`ANTHROPIC_API_KEY` for Claude Code, `OPENAI_API_KEY`
   for Codex) to an OS-keychain item. See [API-key setup](docs/auth.md).
@@ -1030,7 +1030,7 @@ for Codex, plus `REIN_ELK_TOKEN` and `REIN_GITHUB_TOKEN` in the process environm
 Then run `rein run --hosted --once`. Hosted mode implies `--once`, requires one
 selected queue, and never opens the keychain. Grok and alternate cloud-provider
 or auth-token billing are refused. Claude must report `ANTHROPIC_API_KEY` as its
-key source; repository `apiKeyHelper` settings remain refused.
+key source; a repository `apiKeyHelper` is never loaded.
 
 The run clones only an allowlisted `owner/name`, at depth 50, under
 `$REIN_HOME/work` (or the configured `work_dir`). Git receives the short-lived

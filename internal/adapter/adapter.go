@@ -304,12 +304,9 @@ type RunSpec struct {
 	Sandbox bool
 
 	// NoTools starts the session with no tools at all (a build's review,
-	// runner review_build.go, which only reads its prompt). NoProjectSettings
-	// loads none of the repository's checked-in settings, so none of its
-	// hooks run: the agent building in the worktree can edit them. Only the
-	// claude adapter honours either; a caller that needs them checks the
-	// agent kind.
-	NoTools, NoProjectSettings bool
+	// runner review_build.go, which only reads its prompt). Only the claude
+	// adapter honours it; a caller that needs it checks the agent kind.
+	NoTools bool
 
 	// Timeouts bound the session. Zero values mean the adapter's default.
 	Timeouts Timeouts

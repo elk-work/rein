@@ -96,16 +96,16 @@ only the repositories you trust, and set a spending limit on the key in the
 Anthropic or OpenAI console. Redaction keeps the key out of what Rein writes
 and sends; it cannot stop a program that already has it.
 
-**Repository settings that are refused.** Rein refuses to start a Claude Code
-run, on any queue, whose repository `.claude/settings.json` (or loaded local
-settings) has an `env` block setting a variable that could send its credential
-or traffic away from Anthropic: any `ANTHROPIC_*` or `CLAUDE_CODE_*` name, any
-`NODE_*` name, any `*_PROXY` or `*_CA_CERTS` name, `SSL_CERT_FILE` or
-`SSL_CERT_DIR`. It refuses a Codex run, on any queue, whose repository
+**Repository settings.** A Claude Code run loads no settings file at all
+(`--setting-sources ""`), so a repository's `.claude/settings.json` cannot set
+an `apiKeyHelper`, an `env` block or a hook for it; of that file Rein applies
+only its `permissions` allow, deny and ask lists (`docs/adapter-claude.md`).
+Repository hooks, Ark's run-recording hook included, do not run in builds or
+Do runs. Rein refuses a Codex run, on any queue, whose repository
 `.codex/config.toml` sets `openai_base_url`, `chatgpt_base_url`,
 `model_provider` or `model_providers`, at the top level or in a profile. A
-repository settings file Rein cannot parse is refused too, rather than passed
-unchecked. Your own `~/.claude/settings.json` is yours and is not judged. The Elk app cannot
+Codex config file Rein cannot parse is refused too, rather than passed
+unchecked. Your own `~/.claude/settings.json` is not loaded in a run either. The Elk app cannot
 add `ANTHROPIC_*` or `CLAUDE_CODE_*` variables to a Claude key queue, or
 `OPENAI_*` or `CODEX_*` variables to a Codex key queue; only `config.toml` on
 this machine can.

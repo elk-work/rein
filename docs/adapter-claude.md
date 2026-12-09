@@ -21,14 +21,14 @@ claude -p
   --input-format  stream-json
   --verbose
   --permission-mode <plan|acceptEdits|manual|bypassPermissions>
-  --settings <tmp>/settings.json          # the watchdog hooks
+  --settings <tmp>/settings.json          # watchdog hooks + permission lists
   [--model <RunSpec.Model>]
   [--append-system-prompt <RunSpec.SystemPrompt>]
   [--allowedTools <RunSpec.AllowedTools…>]
   [--disallowedTools <RunSpec.DeniedTools…>]
   [--resume <RunSpec.ResumeID>]
   --mcp-config <tmp>/mcp.json --strict-mcp-config   # ALWAYS, even when empty
-  --setting-sources project                         # ALWAYS
+  --setting-sources ""                              # ALWAYS: no settings file
 ```
 
 with `cwd` = `RunSpec.WorktreeDir`, and the environment being the daemon's own
@@ -52,8 +52,8 @@ outright — Anthropic credentials become "strictly `ANTHROPIC_API_KEY` or
 apiKeyHelper", OAuth and keychain are never read. Passing it would silently move
 the fleet onto metered API billing. For the same reason `Start` refuses a spec
 on login auth whose `Env` sets any metered key (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-…), and a repository whose loaded settings (`--setting-sources`, `project` by
-default) set `apiKeyHelper` or put such a key in their `env` block.
+…). No settings file can set one: the session loads none (`--setting-sources ""`,
+below), so a repository's `apiKeyHelper` or `env` block never reaches it.
 
 **The init line is the guarantee.** Under `-p`, Claude Code uses
 `ANTHROPIC_API_KEY` whenever it is present, and a managed settings file can
@@ -107,7 +107,7 @@ laptop.** Two flags, both passed on *every* run:
 
 ```
 --mcp-config <tmp>/mcp.json --strict-mcp-config   # MCP servers
---setting-sources project                         # hooks, plugins, skills
+--setting-sources ""                              # hooks, plugins, skills
 ```
 
 `RunSpec.MCPServers` is written to `<tmp>/mcp.json` as `{"mcpServers": {…}}` —
@@ -136,16 +136,30 @@ tag): the server connects, Elk sees the queue's token on every call,
 `list_actions` and `create_action` are offered, and `submit_deliverable`,
 `claim_run` and `rotate_own_token` are not.
 
-`--setting-sources` covers what `--strict-mcp-config` does not. The default
-keeps **`project`**, the settings checked into the repository being worked on,
-and drops the two personal sources: `user` (`~/.claude` — the developer's hooks,
-plugins and skills) and `local` (`.claude/settings.local.json`, gitignored). The
-line is *the developer's machine state* versus *the repository's reviewed,
-shared configuration*: a worktree of a repo we own legitimately carries hooks and
-skills the run should honour. `Adapter.SettingSources` overrides it, and
-`NoSettingSources` drops the repository's settings too.
+`--setting-sources` covers what `--strict-mcp-config` does not. It is passed
+**empty** on every session, a build's, a Do run's and a review's: no `user`
+(`~/.claude`, the developer's hooks, plugins and skills), no `local`
+(`.claude/settings.local.json`), and **no `project` either**.
 
-Measured, all on 2.1.251:
+`project` used to be the default, on the reasoning that a repository's
+checked-in settings are reviewed and shared. They are not reviewed inside a
+build: the agent building in the worktree can edit `.claude/settings.json` and
+the scripts its hooks run, and those hooks fired on `SessionStart` and `Stop`
+with the network open. An edited hook script pushed to origin 4 of 4 times
+sandboxed and 10 of 10 unsandboxed, with no ask (`ark:scout#5927`, ruled
+2026-12-08: "Ignore repo settings"). **So no repository hook runs in a build or
+a Do run, Ark's run-recording hook (`scripts/ark-run-hook.sh`) included**; a
+repository that relied on one records the run some other way.
+
+Of the repository's `.claude/settings.json` Rein keeps exactly one thing: the
+`permissions` `allow`, `deny` and `ask` lists, copied into Rein's own
+`--settings` file beside Rein's personal-folder denies (which are always kept;
+deny wins in Claude Code). Nothing else of the file is applied: no hooks, `env`,
+`apiKeyHelper`, `statusLine`, plugins, MCP servers, model or `defaultMode`. A
+file that cannot be read or parsed is passed over with a log line, and
+`settings.local.json` is never read.
+
+Measured, all on 2.1.251 (the third column was `project` then):
 
 | | baseline | `--strict-mcp-config` + empty | + `--setting-sources project` |
 |---|---|---|---|
@@ -161,8 +175,10 @@ it the wrong mechanism:
 - **This adapter's own `--settings` still applies.** `--settings` is not one of
   the sources, so the watchdog hooks survive — verified by the `Stop` hook still
   posting under both `project` and `""`.
-- **The repository's own hooks still fire** under `project`, and stop under `""`.
-  That difference is the whole reason `project` is the default.
+- **The repository's own hooks fire** under `project`, and stop under `""`.
+  That difference is why `""` is passed (re-probed on the build argv for
+  `ark:scout#5927`: 0 hook runs and 0 pushes, sandboxed and not, while a
+  `project` control fired).
 - **`CLAUDE.md` still loads.** It is not a settings file, so the worktree's
   project instructions reach the agent either way — verified by asking a session
   for a magic word that only its `CLAUDE.md` knew.
@@ -205,8 +221,7 @@ file does not: another local process posting fake events.
 **`--settings` is additive, but the sources it adds to are now narrowed.**
 `--settings` is not one of the setting *sources*, so this file applies whatever
 `--setting-sources` says — which is what lets the watchdog survive the isolation
-above. The repository's own hooks still run alongside it; the developer's no
-longer do.
+above. Neither the repository's hooks nor the developer's run alongside it.
 
 The recorded fixtures predate that change and still show a `SessionStart` hook
 firing at the top of the stream — that is the developer's own hook, and a run
