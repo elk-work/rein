@@ -10,13 +10,13 @@ import (
 	"github.com/elk-work/rein/internal/adapter/acp"
 )
 
-// Token usage over ACP. Gemini CLI 0.73.0 puts a turn's usage on its
-// session/prompt result (`usage`, and the models in `_meta.quota`); 0.30.0
-// puts nothing there, but keeps its own record of the session in the private
-// home (.gemini/tmp/<project>/chats/session-*), each model call with its
-// tokens and model, written as the call ends. So a turn's usage is the
-// result's when it has one, else the record's calls not yet counted; and the
-// record is read once more as the session ends, before the home is removed.
+// Token usage over ACP comes from Gemini CLI's own record of the session in
+// the private home (.gemini/tmp/<project>/chats/session-*), each model call
+// with its tokens and model, written as the call ends. 0.73.0 also puts a
+// turn's usage on its session/prompt result, but without the thinking tokens
+// (probed); 0.30.0 puts none there. So a turn's usage is the record's calls
+// not yet counted, read at each turn's end and once more as the session ends,
+// before the home is removed.
 
 // tokens is Gemini's count for one model call or one turn. Input includes
 // what came from Gemini's cache; Total holds thinking, and Google's tool-use
@@ -36,50 +36,8 @@ func (t tokens) usage(model string) adapter.Usage {
 		ReasoningTokens: max(t.Total-t.Input-t.Output, 0), Model: model}
 }
 
-// onPromptResult reports a turn's usage: the result's, else the record's.
-func (s *session) onPromptResult(as *acp.Session, res json.RawMessage) {
-	var r struct {
-		Usage *struct {
-			InputTokens      int64 `json:"inputTokens"`
-			OutputTokens     int64 `json:"outputTokens"`
-			CachedReadTokens int64 `json:"cachedReadTokens"`
-			TotalTokens      int64 `json:"totalTokens"`
-		} `json:"usage"`
-		Meta struct {
-			Quota struct {
-				ModelUsage []struct {
-					Model string `json:"model"`
-				} `json:"model_usage"`
-			} `json:"quota"`
-		} `json:"_meta"`
-	}
-	_ = json.Unmarshal(res, &r)
-	if r.Usage == nil {
-		s.recordedUsage(as)
-		return
-	}
-	s.usageMu.Lock()
-	s.fromResult = true
-	s.usageMu.Unlock()
-	for _, m := range r.Meta.Quota.ModelUsage {
-		if m.Model != "" && m.Model != "auto" { // "auto" is the model router's own call
-			as.SetModel(m.Model)
-			break
-		}
-	}
-	u := r.Usage
-	as.AddUsage(tokens{Input: u.InputTokens, Output: u.OutputTokens, Cached: u.CachedReadTokens, Total: u.TotalTokens}.usage(""), res)
-}
-
-// onFinish counts what the record holds that no turn counted.
-func (s *session) onFinish(as *acp.Session, _ error) {
-	s.usageMu.Lock()
-	fromResult := s.fromResult
-	s.usageMu.Unlock()
-	if !fromResult {
-		s.recordedUsage(as)
-	}
-}
+func (s *session) onPromptResult(as *acp.Session, _ json.RawMessage) { s.recordedUsage(as) }
+func (s *session) onFinish(as *acp.Session, _ error)                 { s.recordedUsage(as) }
 
 // recordedUsage counts each model call in the session's record not yet
 // counted.

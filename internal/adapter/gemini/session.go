@@ -26,9 +26,8 @@ type session struct {
 	stderr *stderrWatch
 	home   string // the private home, where 0.30.0 records its usage
 
-	usageMu    sync.Mutex
-	counted    map[string]bool // model calls in the record already counted
-	fromResult bool            // usage comes on the prompt result
+	usageMu sync.Mutex
+	counted map[string]bool // model calls in the record already counted
 }
 
 // signInMarkers are Gemini CLI's words when it is not signed in and starts a

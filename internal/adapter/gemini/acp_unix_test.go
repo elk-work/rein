@@ -320,11 +320,12 @@ func TestALiveTurnTheProviderRefusesSaysWhy(t *testing.T) {
 	}
 }
 
-// Token usage and the model reach the run (fix round 1, Important 7): from
-// the prompt result where Gemini CLI puts it there (0.73.0), else from its
-// own record of the session in the private home (0.30.0), read before the
-// home is removed. The record is matched by session id, and 0.73.0's form
-// (JSON lines rewriting a message by id) is counted once per message.
+// Token usage and the model reach the run (fix round 1, Important 7), from
+// Gemini CLI's own record of the session in the private home, read before
+// the home is removed. The record is matched by session id, and 0.73.0's
+// form (JSON lines rewriting a message by id) is counted once per message.
+// 0.73.0's usage on the prompt result, which lacks the thinking, is not
+// counted a second time.
 func TestUsageAndTheModelReachTheRun(t *testing.T) {
 	const sid = "06a5fc56-36cd-4603-83d5-d0f314b6d737"
 	json030 := `{"sessionId":"` + sid + `","messages":[{"id":"u1","type":"user"},` +
@@ -349,8 +350,7 @@ func TestUsageAndTheModelReachTheRun(t *testing.T) {
 	for _, c := range []struct{ name, fixture, chat string }{
 		{"0.30.0 record", string(raw), json030},
 		{"0.73.0 record", string(raw), jsonl073},
-		{"prompt result", strings.Replace(withUsage, `"inputTokens": 100, "outputTokens": 7, "cachedReadTokens": 40, "totalTokens": 110`,
-			`"inputTokens": 120, "outputTokens": 8, "cachedReadTokens": 40, "totalTokens": 131`, 1), other},
+		{"prompt result too", withUsage, jsonl073},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
