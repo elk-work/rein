@@ -44,8 +44,13 @@ func shipBuild(ctx context.Context, g GitHubLanding, wt *worktree.Worktree, titl
 	git, gh := orDefault(g.Git, "git"), orDefault(g.GH, "gh")
 
 	// 1. Uncommitted work: Rein never commits it. Read in the worktree, as
-	// a build's Changes are.
-	out, err := g.runIn(ctx, wt.Dir, git, worktree.SafeGit("--no-optional-locks", "status", "--porcelain")...)
+	// a build's Changes are, with no config the agent can write.
+	workEnv, done, err := wt.WorkGit(ctx, git)
+	if err != nil {
+		return shipResult{Problem: "The push failed: " + redact(err.Error()) + "."}
+	}
+	out, err := g.runEnv(ctx, wt.Dir, workEnv, git, worktree.SafeGit("--no-optional-locks", "status", "--porcelain")...)
+	done()
 	if err != nil {
 		return shipResult{Problem: "The push failed: " + redact(errLine(err, out)) + "."}
 	}

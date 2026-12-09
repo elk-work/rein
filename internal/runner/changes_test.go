@@ -33,7 +33,8 @@ func changesRepo(t *testing.T) *worktree.Worktree {
 	writeFile(t, filepath.Join(dir, ".gitignore"), ".env\n")
 	git("add", ".")
 	git("commit", "-q", "-m", "base")
-	return &worktree.Worktree{Dir: dir, BaseSHA: git("rev-parse", "HEAD")}
+	// A plain repository, read in place as a hosted clone is.
+	return &worktree.Worktree{Dir: dir, BaseSHA: git("rev-parse", "HEAD"), Hosted: true}
 }
 
 func writeFile(t *testing.T, path, body string) {
