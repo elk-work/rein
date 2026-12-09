@@ -209,7 +209,6 @@ func TestNoReviewWithoutPRFeedback(t *testing.T) {
 			fakeDiff(t, "+changed")
 			h := newHarness(t)
 			reviewOn(t, h)
-			reviewOn(t, h)
 			h.agent.Result.Summary = mustFix
 			b := h.buildElk(nil)
 			b.prFeedback = flag

@@ -29,12 +29,13 @@ claude -p
   [--resume <RunSpec.ResumeID>]
   --mcp-config <tmp>/mcp.json --strict-mcp-config   # ALWAYS, even when empty
   --setting-sources ""                              # ALWAYS: no settings file
-  --add-dir <RunSpec.WorktreeDir>                   # its CLAUDE.md, nothing else
+  --add-dir <RunSpec.WorktreeDir>                   # its CLAUDE.md and .claude/rules/*.md
 ```
 
 The session's environment also carries
 `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, which makes `--add-dir` load
-that folder's `CLAUDE.md`.
+that folder's `CLAUDE.md`, and its `.claude/rules/*.md` with it (probe, B7
+round 2). `CLAUDE.local.md` does not load.
 
 with `cwd` = `RunSpec.WorktreeDir`, and the environment being the daemon's own
 with `RunSpec.Env` layered over it.
@@ -167,11 +168,20 @@ beside Rein's personal-folder denies (which are always kept).
   repository's `allow: ["Bash(git push:*)"]` pushed with no ask (B7 review
   probe). Deny and ask can only tighten. A repository's allow list does not
   apply in builds: expect more asks, never fewer.
-- **From the base commit, not the folder.** The lists are read as committed at
-  the build's base sha (`git cat-file blob <sha>:.claude/settings.json` with
-  Rein's safe git options), never from the working tree, which the agent can
-  edit or link elsewhere. A run with no base sha (a Do run) gets no repository
-  lists.
+- **From the base commit, read by the runner, never through the worktree.**
+  Builds and Do runs alike: before the first session the runner reads the file
+  as committed at the run's base sha through the source repository's own git
+  directory (as `worktree.PinnedGit`), with Rein's safe git options plus
+  `--no-lazy-fetch --no-replace-objects`, and hands the lists to the adapter
+  on the spec; the adapter runs no git for them. A build keeps them on its
+  record, so a later session uses the same lists. Never the working tree, and
+  never git run through it: the agent can rewrite the worktree's `commondir`
+  to a config whose upload-pack runs outside the sandbox, or `git replace` the
+  base to swap the file (B7 review, round 2). What the ask policy reads as
+  tracked at the base is read the same way.
+- **A read that fails is logged.** No file at the base is no lists. A git
+  failure (30 s timeout, a base the clone does not hold, a git too old for
+  `--no-lazy-fetch`, 2.44+) is no lists with a log line naming it.
 - **Exact keys.** Keys are read by their exact names, as Claude Code reads them.
   A case variant such as `"Deny"` or `"PERMISSIONS"` makes the file unreadable
   to Rein, and its lists are ignored.
@@ -207,7 +217,8 @@ it the wrong mechanism:
 - **`CLAUDE.md` does NOT load under `""` by itself.** The project source also
   carries it. `--add-dir <worktree>` with
   `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` brings it back without the
-  folder's settings, hooks, skills, agents or commands (2.1.340: a codename only
+  folder's settings, hooks, skills, agents or commands; its `.claude/rules/*.md`
+  load too, its `CLAUDE.local.md` does not (2.1.340: a codename only
   the `CLAUDE.md` knew was answered under `project`, NONE under `""`, and 3 of
   3 under `""` + `--add-dir`; the hook probe on that argv still scored 0 runs
   and 0 pushes). A folder under Claude Code's own `/private/tmp/claude-*`
