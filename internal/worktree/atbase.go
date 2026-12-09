@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,6 +24,12 @@ const atBaseTimeout = 30 * time.Second
 // doors the agent holds in the shared git directory: a `refs/replace/` ref
 // that swaps the base for another commit, and a promisor remote that would
 // run an upload-pack to fetch a missing object (B7 review, round 2).
+//
+// --no-lazy-fetch is git 2.44+, and an older git refuses it outright (Debian
+// bookworm, the hosted image, has 2.39), so it is passed only where git
+// takes it. Without it the read is still safe: the pin, not the flag, keeps
+// it off the agent's config, so a lazy fetch could only reach the person's
+// own remote; a hosted clone is read before its first session.
 func (wt *Worktree) gitAtBase(ctx context.Context, args ...string) ([]byte, error) {
 	if wt == nil || wt.Dir == "" {
 		return nil, fmt.Errorf("worktree: no worktree")
@@ -41,7 +50,11 @@ func (wt *Worktree) gitAtBase(ctx context.Context, args ...string) ([]byte, erro
 		}
 		dir, env = wt.Repo, []string{"GIT_DIR=" + strings.TrimSpace(string(out))}
 	}
-	cmd := exec.CommandContext(ctx, "git", SafeGit(append([]string{"--no-lazy-fetch", "--no-replace-objects"}, args...)...)...)
+	top := []string{"--no-replace-objects"}
+	if lazyFetchFlag() {
+		top = append(top, "--no-lazy-fetch")
+	}
+	cmd := exec.CommandContext(ctx, "git", SafeGit(append(top, args...)...)...)
 	cmd.Dir, cmd.Env = dir, append(os.Environ(), env...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -84,4 +97,35 @@ func (wt *Worktree) FileAtBase(ctx context.Context, path string) (blob []byte, f
 	}
 	blob, err = wt.gitAtBase(ctx, "cat-file", "blob", f[2])
 	return blob, err == nil, err
+}
+
+// lazyFetchFlag says whether this machine's git takes --no-lazy-fetch, asked
+// once.
+var lazyFetchFlag = sync.OnceValue(func() bool {
+	out, err := exec.Command("git", "version").Output()
+	v := strings.TrimSpace(string(out))
+	if err != nil || !gitAtLeast(v, 2, 44) {
+		log.Printf("worktree: %q is older than git 2.44 or unreadable; base-commit reads run without --no-lazy-fetch", v)
+		return false
+	}
+	return true
+})
+
+// gitAtLeast reads `git version` output ("git version 2.39.5 (Apple
+// Git-154)", "git version 2.47.1.windows.1").
+func gitAtLeast(version string, major, minor int) bool {
+	f := strings.Fields(version)
+	if len(f) < 3 {
+		return false
+	}
+	parts := strings.SplitN(f[2], ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	ma, err1 := strconv.Atoi(parts[0])
+	mi, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return ma > major || ma == major && mi >= minor
 }

@@ -24,22 +24,24 @@ import (
 //
 // No file at the base is no lists. A file Rein cannot read, or a git read
 // that fails, is no lists with a log line; Rein's own denies still apply.
-// settings.local.json is never read.
-func repoLists(ctx context.Context, wt *worktree.Worktree, logf func(string, ...any)) map[string][]string {
+// read is false only when git failed (a timeout, a cancelled start), so the
+// caller can try again at the next session. settings.local.json is never
+// read.
+func repoLists(ctx context.Context, wt *worktree.Worktree, logf func(string, ...any)) (lists map[string][]string, read bool) {
 	blob, found, err := wt.FileAtBase(ctx, ".claude/settings.json")
 	if err != nil {
 		logf("run %s: the repository's .claude/settings.json could not be read at its base commit, so its deny and ask lists are not applied: %v", wt.RunID, err)
-		return map[string][]string{}
+		return map[string][]string{}, false
 	}
 	if !found {
-		return map[string][]string{}
+		return map[string][]string{}, true
 	}
 	lists, ok := exactLists(blob)
 	if !ok {
 		logf("run %s: .claude/settings.json at %s is not settings Rein can read; its deny and ask lists are not applied", wt.RunID, wt.BaseSHA)
-		return map[string][]string{}
+		return map[string][]string{}, true
 	}
-	return lists
+	return lists, true
 }
 
 // exactLists reads permissions.deny and permissions.ask by their exact names;

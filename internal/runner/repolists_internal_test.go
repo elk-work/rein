@@ -1,8 +1,13 @@
 package runner
 
 import (
+	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/elk-work/rein/internal/worktree"
 )
 
 // Of the repository's settings, deny and ask by their exact names; a file
@@ -26,5 +31,16 @@ func TestExactLists(t *testing.T) {
 		if got, ok := exactLists([]byte(bad)); ok {
 			t.Errorf("%s: read as %v", bad, got)
 		}
+	}
+}
+
+// A git read that fails is not a read: the build tries again at its next
+// session instead of keeping no lists for its whole life.
+func TestAFailedListReadIsNotRead(t *testing.T) {
+	wt := &worktree.Worktree{Dir: t.TempDir(), Repo: t.TempDir(), RunID: "r", BaseSHA: strings.Repeat("a", 40)}
+	var logged []string
+	lists, read := repoLists(context.Background(), wt, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+	if read || len(lists) != 0 || len(logged) != 1 {
+		t.Errorf("repoLists = %v, read %v, log %q; want no lists, not read, one log line", lists, read, logged)
 	}
 }

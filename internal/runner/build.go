@@ -578,8 +578,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			rec.GoalRev--
 		}
 	}
-	if !rec.ListsRead {
-		rec.RepoLists, rec.ListsRead = repoLists(ctx, wt, qr.logf), true
+	if !rec.ListsRead { // a failed read is tried again at the next session
+		rec.RepoLists, rec.ListsRead = repoLists(ctx, wt, qr.logf)
 	}
 	qr.saveBuild(rec)
 	if err := prepareShots(ctx, wt); err != nil {
