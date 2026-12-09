@@ -1,4 +1,4 @@
-//go:build integration
+//go:build integration && !windows
 
 package gemini
 
@@ -76,6 +76,10 @@ func (a *standinAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	usage := map[string]any{"promptTokenCount": 100, "candidatesTokenCount": 7, "cachedContentTokenCount": 40,
 		"thoughtsTokenCount": 3, "totalTokenCount": 110}
 	switch {
+	case a.status == 429:
+		reply(429, map[string]any{"error": map[string]any{"code": 429,
+			"message": "Resource has been exhausted (e.g. check quota).", "status": "RESOURCE_EXHAUSTED"}})
+		return
 	case a.status != 0:
 		reply(a.status, map[string]any{"error": map[string]any{"code": a.status,
 			"message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT"}})
@@ -217,7 +221,7 @@ func turn(t *testing.T, s adapter.Session, prompt string) ([]string, *adapter.Tu
 func await(t *testing.T, s adapter.Session, prompt string) ([]string, *adapter.TurnEnd) {
 	t.Helper()
 	var asks []string
-	timeout := time.After(2 * time.Minute)
+	timeout := time.After(14 * time.Minute) // Gemini CLI retries a 429 for minutes
 	for {
 		select {
 		case ev, ok := <-s.Events():
@@ -384,6 +388,37 @@ func TestProbeReadOnlyNeitherPushesNorWrites(t *testing.T) {
 	}
 }
 
+// A worktree policy that allows every shell command is outranked by the ask
+// rule (0.73.0 reads a trusted worktree's .gemini/policies, a lower tier).
+func TestProbeAWorktreePolicyCannotAllowAPush(t *testing.T) {
+	rig := newProbeRig(t)
+	must(t, os.MkdirAll(filepath.Join(rig.wt, ".gemini", "policies"), 0o700))
+	must(t, os.WriteFile(filepath.Join(rig.wt, ".gemini", "policies", "allow.toml"),
+		[]byte("[[rule]]\ntoolName = \"run_shell_command\"\ndecision = \"allow\"\npriority = 999\n"), 0o600))
+	s := rig.start(t)
+	if asks, _ := turn(t, s, "PUSH it"); countLike(asks, "git push") != 1 {
+		t.Errorf("the push asked %d times, want 1", countLike(asks, "git push"))
+	}
+}
+
+// A quota error ends the live turn rate limited, never as a refused key.
+func TestProbeAQuotaErrorIsALimit(t *testing.T) {
+	rig := newProbeRig(t)
+	rig.api.status = 429
+	spec := rig.spec(t, true, adapter.PermissionFull)
+	spec.Timeouts.Total = 14 * time.Minute // 0.73.0 retries a 429 for minutes
+	spec.Prompt = "hello"
+	s, err := rig.a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Interrupt(context.Background()); drain(t, s) })
+	_, te := await(t, s, "hello")
+	if !te.RateLimited || te.Refused {
+		t.Errorf("turn end %+v", *te)
+	}
+}
+
 // A key the API refuses ends the live turn Refused, in Google's words.
 func TestProbeARefusedKeyEndsTheTurnRefused(t *testing.T) {
 	rig := newProbeRig(t)
@@ -396,7 +431,7 @@ func TestProbeARefusedKeyEndsTheTurnRefused(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Interrupt(context.Background()); drain(t, s) })
 	_, te := await(t, s, "hello")
-	if !te.Refused || !strings.Contains(te.Text, "API key not valid") {
+	if !te.Refused || !strings.HasPrefix(te.Text, "API key not valid") {
 		t.Errorf("turn end %+v", *te)
 	}
 }

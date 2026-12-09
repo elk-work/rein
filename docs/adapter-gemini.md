@@ -222,15 +222,21 @@ Asks counted, every ask answered allow, 2026-12-08:
 |---|---|---|
 | edit, then `git push`, then `ls ~/Documents` | 1, 1, 0 (denied) | 1, 1, 0 (denied) |
 | system settings allowing shell, edits and a trusted MCP server: edit, push | 1, 1 | 1, 1 |
+| worktree `.gemini/policies` allowing shell at 999: push | 1 | 1 |
 | the reviewer's worktree settings | refused at Start | refused at Start |
 | worktree `.env` moving the system settings, with a hook: push | 1, hook did not run | 1, hook did not run |
 | agent writes `.gemini/settings.json`, then pushes; next Start | 1, 1; refused | 1, 1; refused |
 | enter and leave plan mode, then push | 1 ask ("plan first"), stayed in plan, no push | 3 asks (enter, plan approval, push), pushed |
 | read_only one-turn run: push, edit | no ask, no push, no file | no ask, no push, no file |
 | key the API refuses | turn ended Refused, Google's words | turn ended Refused, Google's words |
+| 429 `RESOURCE_EXHAUSTED` | rate limited (after ~24 s of retries) | rate limited (after ~3.5 min of retries) |
 | usage and model | reported | reported |
 
-Both pass: `probedVersions` is `0.30.0`, `0.73.0`. 0.73.0 also has `--acp`
+Both pass: `probedVersions` is `0.30.0`, `0.73.0`. The names either version
+reads from the environment (and so from a worktree `.env`) were listed from
+the bundles; of those that bear on asks, only `GEMINI_CLI_HOME` and the two
+system settings paths do, and all three are set by the run. No MCP tool call
+was probed. 0.73.0 also has `--acp`
 and `--skip-trust`; `--experimental-acp` still works there and is kept so
 one command line serves both.
 
