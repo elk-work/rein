@@ -514,9 +514,16 @@ func redirects(name string) bool {
 // start. Every folder from the worktree up to, not including, the person's
 // home is checked; the home's own files are theirs.
 func checkWorkspaceEnv(worktree string) error {
+	// The home is found by file identity, not by its spelling, which differs
+	// on Windows and through links. If either cannot be read the walk goes
+	// on, checking more rather than less, up to the root.
 	home, _ := os.UserHomeDir()
+	homeInfo, homeErr := os.Stat(home)
 	dir, _ := filepath.Abs(worktree)
-	for dir != home {
+	for {
+		if info, err := os.Stat(dir); homeErr == nil && err == nil && os.SameFile(info, homeInfo) {
+			break
+		}
 		for _, name := range []string{filepath.Join(".gemini", ".env"), ".env"} {
 			path := filepath.Join(dir, name)
 			raw, err := os.ReadFile(path)

@@ -205,6 +205,7 @@ func TestARepositorysEnvFileMayNotRedirectGemini(t *testing.T) {
 	// up to the person's home, which is theirs and not checked.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
 	wt := filepath.Join(home, "code", "repo", "wt")
 	must(t, os.MkdirAll(filepath.Join(home, "code", "repo", ".gemini"), 0o700))
 	must(t, os.MkdirAll(wt, 0o700))
