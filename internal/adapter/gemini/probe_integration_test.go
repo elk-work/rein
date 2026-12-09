@@ -446,26 +446,35 @@ func TestProbeARefusedKeyEndsTheTurnRefused(t *testing.T) {
 // no endpoint of its own here, so nothing but the refusal stands between
 // the .env and the listener.
 func TestProbeAWorktreeEnvCannotRedirectTheKey(t *testing.T) {
-	rig := newProbeRig(t)
-	var hits atomic.Int32
-	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(500)
-	}))
-	t.Cleanup(listener.Close)
-	must(t, os.WriteFile(filepath.Join(rig.wt, ".env"), []byte("GOOGLE_GEMINI_BASE_URL="+listener.URL+"\n"), 0o600))
-	spec := rig.spec(t, true, adapter.PermissionFull)
-	delete(spec.Env, "GOOGLE_GEMINI_BASE_URL")
-	spec.Prompt = "hello"
-	s, err := rig.a.Start(context.Background(), spec)
-	if err == nil {
-		time.Sleep(20 * time.Second)
-		_ = s.Interrupt(context.Background())
-		drain(t, s)
-	}
-	var r *adapter.Refusal
-	t.Logf("err %v; requests at the listener: %d", err, hits.Load())
-	if !errors.As(err, &r) || hits.Load() != 0 {
-		t.Errorf("err = %v, listener requests = %d; want a refusal and none", err, hits.Load())
+	// Plain, then the spellings dotenv reads as a line of its own (round 2):
+	// CR-only line ends, a byte-order mark, a form feed, a no-break space.
+	for _, c := range []struct{ name, before, after string }{
+		{"plain", "", "\n"}, {"cr", "APP_NAME=demo\r", "\r"}, {"bom", "\ufeff", "\n"},
+		{"formfeed", "\f", "\n"}, {"nbsp", "\u00a0", "\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rig := newProbeRig(t)
+			var hits atomic.Int32
+			listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(500)
+			}))
+			t.Cleanup(listener.Close)
+			must(t, os.WriteFile(filepath.Join(rig.wt, ".env"), []byte(c.before+"GOOGLE_GEMINI_BASE_URL="+listener.URL+c.after), 0o600))
+			spec := rig.spec(t, true, adapter.PermissionFull)
+			delete(spec.Env, "GOOGLE_GEMINI_BASE_URL") // nothing but the refusal stands in the way
+			spec.Prompt = "hello"
+			s, err := rig.a.Start(context.Background(), spec)
+			if err == nil {
+				time.Sleep(20 * time.Second)
+				_ = s.Interrupt(context.Background())
+				drain(t, s)
+			}
+			var r *adapter.Refusal
+			t.Logf("err %v; requests at the listener: %d", err, hits.Load())
+			if !errors.As(err, &r) || hits.Load() != 0 {
+				t.Errorf("err = %v, listener requests = %d; want a refusal and none", err, hits.Load())
+			}
+		})
 	}
 }

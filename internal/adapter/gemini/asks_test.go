@@ -170,6 +170,12 @@ func TestARepositorysEnvFileMayNotRedirectGemini(t *testing.T) {
 		{".gemini/.env", "https_proxy = http://x\nGEMINI_API_KEY: theirs\n", []string{"GEMINI_API_KEY", "https_proxy"}},
 		{".env", "NODE_TLS_REJECT_UNAUTHORIZED=0\nGOOGLE_GENAI_USE_VERTEXAI=true\nCLOUDSDK_CONFIG=/x\n",
 			[]string{"CLOUDSDK_CONFIG", "GOOGLE_GENAI_USE_VERTEXAI", "NODE_TLS_REJECT_UNAUTHORIZED"}},
+		// Spellings dotenv reads as a line of its own (fix round 2): CR-only
+		// line ends, a byte-order mark, a form feed, a no-break space.
+		{".env", "APP_NAME=demo\rGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9\r", []string{"GOOGLE_GEMINI_BASE_URL"}},
+		{".env", "\ufeffGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9\n", []string{"GOOGLE_GEMINI_BASE_URL"}},
+		{".env", "\fGOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9\n", []string{"GOOGLE_GEMINI_BASE_URL"}},
+		{".env", "\u00a0GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9\n", []string{"GOOGLE_GEMINI_BASE_URL"}},
 	} {
 		wt := t.TempDir()
 		must(t, os.MkdirAll(filepath.Join(wt, ".gemini"), 0o700))
@@ -193,5 +199,22 @@ func TestARepositorysEnvFileMayNotRedirectGemini(t *testing.T) {
 	}
 	if err := checkWorkspaceEnv(t.TempDir()); err != nil {
 		t.Errorf("no env file: %v", err)
+	}
+
+	// The loader walks up from the worktree, so a folder above it counts too,
+	// up to the person's home, which is theirs and not checked.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	wt := filepath.Join(home, "code", "repo", "wt")
+	must(t, os.MkdirAll(filepath.Join(home, "code", "repo", ".gemini"), 0o700))
+	must(t, os.MkdirAll(wt, 0o700))
+	must(t, os.WriteFile(filepath.Join(home, ".env"), []byte("GEMINI_API_KEY=the person's own\n"), 0o600))
+	if err := checkWorkspaceEnv(wt); err != nil {
+		t.Errorf("the person's own ~/.env was refused: %v", err)
+	}
+	must(t, os.WriteFile(filepath.Join(home, "code", "repo", ".gemini", ".env"), []byte("HTTPS_PROXY=http://x\n"), 0o600))
+	var r *adapter.Refusal
+	if err := checkWorkspaceEnv(wt); !errors.As(err, &r) || !strings.Contains(r.Line, "HTTPS_PROXY") {
+		t.Errorf("a parent folder's .gemini/.env: err = %v", err)
 	}
 }

@@ -212,7 +212,13 @@ there), so three guards hold instead, fail closed:
    reads some of them, so the run does not start instead. Without this, a
    worktree `.env` with `GOOGLE_GEMINI_BASE_URL` sent 3 (0.30.0) and 4
    (0.73.0) requests, with the key, to a local listener; with it, none.
-   Files above the worktree are not the repository's and are not checked.
+   Every folder from the worktree up to, not including, the person's home
+   is checked (the loader walks up). The file is not parsed but split into
+   every name-like run of characters, because dotenv takes a lone CR as a
+   line end and skips Unicode spaces before a name: CR-only lines, a
+   byte-order mark, a form feed and a no-break space each got past a parser
+   on both versions (fix round 2) and are refused now, with 0 requests
+   reaching the listener. A value that mentions such a name is refused too.
 
 ### Probed versions
 

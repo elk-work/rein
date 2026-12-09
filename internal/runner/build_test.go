@@ -1947,6 +1947,24 @@ func TestABuildTheAgentRefusesToStartSaysWhy(t *testing.T) {
 	waitFor(t, "the refusal", func() bool { return slices.Contains(h.reports("turn_end"), line) })
 }
 
+// A build whose agent is not signed in or has no key says so in the agent's
+// words, as a one-turn run does, not the generic line.
+func TestABuildWithNoKeySaysSo(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	line := "Set up Gemini CLI on this computer with your own key first."
+	h.agent.StartErr = fmt.Errorf("%w: %s", adapter.ErrLoginRequired, line)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the not-set-up line", func() bool {
+		for _, b := range h.reports("turn_end") {
+			if strings.Contains(b, line) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // A turn left open with no session to resume ends Stopped.
 func TestRestartWithNoSessionStopsTheTurn(t *testing.T) {
 	h := newHarness(t)

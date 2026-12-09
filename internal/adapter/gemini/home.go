@@ -479,8 +479,11 @@ func (e *signInError) Error() string {
 
 func (e *signInError) Is(target error) bool { return target == adapter.ErrNotPlanAuth }
 
-// envName is one variable a dotenv file sets: `KEY=`, `KEY:`, `export KEY=`.
-var envName = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*[=:]`)
+// envToken splits an env file into every name-like run of characters. The
+// file is not parsed: dotenv takes a lone CR as a line end and skips Unicode
+// spaces before a name, so any parser short of its own can be spelled past.
+// A value that mentions such a name is refused too (fix round 2 ruling).
+var envToken = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
 
 // redirectPrefixes and redirectNames are the variables a repository's env
 // file may not set: Gemini CLI's own, Google's endpoint, key, project and
@@ -502,35 +505,47 @@ func redirects(name string) bool {
 	return slices.ContainsFunc(redirectPrefixes, func(p string) bool { return strings.HasPrefix(n, p) })
 }
 
-// checkWorkspaceEnv refuses a worktree whose .gemini/.env or .env sets a
-// variable that could send Gemini's traffic, and the key with it, somewhere
-// else, or swap the key or the auth. Gemini CLI loads that file into its own
-// environment for any name not already set, and its excludedEnvVars setting
-// skips only .env, never .gemini/.env, so neither a pin nor that setting
-// covers every name: the run does not start. Files above the worktree are
-// not the repository's.
+// checkWorkspaceEnv refuses a run when a .gemini/.env or .env that Gemini
+// CLI could load names a variable that could send its traffic, and the key
+// with it, somewhere else, or swap the key or the auth. Gemini CLI loads the
+// first such file walking up from the worktree, for any name not already
+// set, and its excludedEnvVars setting skips only .env, never .gemini/.env,
+// so neither a pin nor that setting covers every name: the run does not
+// start. Every folder from the worktree up to, not including, the person's
+// home is checked; the home's own files are theirs.
 func checkWorkspaceEnv(worktree string) error {
-	for _, rel := range []string{filepath.Join(".gemini", ".env"), ".env"} {
-		raw, err := os.ReadFile(filepath.Join(worktree, rel))
-		if os.IsNotExist(err) {
-			continue
-		}
-		var bad []string
-		for _, m := range envName.FindAllSubmatch(raw, -1) {
-			if n := string(m[1]); redirects(n) && !slices.Contains(bad, n) {
-				bad = append(bad, n)
+	home, _ := os.UserHomeDir()
+	dir, _ := filepath.Abs(worktree)
+	for dir != home {
+		for _, name := range []string{filepath.Join(".gemini", ".env"), ".env"} {
+			path := filepath.Join(dir, name)
+			raw, err := os.ReadFile(path)
+			if os.IsNotExist(err) {
+				continue
 			}
+			var bad []string
+			for _, n := range envToken.Split(string(raw), -1) {
+				if n != "" && redirects(n) && !slices.Contains(bad, n) {
+					bad = append(bad, n)
+				}
+			}
+			if err == nil && len(bad) == 0 {
+				continue
+			}
+			what := "cannot be read"
+			if err == nil {
+				sort.Strings(bad)
+				what = "names " + strings.Join(bad, ", ")
+			}
+			rel, _ := filepath.Rel(worktree, path)
+			return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "The file " + filepath.ToSlash(rel) + " " + what +
+				", which could send Gemini's requests and your key somewhere else, so nothing was started. Remove those lines to run Gemini here."}
 		}
-		if err == nil && len(bad) == 0 {
-			continue
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
 		}
-		what := "cannot be read"
-		if err == nil {
-			sort.Strings(bad)
-			what = "sets " + strings.Join(bad, ", ")
-		}
-		return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "This repository's " + filepath.ToSlash(rel) + " file " + what +
-			", which could send Gemini's requests and your key somewhere else, so nothing was started. Remove those lines to run Gemini here."}
+		dir = parent
 	}
 	return nil
 }

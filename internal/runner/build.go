@@ -874,6 +874,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			var refusal *adapter.Refusal
 			if errors.As(err, &refusal) {
 				body = clip(qr.redactString(refusal.Line), 500) // the agent's own plain reason
+			} else if errors.Is(err, adapter.ErrLoginRequired) {
+				body = clip(qr.redactString(err.Error()), 500) // no sign-in or no key, in the agent's words
 			}
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 			trouble("crashed", time.Time{})
