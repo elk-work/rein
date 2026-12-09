@@ -296,7 +296,7 @@ func (s *Session) stopStatus(reason string) (adapter.ResultStatus, error) {
 func (s *Session) oneTurn() {
 	s.mu.Lock()
 	text := s.preamble + orString(s.spec.Prompt, continuePrompt)
-	s.preamble, s.inTurn = "", true
+	s.preamble, s.inTurn, s.lastEvent = "", true, time.Now()
 	s.mu.Unlock()
 	res, err := s.prompt(text)
 	if err != nil {
@@ -348,7 +348,7 @@ func (s *Session) Send(ctx context.Context, input string) error {
 		s.queued = append(s.queued, input)
 		return nil
 	}
-	s.inTurn = true
+	s.inTurn, s.lastEvent = true, time.Now()
 	text := s.preamble + input
 	s.preamble = ""
 	go s.liveTurn(text)
@@ -394,12 +394,15 @@ func (s *Session) liveTurn(text string) {
 		te := adapter.TurnEnd{}
 		switch {
 		case err != nil:
-			// The agent refused the prompt, whatever its code; the session
-			// survives it, and the person reads the agent's own words.
-			te.Text = err.Error()
+			// The agent refused the prompt; the session survives it, and the
+			// person reads the agent's own words and what kind of refusal
+			// it was.
+			te.Text, te.Failed = err.Error(), true
 			var rpcErr *RPCError
 			if errors.As(err, &rpcErr) {
-				te.Text = rpcErr.Message
+				te.Text = plainMessage(rpcErr.Message)
+				te.RateLimited, te.Refused = refusal(rpcErr)
+				te.Failed = !te.RateLimited && !te.Refused
 			}
 		case !skipped:
 			if _, ferr := s.stopStatus(s.endTurn(res)); ferr != nil && !s.isStopping() {
@@ -454,6 +457,7 @@ func (s *Session) cancelAsks() {
 	}
 	s.withdrawn = append(s.withdrawn, ids...)
 	s.asks = map[string][]option{}
+	s.lastEvent = time.Now() // the idle guard counts from the withdrawal
 	s.mu.Unlock()
 	for _, id := range ids {
 		_ = s.writeBounded(func() error {
@@ -752,8 +756,10 @@ func (s *Session) OnRequest(id json.RawMessage, method string, params json.RawMe
 	if !s.spec.Live && !s.spec.PermissionMode.NeedsApprovals() {
 		// Nobody answers asks on a one-turn run: the mode does. read_only
 		// allows too, because its sandbox has already refused the writes and
-		// a denial would only make the agent retry.
-		allow := s.spec.PermissionMode == adapter.PermissionFull || s.spec.PermissionMode == adapter.PermissionReadOnly
+		// a denial would only make the agent retry; unless the Profile has
+		// no sandbox behind it.
+		allow := s.spec.PermissionMode == adapter.PermissionFull ||
+			s.spec.PermissionMode == adapter.PermissionReadOnly && !s.p.DenyReadOnlyAsks
 		s.answer(id, p.Options, allow, true)
 		verb := "denied"
 		if allow {
@@ -996,6 +1002,36 @@ func (s *Session) finish(status adapter.ResultStatus, ferr error) {
 			}
 		}()
 	})
+}
+
+// refusal reads a prompt's error: a rate or quota limit (429, or words that
+// say so), or the provider refusing the key or the account (401, 402, 403,
+// or words naming the key). Neither is any other failure.
+func refusal(e *RPCError) (limited, refused bool) {
+	msg := strings.ToLower(e.Message)
+	switch {
+	case e.Code == 429 || strings.Contains(msg, "rate limit") || strings.Contains(msg, "quota") ||
+		strings.Contains(msg, "resource_exhausted"):
+		return true, false
+	case e.Code == 401 || e.Code == 402 || e.Code == 403 || strings.Contains(msg, "api key"):
+		return false, true
+	}
+	return false, false
+}
+
+// plainMessage is an RPC error's words: some agents (Gemini CLI 0.73.0) put
+// the provider's whole JSON error body in the message, and the person reads
+// its own message instead.
+func plainMessage(msg string) string {
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(msg), &body) == nil && body.Error.Message != "" {
+		return body.Error.Message
+	}
+	return msg
 }
 
 func orString(s, fallback string) string {

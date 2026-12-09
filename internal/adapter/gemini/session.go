@@ -1,46 +1,33 @@
 package gemini
 
 import (
-	"bufio"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/acp"
 	"github.com/elk-work/rein/internal/secretenv"
 )
 
-// session is one Gemini CLI process running one turn: the
-// prompt is written to stdin and stdin closed, and the program exits once it
-// has answered.
+// session is one `gemini --experimental-acp` process: an [acp.Session] on
+// Gemini's Profile, its events passed on with a stored key redacted, and a
+// Google sign-in nobody can finish turned into "set up Gemini CLI first".
 type session struct {
-	spec    adapter.RunSpec
-	cmd     *exec.Cmd
-	program string                        // "Gemini CLI", for what a person reads
-	decode  func([]byte) (decoded, error) // the program's stream-json
-	cleanup func()                        // removes what the session left on disk; may be nil
-	started time.Time
-	grace   time.Duration
-	red     *secretenv.Redactor
-	stderr  *stderrWatch
-
+	*acp.Session
+	red    *secretenv.Redactor
+	signIn atomic.Bool
 	events chan adapter.Event
-	done   chan struct{}
+	model  string // the queue's model, until Gemini names one (usage.go)
+	stderr *stderrWatch
+	home   string // the private home, where 0.30.0 records its usage
 
-	mu          sync.Mutex
-	id          string
-	model       string
-	seq         uint64
-	interrupted bool
-	timedOut    bool
-	signIn      bool
-	result      adapter.Result
-	err         error
+	usageMu sync.Mutex
+	counted map[string]bool // model calls in the record already counted
 }
 
 // signInMarkers are Gemini CLI's words when it is not signed in and starts a
@@ -49,326 +36,185 @@ type session struct {
 var signInMarkers = []string{"Opening authentication page", "Waiting for auth", "Code Assist login required",
 	"Please visit the following URL to authorize"}
 
-// launch is one session's program, command line and environment.
-type launch struct {
-	program string
-	bin     string
-	args    []string
-	env     []string
-	stdin   []byte
-	key     string
-	decode  func([]byte) (decoded, error)
-	signIn  []string
-	fold    bool // match signIn without regard to case
-	cleanup func()
-}
+// noKeyMarkers are Gemini CLI's words when it has no key: the stream-json
+// path's, and over ACP session/new's (0.30.0 and 0.73.0, probed).
+var noKeyMarkers = []string{"must specify the GEMINI_API_KEY", "Gemini API key is missing"}
 
-// startProcess launches Gemini CLI.
-func (a *Adapter) startProcess(spec adapter.RunSpec, bin string, args []string, h *home, key string) (adapter.Session, error) {
-	return a.launch(spec, launch{
-		program: GeminiCLIName, bin: bin, args: args, env: h.childEnv(spec.InheritedEnv(), spec.Env, key),
-		stdin: []byte(promptText(spec)), key: key, decode: decode, signIn: signInMarkers, fold: true, cleanup: h.remove,
-	})
-}
+// heartbeat is how often a long stream of text reaches the run as progress.
+const heartbeat = 5 * time.Second
 
-// launch starts one session.
-func (a *Adapter) launch(spec adapter.RunSpec, l launch) (adapter.Session, error) {
-	bin, args := l.bin, l.args
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = spec.WorktreeDir
-	cmd.Env = l.env
-	setProcAttr(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("gemini: stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("gemini: stdout pipe: %w", err)
-	}
-	s := &session{
-		spec:    spec,
-		cmd:     cmd,
-		program: l.program,
-		decode:  l.decode,
-		cleanup: l.cleanup,
-		started: time.Now(),
-		grace:   a.InterruptGrace,
-		red:     secretenv.NewRedactor(keyValues(l.key)),
-		events:  make(chan adapter.Event),
-		done:    make(chan struct{}),
-		model:   spec.Model,
-	}
-	if s.grace <= 0 {
-		s.grace = defaultInterruptGrace
-	}
-	s.stderr = &stderrWatch{limit: 64 << 10, markers: l.signIn, fold: l.fold, onSignIn: s.stopSignIn}
-	cmd.Stderr = s.stderr
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("gemini: starting %s: %w", bin, err)
-	}
-	// A failed write means the process is already gone; its stderr, read
-	// when the stream ends, says why.
-	go func() {
-		_, _ = stdin.Write(l.stdin)
-		_ = stdin.Close()
-	}()
-	go s.run(stdout)
-	if t := spec.Timeouts.Total; t > 0 {
-		go func() {
-			timer := time.NewTimer(t)
-			defer timer.Stop()
-			select {
-			case <-s.done:
-			case <-timer.C:
-				s.mu.Lock()
-				s.timedOut = true
-				s.mu.Unlock()
-				_ = s.interrupt()
+// startACP starts Gemini CLI over ACP. Gemini speaks plain ACP, so its Profile
+// is only its spawn (docs/adapter-gemini.md, "ACP").
+func (a *Adapter) startACP(ctx context.Context, spec adapter.RunSpec, bin string, args []string, h *home, key string) (adapter.Session, error) {
+	s := &session{red: secretenv.NewRedactor(keyValues(key)), events: make(chan adapter.Event), model: spec.Model,
+		home: h.dir, counted: map[string]bool{}}
+	stderr := &stderrWatch{limit: 64 << 10, markers: signInMarkers, fold: true}
+	s.stderr = stderr
+	var waitProc func() error
+	// Plan mode is Gemini's own policy, with no sandbox behind it: a
+	// one-turn read_only run answers its asks "no".
+	p := acp.Profile{Kind: Kind, Heartbeat: heartbeat, DenyReadOnlyAsks: true,
+		OnPromptResult: s.onPromptResult, OnFinish: s.onFinish,
+		Start: func(context.Context, adapter.RunSpec) (*acp.Process, error) {
+			cmd := exec.Command(bin, args...)
+			cmd.Dir = spec.WorktreeDir
+			cmd.Env = h.childEnv(spec.InheritedEnv(), spec.Env, key)
+			setProcAttr(cmd)
+			// A Google sign-in nobody is there to finish stops the session at once.
+			exited := make(chan struct{})
+			stderr.onSignIn = func() { s.signIn.Store(true); kill(cmd, exited) }
+			cmd.Stderr = stderr
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				return nil, fmt.Errorf("gemini: stdin pipe: %w", err)
 			}
-		}()
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				return nil, fmt.Errorf("gemini: stdout pipe: %w", err)
+			}
+			if err := cmd.Start(); err != nil {
+				return nil, fmt.Errorf("gemini: starting %s: %w", bin, err)
+			}
+			var once sync.Once
+			var waitErr error
+			waitProc = func() error { once.Do(func() { waitErr = cmd.Wait(); close(exited) }); return waitErr }
+			return &acp.Process{Stdin: stdin, Stdout: stdout,
+				Stderr:   func() string { return lastLines(s.red.String(stderr.String()), 20) },
+				Wait:     waitProc,
+				Kill:     func() { kill(cmd, exited) },
+				ExitCode: func() int { return exitCode(cmd) },
+				Cleanup:  h.remove}, nil
+		}}
+	// The private home's settings carry the run's MCP servers (home.go); sent
+	// in session/new as well, each would be offered twice.
+	acpSpec := spec
+	acpSpec.MCPServers = nil
+	as, err := acp.NewSession(ctx, p, acpSpec)
+	if err != nil {
+		if waitProc != nil {
+			// The session has killed it; once it is gone its stderr is all
+			// read, and says whether it wanted a key or a sign-in.
+			_ = waitProc()
+		}
+		return nil, s.mapErr(err)
+	}
+	s.Session = as
+	// The relay first: the session's events are already flowing, and an Emit
+	// waits on them.
+	go s.relay()
+	if spec.Effort != "" {
+		as.Emit(adapter.Event{Kind: adapter.EventProgress,
+			Text: fmt.Sprintf("effort %s was not applied: Gemini CLI has no effort setting", spec.Effort)})
 	}
 	return s, nil
 }
 
-// ID implements [adapter.Session]: Gemini CLI's session id.
-func (s *session) ID() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.id
+// kill ends the process group, twice: a child forked at the instant of the
+// first SIGKILL can miss it and keep stdout open. Not the second time once
+// the process has been waited for: its group id may be another's by then.
+func kill(cmd *exec.Cmd, exited <-chan struct{}) {
+	_ = killProcess(cmd)
+	time.AfterFunc(killRepeat, func() {
+		select {
+		case <-exited:
+		default:
+			_ = killProcess(cmd)
+		}
+	})
 }
 
-// Telemetry implements [adapter.Telemeter]: the model Gemini CLI reports.
-func (s *session) Telemetry() adapter.SessionTelemetry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return adapter.SessionTelemetry{Model: s.model}
+const killRepeat = 250 * time.Millisecond
+
+func exitCode(cmd *exec.Cmd) int {
+	if cmd.ProcessState == nil {
+		return -1
+	}
+	return cmd.ProcessState.ExitCode()
+}
+
+// mapErr is how an error reaches the run: a sign-in or a missing key as "set
+// up Gemini CLI first", anything else with a stored key redacted.
+func (s *session) mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if s.signIn.Load() {
+		return notSetUp("Gemini CLI started a Google sign-in, which a run never uses")
+	}
+	text := s.red.String(err.Error())
+	said := strings.ToLower(text + s.stderr.String())
+	for _, m := range noKeyMarkers {
+		if strings.Contains(said, strings.ToLower(m)) {
+			return notSetUp("Gemini CLI found no Gemini API key on this computer")
+		}
+	}
+	if text != err.Error() {
+		return &redacted{text: text, err: err}
+	}
+	return err
+}
+
+// redacted is an error with a stored key taken out of its words, and its
+// chain kept, so the run loop still routes it.
+type redacted struct {
+	text string
+	err  error
+}
+
+func (e *redacted) Error() string { return e.text }
+func (e *redacted) Unwrap() error { return e.err }
+
+// relay passes the session's events on with a stored key redacted from every
+// field that carries the agent's words.
+func (s *session) relay() {
+	defer close(s.events)
+	for ev := range s.Session.Events() {
+		ev.Text = s.red.String(ev.Text)
+		ev.Raw = s.red.Bytes(ev.Raw)
+		ev.Err = s.mapErr(ev.Err)
+		if ev.Err != nil {
+			ev.Text = ev.Err.Error()
+		}
+		if t := ev.Tool; t != nil {
+			c := *t
+			c.Input = s.red.Bytes(c.Input)
+			ev.Tool = &c
+		}
+		if p := ev.Permission; p != nil {
+			c := *p
+			c.Summary, c.Tool, c.Input = s.red.String(c.Summary), s.red.String(c.Tool), s.red.Bytes(c.Input)
+			ev.Permission = &c
+		}
+		if te := ev.TurnEnd; te != nil {
+			c := *te
+			c.Text = s.red.String(c.Text)
+			ev.TurnEnd = &c
+		}
+		if r := ev.Result; r != nil {
+			c := *r
+			c.Summary = s.red.String(c.Summary)
+			ev.Result = &c
+		}
+		s.events <- ev
+	}
 }
 
 // Events implements [adapter.Session].
 func (s *session) Events() <-chan adapter.Event { return s.events }
 
-// Send implements [adapter.Session]. One turn per process.
-func (s *session) Send(context.Context, string) error { return adapter.ErrNotSupported }
-
-// Respond implements [adapter.Session]. Headless Gemini CLI never asks.
-func (s *session) Respond(context.Context, adapter.PermissionResponse) error {
-	return adapter.ErrNotSupported
-}
-
-// Interrupt implements [adapter.Session]: SIGINT to the process group, then a
-// kill after the grace period.
-func (s *session) Interrupt(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	select {
-	case <-s.done:
-		return adapter.ErrSessionClosed
-	default:
-	}
-	return s.interrupt()
-}
-
-func (s *session) interrupt() error {
-	s.mu.Lock()
-	s.interrupted = true
-	s.mu.Unlock()
-	if err := interruptProcess(s.cmd); err != nil {
-		return s.kill()
-	}
-	go func() {
-		t := time.NewTimer(s.grace)
-		defer t.Stop()
-		select {
-		case <-s.done:
-		case <-t.C:
-			_ = s.kill()
-		}
-	}()
-	return nil
-}
-
-// kill signals the process group twice: a child forked at the instant of the
-// first SIGKILL can miss it and keep stdout open, which would leave the
-// session waiting on it (the same race the Claude adapter's killNow handles).
-func (s *session) kill() error {
-	err := killProcess(s.cmd)
-	go func() {
-		t := time.NewTimer(killRepeat)
-		defer t.Stop()
-		select {
-		case <-s.done:
-		case <-t.C:
-			_ = killProcess(s.cmd)
-		}
-	}()
-	return err
-}
-
-const killRepeat = 250 * time.Millisecond
-
-// stopSignIn kills the session the moment the program starts a Google sign-in
-// that nobody is there to finish.
-func (s *session) stopSignIn() {
-	s.mu.Lock()
-	already := s.signIn
-	s.signIn = true
-	s.mu.Unlock()
-	if !already {
-		_ = s.kill()
-	}
-}
-
 // Wait implements [adapter.Session].
 func (s *session) Wait() (adapter.Result, error) {
-	<-s.done
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.result, s.err
+	res, err := s.Session.Wait()
+	res.Summary = s.red.String(res.Summary)
+	return res, s.mapErr(err)
 }
 
-func (s *session) emit(ev adapter.Event) {
-	s.mu.Lock()
-	s.seq++
-	ev.Seq = s.seq
-	s.mu.Unlock()
-	if ev.At.IsZero() {
-		ev.At = time.Now()
+// Telemetry implements [adapter.Telemeter]: the model Gemini named, if any.
+func (s *session) Telemetry() adapter.SessionTelemetry {
+	if m := s.Model(); m != "" {
+		return adapter.SessionTelemetry{Model: m}
 	}
-	s.events <- ev
-}
-
-// run reads the stream to its end, waits for the process, removes the private
-// home and sends the one terminal event.
-func (s *session) run(stdout io.Reader) {
-	defer close(s.done)
-	defer close(s.events)
-
-	s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "Running " + s.program + " on this computer's own " + s.program + " setup"})
-	if s.spec.Effort != "" && s.program == GeminiCLIName {
-		s.emit(adapter.Event{Kind: adapter.EventProgress,
-			Text: "Gemini CLI has no reasoning-effort setting, so the queue's effort " + s.spec.Effort + " was not applied"})
-	}
-	var res *turnResult
-	var text strings.Builder
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 0, 64<<10), 16<<20)
-	for sc.Scan() {
-		raw := sc.Bytes()
-		if len(strings.TrimSpace(string(raw))) == 0 {
-			continue
-		}
-		d, err := s.decode(raw)
-		if err != nil {
-			s.emit(adapter.Event{Kind: adapter.EventProgress,
-				Text: s.program + " printed a line Rein could not read: " + firstLine(s.red.String(string(raw)))})
-			continue
-		}
-		if d.sessionID != "" || d.model != "" {
-			s.mu.Lock()
-			if d.sessionID != "" {
-				s.id = d.sessionID
-			}
-			if d.model != "" && s.model == "" {
-				s.model = d.model
-			}
-			s.mu.Unlock()
-		}
-		for _, ev := range d.events {
-			if ev.Kind == adapter.EventText {
-				text.WriteString(ev.Text)
-			}
-			s.emit(ev)
-		}
-		if d.result != nil {
-			res = d.result
-		}
-	}
-	scanErr := sc.Err()
-	waitErr := s.cmd.Wait()
-	if s.cleanup != nil {
-		s.cleanup()
-	}
-
-	s.mu.Lock()
-	interrupted, timedOut, signIn, id := s.interrupted, s.timedOut, s.signIn, s.id
-	s.mu.Unlock()
-
-	r := adapter.Result{SessionID: id, Duration: time.Since(s.started), ExitCode: exitCode(s.cmd, waitErr),
-		Summary: strings.TrimSpace(text.String())}
-	if res != nil && r.Summary == "" && res.response != "" {
-		r.Summary = strings.TrimSpace(res.response)
-	}
-	if res != nil {
-		for _, u := range res.usage {
-			r.Usage.Add(u)
-		}
-	}
-	var err error
-	switch {
-	case signIn:
-		r.Status = adapter.StatusFailed
-		err = notSetUp("it asked for a Google sign-in, which Rein never drives and nobody is there to finish")
-	case timedOut:
-		r.Status = adapter.StatusTimedOut
-		err = fmt.Errorf("gemini: the session ran past its %s limit and was stopped", s.spec.Timeouts.Total)
-	case interrupted:
-		r.Status = adapter.StatusInterrupted
-		err = errors.New("gemini: the session was interrupted")
-	case res == nil:
-		r.Status = adapter.StatusFailed
-		err = s.noResult(scanErr, waitErr)
-	case res.ok:
-		r.Status = adapter.StatusSucceeded
-	default:
-		r.Status = adapter.StatusFailed
-		err = fmt.Errorf("gemini: %s ended the turn with an error: %s", s.program, s.red.String(res.error))
-	}
-	s.mu.Lock()
-	s.result, s.err = r, err
-	s.mu.Unlock()
-
-	if err != nil {
-		s.emit(adapter.Event{Kind: adapter.EventError, Err: err, Text: err.Error()})
-		return
-	}
-	rr := r
-	s.emit(adapter.Event{Kind: adapter.EventDone, Result: &rr})
-}
-
-// noKeyMarker is Gemini CLI's words when it is set to the Gemini API key and
-// finds none: the person's key setup went missing. Elk hears agent_login.
-const noKeyMarker = "must specify the GEMINI_API_KEY"
-
-func (s *session) noResult(scanErr, waitErr error) error {
-	tail := strings.TrimSpace(s.red.String(s.stderr.String()))
-	if strings.Contains(strings.ToLower(tail), strings.ToLower(noKeyMarker)) {
-		return notSetUp("Gemini CLI found no Gemini API key on this computer")
-	}
-	why := s.program + " exited without a result"
-	if waitErr != nil {
-		why += " (" + waitErr.Error() + ")"
-	}
-	if scanErr != nil {
-		why += "; reading its output failed: " + scanErr.Error()
-	}
-	if tail != "" {
-		return fmt.Errorf("gemini: %s: %s", why, lastLines(tail, 5))
-	}
-	return errors.New("gemini: " + why)
-}
-
-func exitCode(cmd *exec.Cmd, waitErr error) int {
-	if cmd.ProcessState != nil {
-		return cmd.ProcessState.ExitCode()
-	}
-	var ee *exec.ExitError
-	if errors.As(waitErr, &ee) {
-		return ee.ExitCode()
-	}
-	return -1
+	return adapter.SessionTelemetry{Model: s.model}
 }
 
 func lastLines(s string, n int) string {

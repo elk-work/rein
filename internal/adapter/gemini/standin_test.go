@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,6 +41,9 @@ func TestMain(m *testing.M) {
 	name := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
 	if name == Binary {
 		os.Exit(runStandin())
+	}
+	if fix := os.Getenv("REIN_GEMINI_ACP_PLAY"); fix != "" {
+		os.Exit(playACP(fix, os.Getenv("REIN_GEMINI_ACP_REC")))
 	}
 	if err := hidePersonsSetUp(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -178,4 +182,55 @@ func readRecordErr(rec string) (standinRecord, error) {
 		return r, err
 	}
 	return r, json.Unmarshal(raw, &r)
+}
+
+// playACP plays a recorded ACP session (testdata/acp-*.jsonl) as Gemini CLI,
+// against whatever client is on stdin: each recorded client frame is waited
+// for (by method; a reply by its having no method), and each agent frame
+// after it is sent, its reply re-addressed to the id the client actually used.
+// Every line the client sent is appended to rec/stdin.
+func playACP(fixture, rec string) int {
+	raw, err := os.ReadFile(fixture)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 94
+	}
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 1<<20), 1<<20)
+	ids := map[string]json.RawMessage{} // recorded id -> the client's
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var f struct {
+			Dir   string
+			Frame map[string]json.RawMessage
+		}
+		if json.Unmarshal([]byte(l), &f) != nil {
+			return 95
+		}
+		if f.Dir == "out" {
+			for {
+				if !in.Scan() {
+					return 0 // the client closed: it is done
+				}
+				appendFile(filepath.Join(rec, "stdin"), in.Text()+"\n")
+				var m map[string]json.RawMessage
+				_ = json.Unmarshal(in.Bytes(), &m)
+				if string(m["method"]) == string(f.Frame["method"]) {
+					if id, ok := f.Frame["id"]; ok && f.Frame["method"] != nil {
+						ids[string(id)] = m["id"]
+					}
+					break
+				}
+			}
+			continue
+		}
+		if id, ok := f.Frame["id"]; ok && f.Frame["method"] == nil {
+			f.Frame["id"] = ids[string(id)]
+		}
+		b, _ := json.Marshal(f.Frame)
+		fmt.Println(string(b))
+	}
+	for in.Scan() { // wait for the client to close
+		appendFile(filepath.Join(rec, "stdin"), in.Text()+"\n")
+	}
+	return 0
 }

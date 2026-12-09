@@ -237,14 +237,16 @@ func TestLiveAMissingKeyIsNotSetUp(t *testing.T) {
 	spec.Model = "gemini-2.5-flash"
 	spec.Prompt = "Reply with the single word: hi"
 	spec.Timeouts.Total = 3 * time.Minute
+	// Over ACP Gemini CLI says so as it starts, so Start returns it.
 	s, err := a.Start(context.Background(), spec)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		for range s.Events() {
+		}
+		var res adapter.Result
+		res, err = s.Wait()
+		t.Logf("status %s, exit %d", res.Status, res.ExitCode)
 	}
-	for range s.Events() {
-	}
-	res, err := s.Wait()
-	t.Logf("status %s, exit %d, err %v", res.Status, res.ExitCode, err)
+	t.Logf("err %v", err)
 	if !errors.Is(err, adapter.ErrLoginRequired) || !strings.Contains(err.Error(), NotSetUpLine) {
 		t.Fatalf("want the not-set-up line; got %v", err)
 	}

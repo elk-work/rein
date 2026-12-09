@@ -870,7 +870,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		listSent = taskLines(rec.Tasks) // the work order carries it
 		if err := start(prompt, false); err != nil {
 			qr.logf("build %s: starting the session: %v", runID, err)
-			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "The session couldn't start on this Mac."})
+			body := "The session couldn't start on this Mac."
+			var refusal *adapter.Refusal
+			if errors.As(err, &refusal) {
+				body = clip(qr.redactString(refusal.Line), 500) // the agent's own plain reason
+			} else if errors.Is(err, adapter.ErrLoginRequired) {
+				body = clip(qr.redactString(err.Error()), 500) // no sign-in or no key, in the agent's words
+			}
+			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: body})
 			trouble("crashed", time.Time{})
 			endTurn()
 			return
@@ -1472,9 +1479,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				if te.Stopped {
 					body = "Stopped"
 				}
-				if te.Refused {
+				if te.Refused || te.RateLimited || te.Failed {
 					// The provider refused the turn (out of credit, a key
-					// revoked): Needs you, in its own words.
+					// revoked, its rate) or it failed: Needs you, in its own
+					// words.
 					body = orDefault(clip(qr.redactString(te.Text), 500), "The model provider refused this turn.")
 				}
 				if !te.LimitUntil.IsZero() {
@@ -1507,6 +1515,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 				if te.Refused {
 					trouble("no_key", time.Time{})
+				}
+				if te.RateLimited {
+					trouble("limit", time.Time{}) // no reset time was given
 				}
 				endTurn()
 				if upgrading {

@@ -587,6 +587,49 @@ func TestLimitTurnSetsTroubleNotCrash(t *testing.T) {
 	})
 }
 
+// A turn the provider refused for its rate shows the provider's words and
+// sets the limit trouble with no reset time, never no_key; a turn that failed
+// otherwise shows its words and sets no trouble (fix round 1, Important 5).
+func TestARateLimitedOrFailedTurnShowsItsWords(t *testing.T) {
+	for _, c := range []struct {
+		te      adapter.TurnEnd
+		trouble string
+	}{
+		{adapter.TurnEnd{Text: "Rate limit exceeded. Try again later.", RateLimited: true}, "limit"},
+		{adapter.TurnEnd{Text: "Internal error", Failed: true}, ""},
+	} {
+		t.Run(c.te.Text, func(t *testing.T) { rateLimitedOrFailed(t, c.te, c.trouble) })
+	}
+}
+
+func rateLimitedOrFailed(t *testing.T, te adapter.TurnEnd, trouble string) {
+	{
+		h := newHarness(t)
+		h.buildElk(nil)
+		h.agent.Turn = func(string) []adapter.Event {
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &te}}
+		}
+		h.startLoop(runner.Options{})
+		waitFor(t, "the turn end", func() bool { return len(h.reports("turn_end")) == 1 })
+		if got := h.reports("turn_end"); got[0] != te.Text {
+			t.Errorf("turn end = %q, want the provider's words %q", got[0], te.Text)
+		}
+		time.Sleep(50 * time.Millisecond)
+		var troubles []string
+		for _, call := range h.elk.CallsTo("update_build") {
+			if v, ok := call.Args["trouble"]; ok && v != nil {
+				troubles = append(troubles, call.Arg("trouble"))
+				if call.Arg("trouble_until") != "" {
+					t.Errorf("%q: a reset time nobody gave: %q", te.Text, call.Arg("trouble_until"))
+				}
+			}
+		}
+		if trouble == "" && len(troubles) > 0 || trouble != "" && (len(troubles) != 1 || troubles[0] != trouble) {
+			t.Errorf("%q: troubles %v, want %q", te.Text, troubles, trouble)
+		}
+	}
+}
+
 func TestCrashAfterFailedResumeSetsCrashed(t *testing.T) {
 	h := newHarness(t)
 	h.buildElk(nil)
@@ -1889,6 +1932,36 @@ func TestRestartContinuesAtMostTwice(t *testing.T) {
 		if n := len(h.session(0).Sent()); n != 0 {
 			t.Errorf("sent %d, want no third continue", n)
 		}
+	})
+}
+
+// An agent that refuses to start for a reason the person can act on (a
+// repository's settings, an unchecked version) says so in its own plain
+// words, not the generic line.
+func TestABuildTheAgentRefusesToStartSaysWhy(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	line := "This repository's Gemini settings file sets tools.allowed."
+	h.agent.StartErr = &adapter.Refusal{Line: line, Err: adapter.ErrNotSupported}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the refusal", func() bool { return slices.Contains(h.reports("turn_end"), line) })
+}
+
+// A build whose agent is not signed in or has no key says so in the agent's
+// words, as a one-turn run does, not the generic line.
+func TestABuildWithNoKeySaysSo(t *testing.T) {
+	h := newHarness(t)
+	h.buildElk(nil)
+	line := "Set up Gemini CLI on this computer with your own key first."
+	h.agent.StartErr = fmt.Errorf("%w: %s", adapter.ErrLoginRequired, line)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the not-set-up line", func() bool {
+		for _, b := range h.reports("turn_end") {
+			if strings.Contains(b, line) {
+				return true
+			}
+		}
+		return false
 	})
 }
 

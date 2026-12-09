@@ -208,8 +208,8 @@ owns getting these right:
 
 | | Claude Code | Codex | Grok Build | Gemini CLI | Check (`runner`) |
 |---|---|---|---|---|---|
-| headless entry | `claude -p --output-format stream-json --verbose` | `codex app-server` (JSON-RPC) | `grok agent … stdio` (ACP) | `gemini --prompt "" --output-format stream-json`, prompt on stdin | `act <event> -W <workflow> -j <job> --json` |
-| permissions | `--permission-mode` + `--allowedTools` | `-s {read-only,workspace-write,danger-full-access}` — **not** `--full-auto`, which the binary rejects | ACP; `streaming-json` is read-only | `--approval-mode plan` (read_only) or `yolo` (full) | none: it runs the workflow's own steps and asks nothing |
+| headless entry | `claude -p --output-format stream-json --verbose` | `codex app-server` (JSON-RPC) | `grok agent … stdio` (ACP) | `gemini --experimental-acp` (ACP) | `act <event> -W <workflow> -j <job> --json` |
+| permissions | `--permission-mode` + `--allowedTools` | `-s {read-only,workspace-write,danger-full-access}` — **not** `--full-auto`, which the binary rejects | ACP; `streaming-json` is read-only | `--approval-mode plan` (read_only), `yolo` (one-turn full), or `default` with an ask rule (ask, and every live build): [`adapter-gemini.md`](./adapter-gemini.md) | none: it runs the workflow's own steps and asks nothing |
 | resume | `--resume <id>` | `codex exec resume` | `--resume` | no — each run has its own private home | no — a check is run again, not resumed |
 
 OpenCode (`opencode`, live builds only, on the person's own provider keys) is `opencode acp` (ACP), permission mode `full` with every shell command asking and the live ask policy answering, and resume by `session/load`: [`adapter-opencode.md`](./adapter-opencode.md).

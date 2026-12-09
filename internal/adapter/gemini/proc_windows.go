@@ -3,7 +3,6 @@
 package gemini
 
 import (
-	"errors"
 	"os/exec"
 	"strconv"
 	"syscall"
@@ -14,16 +13,6 @@ import (
 // spawns.
 func setProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
-}
-
-// interruptProcess always fails on Windows: there is no SIGINT to deliver to
-// another process's console, and CTRL_C_EVENT cannot be aimed at a child in a
-// new process group without attaching to its console first.
-//
-// Returning an error here is the whole design — [Session.Interrupt] escalates
-// straight to a kill, which is what "on Windows kill" means in the brief.
-func interruptProcess(cmd *exec.Cmd) error {
-	return errors.New("gemini: Windows has no SIGINT for a child process; kill instead")
 }
 
 // killProcess terminates the process and its children.

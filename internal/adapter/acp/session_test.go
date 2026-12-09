@@ -670,3 +670,30 @@ func TestOneTurnIdleTimesOut(t *testing.T) {
 		t.Errorf("end = %s / %v, want timed out", r.Status, werr)
 	}
 }
+
+// A stop that withdraws a long-open ask restarts the idle clock: the guard
+// counts from the withdrawal, not from the agent's last word before the ask,
+// so it never ends the session in the moment before the agent answers the
+// cancel.
+func TestWithdrawingAnAskRestartsTheIdleClock(t *testing.T) {
+	spec := liveSpec(t)
+	spec.Timeouts.Idle = time.Hour // the guard never fires; the clock is read directly
+	s, _, err := start(t, spec, loadRecording(t, "install-asks")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, s, adapter.EventPermissionRequest)
+	time.Sleep(300 * time.Millisecond)
+	s.cancelAsks()
+	s.mu.Lock()
+	quiet := time.Since(s.lastEvent)
+	s.mu.Unlock()
+	if quiet > 100*time.Millisecond {
+		t.Errorf("the idle clock reads %s quiet right after the ask was withdrawn", quiet)
+	}
+	if err := s.StopTurn(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	until(t, s, adapter.EventTurnEnd)
+	closeSession(t, s)
+}

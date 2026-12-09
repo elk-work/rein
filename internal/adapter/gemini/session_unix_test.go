@@ -24,15 +24,33 @@ import (
 // file is reachable.
 func fakeGemini(t *testing.T, fixture string) (bin, rec string) {
 	t.Helper()
+	return fakeGeminiAt(t, fixture, probedVersions[0])
+}
+
+// fakeGeminiAt is fakeGemini answering --version with version.
+func fakeGeminiAt(t *testing.T, fixture, version string) (bin, rec string) {
+	t.Helper()
 	dir := t.TempDir()
 	rec = filepath.Join(dir, "rec")
 	must(t, os.MkdirAll(rec, 0o700))
-	fix, err := filepath.Abs(filepath.Join("testdata", fixture))
+	fix := fixture
+	if !filepath.IsAbs(fix) {
+		fix = filepath.Join("testdata", fixture)
+	}
+	fix, err := filepath.Abs(fix)
+	must(t, err)
+	self, err := os.Executable()
 	must(t, err)
 	script := `#!/bin/sh
 rec="` + rec + `"
-if [ "$1" = "--version" ]; then echo 0.64.0; exit 0; fi
+if [ "$1" = "--version" ]; then echo "` + version + `"; exit 0; fi
 printf '%s\n' "$@" > "$rec/argv"
+cp -R "$GEMINI_CLI_HOME/.gemini/policies" "$rec/policies" 2>/dev/null
+if [ -n "$REIN_TEST_CHAT" ]; then
+  mkdir -p "$GEMINI_CLI_HOME/.gemini/tmp/wt/chats"
+  cp "$REIN_TEST_CHAT" "$GEMINI_CLI_HOME/.gemini/tmp/wt/chats/session-$(basename "$REIN_TEST_CHAT")"
+  [ -n "$REIN_TEST_CHAT_OTHER" ] && cp "$REIN_TEST_CHAT_OTHER" "$GEMINI_CLI_HOME/.gemini/tmp/wt/chats/session-other.json"
+fi
 printf '%s' "$GEMINI_CLI_HOME" > "$rec/home"
 s="$GEMINI_CLI_HOME/.gemini/settings.json"
 cp "$s" "$rec/settings.json" 2>/dev/null
@@ -52,10 +70,7 @@ if [ "$GEMINI_CLI_TRUST_WORKSPACE" != "true" ]; then
   echo 'Gemini CLI is not running in a trusted directory.' >&2
   exit 55
 fi
-cat > "$rec/stdin"
-cat "` + fix + `"
-case "` + fixture + `" in badkey.jsonl) exit 1;; esac
-exit 0
+REIN_GEMINI_ACP_PLAY="` + fix + `" REIN_GEMINI_ACP_REC="$rec" exec "` + self + `"
 `
 	bin = filepath.Join(dir, "gemini")
 	must(t, os.WriteFile(bin, []byte(script), 0o755))
@@ -79,7 +94,7 @@ func personsHome(t *testing.T, auth string, env bool) string {
 
 func testAdapter(t *testing.T, bin string) *Adapter {
 	return &Adapter{binary: bin, Root: filepath.Join(t.TempDir(), "gemini"), RealHome: t.TempDir(),
-		Items: items{KeyService + "/" + KeyName: testKey}, InterruptGrace: time.Second}
+		Items: items{KeyService + "/" + KeyName: testKey}}
 }
 
 func drain(t *testing.T, s adapter.Session) []adapter.Event {
@@ -107,7 +122,7 @@ func drain(t *testing.T, s adapter.Session) []adapter.Event {
 // never their Google sign-in. On the old code the sign-in file was linked.
 func TestASessionRunsOnThePersonsKeySetUpUnderAPrivateHome(t *testing.T) {
 	t.Setenv("GOOGLE_API_KEY", testKey) // in the daemon's environment; metered, must not pass
-	bin, rec := fakeGemini(t, "tool.jsonl")
+	bin, rec := fakeGemini(t, "acp-yolo.jsonl")
 	a := testAdapter(t, bin)
 	a.RealHome = personsHome(t, "vertex-ai", false)
 	a.Items = items{}
@@ -126,14 +141,11 @@ func TestASessionRunsOnThePersonsKeySetUpUnderAPrivateHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
-	if res.Status != adapter.StatusSucceeded || res.Summary != "Hello from fake." {
+	if res.Status != adapter.StatusSucceeded || res.Summary != "Done: the tool answered." {
 		t.Errorf("result = %+v", res)
 	}
-	if s.ID() != "22222222-2222-4222-8222-222222222222" || res.SessionID != s.ID() {
+	if s.ID() != "06a5fc56-36cd-4603-83d5-d0f314b6d737" || res.SessionID != s.ID() {
 		t.Errorf("session id = %q / %q", s.ID(), res.SessionID)
-	}
-	if res.Usage.InputTokens != 20 || res.Usage.OutputTokens != 8 || res.Usage.Model != "gemini-test-pro" {
-		t.Errorf("usage = %+v", res.Usage)
 	}
 	if last := evs[len(evs)-1]; last.Kind != adapter.EventDone {
 		t.Errorf("last event = %v", last)
@@ -143,7 +155,7 @@ func TestASessionRunsOnThePersonsKeySetUpUnderAPrivateHome(t *testing.T) {
 		if ev.Seq != uint64(i+1) {
 			t.Errorf("event %d has seq %d", i, ev.Seq)
 		}
-		sawTool = sawTool || ev.Kind == adapter.EventToolUse && ev.Tool.Name == "write_file"
+		sawTool = sawTool || ev.Kind == adapter.EventToolUse && ev.Tool.Name == "Writing to probe.txt"
 		sawEffort = sawEffort || strings.Contains(ev.Text, "effort high was not applied")
 		if strings.Contains(ev.Text, "Google key") {
 			t.Errorf("the run says it is on a key: %q", ev.Text)
@@ -167,16 +179,22 @@ func TestASessionRunsOnThePersonsKeySetUpUnderAPrivateHome(t *testing.T) {
 	if !strings.HasPrefix(home, filepath.Join(a.Root, "runs", "run-1-")) {
 		t.Errorf("GEMINI_CLI_HOME = %q, want a private home under %s", home, a.Root)
 	}
-	if _, err := os.Stat(home); !os.IsNotExist(err) {
-		t.Error("the private home outlived the session")
+	// The home goes once the process has exited, which is after Wait.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(home); os.IsNotExist(err) {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal("the private home outlived the session")
+		}
 	}
 	if set := read("settings.json"); !strings.Contains(set, `"selectedType": "vertex-ai"`) || !strings.Contains(set, `"enforcedType": "vertex-ai"`) {
 		t.Errorf("settings = %s", set)
 	}
-	if argv := read("argv"); strings.Contains(argv, "do the thing") || !strings.Contains(argv, "--skip-trust") {
+	if argv := read("argv"); strings.Contains(argv, "do the thing") || !strings.Contains(argv, "--experimental-acp") {
 		t.Errorf("argv:\n%s", argv)
 	}
-	if stdin := read("stdin"); !strings.HasPrefix(stdin, "standing rules") || !strings.HasSuffix(stdin, "do the thing") {
+	// The standing instructions lead the first prompt: plain ACP has no other channel.
+	if stdin := read("stdin"); !strings.Contains(stdin, `"text":"standing rules\n\n---\n\ndo the thing"`) {
 		t.Errorf("stdin = %q", stdin)
 	}
 }
@@ -184,7 +202,7 @@ func TestASessionRunsOnThePersonsKeySetUpUnderAPrivateHome(t *testing.T) {
 // A person with no sign-in chosen and a key stored for Rein: the run goes on
 // that key, given once in the environment and never on the command line.
 func TestAStoredKeyRunsGeminiCLIOnTheKey(t *testing.T) {
-	bin, rec := fakeGemini(t, "tool.jsonl")
+	bin, rec := fakeGemini(t, "acp-yolo.jsonl")
 	s, err := testAdapter(t, bin).Start(context.Background(), baseSpec(t))
 	if err != nil {
 		t.Fatal(err)
@@ -209,7 +227,7 @@ func TestAStoredKeyRunsGeminiCLIOnTheKey(t *testing.T) {
 // key: nothing starts, and the run says to set Gemini CLI up on a key.
 // A .env beside the same sign-in puts the run on the key instead.
 func TestAPersonalGoogleSignInNeverRuns(t *testing.T) {
-	bin, rec := fakeGemini(t, "text.jsonl")
+	bin, rec := fakeGemini(t, "acp-yolo.jsonl")
 	a := testAdapter(t, bin)
 	a.RealHome = personsHome(t, "oauth-personal", false)
 	a.Items = items{}
@@ -244,27 +262,40 @@ func TestAPersonalGoogleSignInNeverRuns(t *testing.T) {
 // A person set to the Gemini API key whose key has gone missing gets the
 // not-set-up line, and Elk hears agent_login, not an unexplained failure.
 func TestAMissingKeyIsNotSetUp(t *testing.T) {
-	bin, _ := fakeGemini(t, "text.jsonl")
+	bin, _ := fakeGemini(t, "acp-yolo.jsonl")
 	a := testAdapter(t, bin)
 	a.RealHome = personsHome(t, "gemini-api-key", false)
 	a.Items = items{}
 	spec := baseSpec(t)
 	spec.ProviderKey = ""
-	s, err := a.Start(context.Background(), spec)
-	if err != nil {
-		t.Fatal(err)
+	// Over ACP the session never opens, so Start says it.
+	_, err := a.Start(context.Background(), spec)
+	if !errors.Is(err, adapter.ErrLoginRequired) || !strings.Contains(err.Error(), NotSetUpLine) {
+		t.Fatalf("err=%v, want the not-set-up line", err)
 	}
-	drain(t, s)
-	res, err := s.Wait()
-	if res.Status != adapter.StatusFailed || !errors.Is(err, adapter.ErrLoginRequired) || !strings.Contains(err.Error(), NotSetUpLine) {
-		t.Fatalf("res=%+v err=%v, want the not-set-up line", res, err)
+}
+
+// What the real Gemini CLI says over ACP with no key (0.30.0 and 0.73.0,
+// probed with the integration test): session/new fails, and Start says it
+// is not set up.
+func TestAMissingKeyOverACPIsNotSetUp(t *testing.T) {
+	raw, err := os.ReadFile("testdata/acp-yolo.jsonl")
+	must(t, err)
+	lines := strings.Split(string(raw), "\n")
+	lines[3] = `{"dir": "in", "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Gemini API key is missing or not configured."}}}`
+	fix := filepath.Join(t.TempDir(), "nokey.jsonl")
+	must(t, os.WriteFile(fix, []byte(strings.Join(lines[:4], "\n")), 0o600))
+	bin, _ := fakeGemini(t, fix)
+	_, err = testAdapter(t, bin).Start(context.Background(), baseSpec(t))
+	if !errors.Is(err, adapter.ErrLoginRequired) || !strings.Contains(err.Error(), NotSetUpLine) {
+		t.Fatalf("err=%v, want the not-set-up line", err)
 	}
 }
 
 // A computer whose Gemini CLI system settings choose a sign-in is refused
 // before anything starts.
 func TestSystemSettingsThatChooseASignInAreRefused(t *testing.T) {
-	bin, rec := fakeGemini(t, "text.jsonl")
+	bin, rec := fakeGemini(t, "acp-yolo.jsonl")
 	a := testAdapter(t, bin)
 	old := systemSettingsPath
 	t.Cleanup(func() { systemSettingsPath = old })
@@ -281,7 +312,7 @@ func TestSystemSettingsThatChooseASignInAreRefused(t *testing.T) {
 // A repository whose own Gemini settings choose a Google sign-in is refused
 // before anything starts: the workspace layer outranks the private home's.
 func TestARepositoryThatChoosesASignInIsRefused(t *testing.T) {
-	bin, rec := fakeGemini(t, "text.jsonl")
+	bin, rec := fakeGemini(t, "acp-yolo.jsonl")
 	a := testAdapter(t, bin)
 	spec := baseSpec(t)
 	must(t, os.MkdirAll(filepath.Join(spec.WorktreeDir, ".gemini"), 0o700))
@@ -296,7 +327,7 @@ func TestARepositoryThatChoosesASignInIsRefused(t *testing.T) {
 }
 
 func TestABadKeyEndsTheRunWithGooglesWords(t *testing.T) {
-	bin, _ := fakeGemini(t, "badkey.jsonl")
+	bin, _ := fakeGemini(t, "acp-badkey.jsonl")
 	s, err := testAdapter(t, bin).Start(context.Background(), baseSpec(t))
 	if err != nil {
 		t.Fatal(err)
@@ -320,12 +351,8 @@ func TestAGeminiCLIThatIsNotSignedInFailsAsNotSetUp(t *testing.T) {
 	bin := filepath.Join(dir, "gemini")
 	must(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'Opening authentication page in your browser.' >&2\nsleep 30\n"), 0o755))
 	start := time.Now()
-	s, err := testAdapter(t, bin).Start(context.Background(), baseSpec(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	drain(t, s)
-	_, err = s.Wait()
+	// Over ACP the sign-in starts before the session opens, so Start says it.
+	_, err := testAdapter(t, bin).Start(context.Background(), baseSpec(t))
 	if !errors.Is(err, adapter.ErrLoginRequired) || errors.Is(err, adapter.ErrNotPlanAuth) ||
 		!strings.Contains(err.Error(), NotSetUpLine) {
 		t.Fatalf("err = %v", err)
@@ -336,7 +363,7 @@ func TestAGeminiCLIThatIsNotSignedInFailsAsNotSetUp(t *testing.T) {
 }
 
 func TestPreflight(t *testing.T) {
-	bin, _ := fakeGemini(t, "text.jsonl")
+	bin, _ := fakeGemini(t, "acp-yolo.jsonl")
 	t.Run("Vertex AI, no key", func(t *testing.T) {
 		a := testAdapter(t, bin)
 		a.RealHome = personsHome(t, "vertex-ai", false)

@@ -17,7 +17,7 @@ import (
 // shell command and a fetch are read; any other tool asks as unknown). On a
 // one-turn run nobody answers asks, so the permission mode does, and
 // read_only allows them: safe only where Start runs the agent in a sandbox
-// that refuses writes, as Grok's does. The session enforces Timeouts.Idle
+// that refuses writes, as Grok's does (DenyReadOnlyAsks where none does). The session enforces Timeouts.Idle
 // itself. Not yet in the session: usage from the prompt result, redaction of
 // provider keys.
 type Profile struct {
@@ -50,6 +50,11 @@ type Profile struct {
 	// OnFinish runs once as the session ends, before its terminal event,
 	// with the error it ends on.
 	OnFinish func(s *Session, err error)
+
+	// DenyReadOnlyAsks answers a one-turn read_only run's asks "no". Set it
+	// where no sandbox stands behind read_only, so an allow would be an allow
+	// (Gemini's plan mode is the agent's own policy, nothing more).
+	DenyReadOnlyAsks bool
 
 	// Heartbeat coalesces streamed message and thought chunks into at most
 	// one progress event per interval, so a long turn is not silence to a

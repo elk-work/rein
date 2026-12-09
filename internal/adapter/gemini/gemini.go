@@ -42,6 +42,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,13 +92,7 @@ type Adapter struct {
 	// Root is where the adapter keeps each run's private Gemini CLI home.
 	// Empty is <Rein's config dir>/gemini.
 	Root string
-
-	// InterruptGrace is how long Interrupt waits after SIGINT before killing
-	// the process group. Zero is [defaultInterruptGrace].
-	InterruptGrace time.Duration
 }
-
-const defaultInterruptGrace = 10 * time.Second
 
 // New returns the Gemini adapter.
 func New() *Adapter { return &Adapter{binary: Binary} }
@@ -110,9 +105,8 @@ func (a *Adapter) Manifest() adapter.Manifest { return geminiCLIManifest() }
 
 // geminiCLIManifest is Gemini CLI's manifest.
 //
-// Checked against Gemini CLI 0.64 on darwin/arm64, 2026-11-04, against a local
-// stand-in for the Gemini API (no real key exists for Rein's tests) and once
-// against Google's own API with a key Google refused.
+// Checked over ACP against Gemini CLI 0.30.0 on darwin/arm64, 2026-12-08,
+// against a local stand-in for the Gemini API (docs/adapter-gemini.md).
 func geminiCLIManifest() adapter.Manifest {
 	return adapter.Manifest{
 		Kind:   Kind,
@@ -125,22 +119,26 @@ func geminiCLIManifest() adapter.Manifest {
 			adapter.CapMCP:              adapter.SupportYes,
 			adapter.CapResume:           adapter.SupportNo,
 			adapter.CapStructuredEvents: adapter.SupportYes,
-			adapter.CapApprovals:        adapter.SupportNo,
+			adapter.CapApprovals:        adapter.SupportYes,
 			adapter.CapSteer:            adapter.SupportNo,
 		},
 		// Windows since ark:rein#151: the same program from npm (gemini.cmd),
 		// the same settings and environment; a run is killed by process tree.
 		Platforms: []adapter.Platform{adapter.AnyArch("darwin"), adapter.AnyArch("linux"), adapter.AnyArch("windows")},
 		Notes: "Runs on the person's own Gemini CLI, on their own Google AI Studio or Google " +
-			"Cloud key, never a personal Google sign-in (Casey, 2026-11-11). approvals is `no`: headless Gemini CLI cannot ask, so the usable " +
-			"modes are read_only (`--approval-mode plan`, measured: write_file denied) and " +
-			"full (`--approval-mode yolo`, measured: write_file and run_shell_command ran). " +
-			"resume is `no`: each run has its own private Gemini CLI home, which holds the " +
-			"person's key setup and the run's MCP servers, and Gemini CLI keeps " +
-			"its sessions there. mcp is `yes` for allow-listed servers; the Elk run " +
-			"connector is not offered, as for Codex and Grok, because Rein has not verified " +
-			"Gemini CLI's excludeTools against its proxy. worktree is `partial`: in full " +
-			"mode the agent can reach outside the worktree.",
+			"Cloud key, never a personal Google sign-in (Casey, 2026-11-11). Driven over ACP " +
+			"(`--experimental-acp`, docs/adapter-gemini.md). approvals is `yes`: " +
+			"in `--approval-mode default`, with an ask rule in the private home, edits and shell " +
+			"commands reach Rein as session/request_permission, so live builds run in that mode " +
+			"and ask the person; a live build starts only on a Gemini CLI whose asks were probed " +
+			"(0.30.0, 0.73.0) and in a repository whose .gemini/settings.json cannot turn asks off; " +
+			"read_only is `--approval-mode plan` (measured: write_file denied by policy) and a " +
+			"one-turn full run is `--approval-mode yolo`. resume is `no`: Gemini CLI 0.30.0 " +
+			"replays history after session/load answers, into the next turn, and each run's " +
+			"private home is removed at its end. Token usage comes from Gemini CLI's own record " +
+			"of the session in the private home. mcp is `yes` for allow-listed servers, through the private home's settings; " +
+			"the Elk run connector is not offered, as for Codex and Grok. worktree is `partial`: " +
+			"in full mode the agent can reach outside the worktree.",
 	}
 }
 
@@ -247,58 +245,75 @@ func (a *Adapter) root() (string, error) {
 
 // ----------------------------------------------------------------- start ---
 
-// approvalMode maps Rein's mode onto Gemini CLI's. Only the two modes that
-// decide up front are reachable: CheckSupport refuses ask and accept_edits
-// because approvals is `no`.
-func approvalMode(m adapter.PermissionMode) (string, error) {
-	switch m {
-	case adapter.PermissionReadOnly:
-		// Gemini CLI's own read-only mode. Measured: a write_file to the
-		// worktree was refused ("Access denied: plan path … must be within
-		// the designated plans directory") and no file appeared.
+// approvalMode maps Rein's mode onto Gemini CLI's (docs/adapter-gemini.md,
+// "Permissions"). A live build always runs in `default`, where every edit and
+// shell command reaches Rein as an ask, so a push asks the person; never in
+// `yolo`. A read_only build stays in `plan`, where nothing asks.
+func approvalMode(m adapter.PermissionMode, live bool) (string, error) {
+	switch {
+	case m == adapter.PermissionReadOnly:
+		// Measured over ACP: write_file "denied by policy", no ask, no file;
+		// a shell command, no ask either.
 		return "plan", nil
-	case adapter.PermissionFull:
+	case live || m == adapter.PermissionAsk:
+		return "default", nil
+	case m == adapter.PermissionFull:
 		return "yolo", nil
-	default:
-		return "", fmt.Errorf("%w: permission mode %q has no Gemini CLI mapping: headless Gemini CLI cannot ask, so only read_only and full can be honoured",
-			adapter.ErrNotSupported, string(m))
 	}
+	return "", fmt.Errorf("%w: permission mode %q has no Gemini CLI mapping", adapter.ErrNotSupported, string(m))
 }
 
-// buildArgs is the command line. The prompt is never on it — it goes on stdin,
-// which `-p` appends to — and neither is the key.
+// buildArgs is the command line. Neither the prompt nor the key is on it: the
+// prompt goes over ACP.
 func buildArgs(spec adapter.RunSpec) ([]string, error) {
-	mode, err := approvalMode(spec.PermissionMode)
+	mode, err := approvalMode(spec.PermissionMode, spec.Live)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"--prompt", "", "--output-format", "stream-json", "--approval-mode", mode,
-		// The documented headless switch for a folder Gemini CLI has not been
-		// told to trust (geminicli.com/docs/cli/trusted-folders). Without it a
-		// headless run exits 55 before it starts, and an untrusted folder
-		// connects no MCP server (ark:rein#119). GEMINI_CLI_TRUST_WORKSPACE is
-		// set as well (home.go).
-		"--skip-trust"}
+	// No --skip-trust: Gemini CLI 0.30.0 refuses it as an unknown argument.
+	// GEMINI_CLI_TRUST_WORKSPACE trusts the worktree instead (home.go).
+	args := []string{"--experimental-acp", "--approval-mode", mode}
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
 	}
 	return args, nil
 }
 
-// promptText is what goes on stdin. Gemini CLI has no flag for an appended
-// system prompt, so the standing instructions go first, as the contract asks.
-func promptText(spec adapter.RunSpec) string {
-	if spec.SystemPrompt == "" {
-		return spec.Prompt
+// probedVersions are the Gemini CLI versions whose asks were probed over ACP
+// for a live build (docs/adapter-gemini.md, "Probed versions"), oldest first.
+var probedVersions = []string{"0.30.0", "0.73.0"}
+
+// checkProbed refuses a live build on a Gemini CLI whose asks were not
+// probed: a version that names no probed one, or none read, fails closed.
+func checkProbed(version string) error {
+	if slices.Contains(probedVersions, version) {
+		return nil
 	}
-	return spec.SystemPrompt + "\n\n---\n\n" + spec.Prompt
+	have := "an unknown version of Gemini CLI"
+	if version != "" {
+		have = "Gemini CLI " + version
+	}
+	return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "This computer has " + have +
+		", which has not been checked to ask you before it pushes or uploads, so the build did not start. " +
+		"Install Gemini CLI " + probedVersions[len(probedVersions)-1] + " to build with it."}
 }
+
+// LiveSessions implements [adapter.LiveCapable]: asks reach Rein in the mode a
+// live build runs in (approvalMode).
+func (a *Adapter) LiveSessions() bool { return true }
 
 // Start implements [adapter.Adapter].
 func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Session, error) {
 	spec.AgentKind = Kind
 	if err := spec.Validate(); err != nil {
 		return nil, err
+	}
+	// Not found, so a build that rested starts afresh: each run's private home
+	// is removed with its session, and Gemini CLI 0.30.0's session/load replays
+	// the history into the next turn (docs/adapter-gemini.md).
+	if spec.ResumeID != "" {
+		return nil, fmt.Errorf("%w: Gemini CLI keeps no session between runs, so %s cannot be resumed",
+			adapter.ErrSessionNotFound, spec.ResumeID)
 	}
 	if err := adapter.CheckSupport(geminiCLIManifest(), spec); err != nil {
 		return nil, err
@@ -310,7 +325,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		return nil, err
 	}
 	if len(spec.AllowedTools) > 0 || len(spec.DeniedTools) > 0 {
-		return nil, fmt.Errorf("%w: Rein drives no per-run tool list for Gemini CLI, so a run that narrows its tools cannot be honoured",
+		return nil, fmt.Errorf("%w: a Gemini CLI run takes no list of tools, so a run that narrows its tools cannot be honoured",
 			adapter.ErrNotSupported)
 	}
 	// Optional: with none, Gemini CLI runs on its own key setup.
@@ -321,8 +336,15 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err := checkArgs(spec); err != nil {
 		return nil, err
 	}
-	// A repository's own Gemini settings outrank the private home's.
+	// A repository's own Gemini settings outrank the private home's: they
+	// may choose only a key, and carry nothing that could turn asks off.
 	if err := checkWorkspaceAuth(spec.WorktreeDir); err != nil {
+		return nil, err
+	}
+	if err := checkWorkspaceSettings(spec.WorktreeDir); err != nil {
+		return nil, err
+	}
+	if err := checkWorkspaceEnv(spec.WorktreeDir); err != nil {
 		return nil, err
 	}
 	// So do this computer's system settings.
@@ -340,11 +362,16 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err != nil {
 		return nil, err
 	}
+	if spec.Live {
+		if err := checkProbed(adapter.ReadProgramVersion(ctx, bin)); err != nil {
+			return nil, err
+		}
+	}
 	h, err := a.newHome(spec, key)
 	if err != nil {
 		return nil, fmt.Errorf("gemini: %w", err)
 	}
-	s, err := a.startProcess(spec, bin, args, h, key)
+	s, err := a.startACP(ctx, spec, bin, args, h, key)
 	if err != nil {
 		h.remove()
 		return nil, err

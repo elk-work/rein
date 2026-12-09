@@ -891,6 +891,9 @@ func (qr *queueRunner) runSession(ctx context.Context, a adapter.Adapter, spec a
 			// be inspected said "would not start" and nothing about why.
 			qr.logf("run %s: %s would not start: %v", wo.RunID, a.Name(), err)
 			qr.log.Runner(runlog.KindSession, "%s would not start: %v", a.Name(), err)
+			if errors.Is(err, adapter.ErrLoginRequired) {
+				return sessionResult{done: true}, qr.stopOnLogin(ctx, wo, err, pending)
+			}
 			title := "The agent would not start"
 			if errors.Is(err, adapter.ErrNotPlanAuth) {
 				title = notPlanTitle
@@ -1002,13 +1005,7 @@ func (qr *queueRunner) runSession(ctx context.Context, a adapter.Adapter, spec a
 			why := fmt.Sprintf("hit the hosted run cap of %s", qr.r.opts.Config.Hosted.RunCap())
 			return sessionResult{done: true}, qr.submitStuck(ctx, wo, "The run hit the hosted run cap", why, pending)
 		case errors.Is(out.err, adapter.ErrLoginRequired):
-			// On the queue's own runner: it is the one that stops claiming.
-			root := qr.root()
-			root.telMu.Lock()
-			root.preflightState = setupLogin
-			root.loginBlocked = true
-			root.telMu.Unlock()
-			return sessionResult{done: true}, qr.submitStuckCode(ctx, wo, "The agent needs you to sign in again", out.err.Error(), "agent_login", pending)
+			return sessionResult{done: true}, qr.stopOnLogin(ctx, wo, out.err, pending)
 		case out.err != nil && errors.Is(out.err, adapter.ErrNotAPIAuth):
 			return sessionResult{done: true}, qr.submitStuck(ctx, wo, notAPITitle, out.err.Error(), pending)
 		case out.err != nil && errors.Is(out.err, adapter.ErrNotPlanAuth):
@@ -2064,6 +2061,18 @@ func (qr *queueRunner) submitWithProof(ctx context.Context, a adapter.Adapter, s
 // stopped it, and what to do about it.
 func (qr *queueRunner) stuck(ctx context.Context, wo *elk.WorkOrder, title, why string) error {
 	return qr.stuckCode(ctx, wo, title, why, "")
+}
+
+// stopOnLogin stops claiming on the queue's own runner (it is the one that
+// stops) and submits the run stuck as agent_login: the agent's sign-in or key
+// is missing, whether it said so as it started or mid-session.
+func (qr *queueRunner) stopOnLogin(ctx context.Context, wo *elk.WorkOrder, err error, pending *elk.Usage) error {
+	root := qr.root()
+	root.telMu.Lock()
+	root.preflightState = setupLogin
+	root.loginBlocked = true
+	root.telMu.Unlock()
+	return qr.submitStuckCode(ctx, wo, "The agent needs you to sign in again", err.Error(), "agent_login", pending)
 }
 
 // stuckCode is stuck with a stop code naming the cause (stopcode.go).
