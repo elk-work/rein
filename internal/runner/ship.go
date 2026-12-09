@@ -49,7 +49,9 @@ func shipBuild(ctx context.Context, g GitHubLanding, wt *worktree.Worktree, titl
 	if err != nil {
 		return shipResult{Problem: "The push failed: " + redact(err.Error()) + "."}
 	}
-	out, err := g.runEnv(ctx, wt.Dir, workEnv, git, worktree.SafeGit("--no-optional-locks", "status", "--porcelain")...)
+	// A sparse index expands without the entry's own config, and says so on
+	// stderr, which this output carries.
+	out, err := g.runEnv(ctx, wt.Dir, workEnv, git, worktree.SafeGit("-c", "advice.sparseIndexExpanded=false", "--no-optional-locks", "status", "--porcelain")...)
 	done()
 	if err != nil {
 		return shipResult{Problem: "The push failed: " + redact(errLine(err, out)) + "."}
