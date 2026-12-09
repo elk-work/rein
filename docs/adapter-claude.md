@@ -21,7 +21,7 @@ claude -p
   --input-format  stream-json
   --verbose
   --permission-mode <plan|acceptEdits|manual|bypassPermissions>
-  --settings <tmp>/settings.json          # watchdog hooks + permission lists
+  --settings <tmp>/settings.json          # watchdog hooks + deny/ask lists
   [--model <RunSpec.Model>]
   [--append-system-prompt <RunSpec.SystemPrompt>]
   [--allowedTools <RunSpec.AllowedTools…>]
@@ -29,7 +29,12 @@ claude -p
   [--resume <RunSpec.ResumeID>]
   --mcp-config <tmp>/mcp.json --strict-mcp-config   # ALWAYS, even when empty
   --setting-sources ""                              # ALWAYS: no settings file
+  --add-dir <RunSpec.WorktreeDir>                   # its CLAUDE.md, nothing else
 ```
+
+The session's environment also carries
+`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, which makes `--add-dir` load
+that folder's `CLAUDE.md`.
 
 with `cwd` = `RunSpec.WorktreeDir`, and the environment being the daemon's own
 with `RunSpec.Env` layered over it.
@@ -149,15 +154,35 @@ with the network open. An edited hook script pushed to origin 4 of 4 times
 sandboxed and 10 of 10 unsandboxed, with no ask (`ark:scout#5927`, ruled
 2026-12-08: "Ignore repo settings"). **So no repository hook runs in a build or
 a Do run, Ark's run-recording hook (`scripts/ark-run-hook.sh`) included**; a
-repository that relied on one records the run some other way.
+repository that relied on one records the run some other way. Project
+**skills, agents and commands** (`.claude/skills`, `.claude/agents`,
+`.claude/commands`) do not load either: their frontmatter can carry hooks, and
+under `""` the init line lists none of them (probe).
 
 Of the repository's `.claude/settings.json` Rein keeps exactly one thing: the
-`permissions` `allow`, `deny` and `ask` lists, copied into Rein's own
-`--settings` file beside Rein's personal-folder denies (which are always kept;
-deny wins in Claude Code). Nothing else of the file is applied: no hooks, `env`,
-`apiKeyHelper`, `statusLine`, plugins, MCP servers, model or `defaultMode`. A
-file that cannot be read or parsed is passed over with a log line, and
-`settings.local.json` is never read.
+`permissions` `deny` and `ask` lists, copied into Rein's own `--settings` file
+beside Rein's personal-folder denies (which are always kept).
+
+- **Never `allow`.** Claude Code decides an allow rule before it asks Rein, so a
+  repository's `allow: ["Bash(git push:*)"]` pushed with no ask (B7 review
+  probe). Deny and ask can only tighten. A repository's allow list does not
+  apply in builds: expect more asks, never fewer.
+- **From the base commit, not the folder.** The lists are read as committed at
+  the build's base sha (`git cat-file blob <sha>:.claude/settings.json` with
+  Rein's safe git options), never from the working tree, which the agent can
+  edit or link elsewhere. A run with no base sha (a Do run) gets no repository
+  lists.
+- **Exact keys.** Keys are read by their exact names, as Claude Code reads them.
+  A case variant such as `"Deny"` or `"PERMISSIONS"` makes the file unreadable
+  to Rein, and its lists are ignored.
+- **Rules anchored at the project root are re-anchored.** `Read(/x)` (and Edit,
+  Write, MultiEdit, NotebookEdit) is rewritten to `Read(//<worktree>/x)`: in
+  Rein's file `/x` would resolve elsewhere, and the deny would stop applying.
+
+Nothing else of the file is applied: no hooks, `env`, `apiKeyHelper`,
+`statusLine`, plugins, MCP servers, model or `defaultMode`. A file that cannot
+be read or parsed is passed over with a log line, and `settings.local.json` is
+never read.
 
 Measured, all on 2.1.251 (the third column was `project` then):
 
@@ -179,9 +204,14 @@ it the wrong mechanism:
   That difference is why `""` is passed (re-probed on the build argv for
   `ark:scout#5927`: 0 hook runs and 0 pushes, sandboxed and not, while a
   `project` control fired).
-- **`CLAUDE.md` still loads.** It is not a settings file, so the worktree's
-  project instructions reach the agent either way — verified by asking a session
-  for a magic word that only its `CLAUDE.md` knew.
+- **`CLAUDE.md` does NOT load under `""` by itself.** The project source also
+  carries it. `--add-dir <worktree>` with
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` brings it back without the
+  folder's settings, hooks, skills, agents or commands (2.1.340: a codename only
+  the `CLAUDE.md` knew was answered under `project`, NONE under `""`, and 3 of
+  3 under `""` + `--add-dir`; the hook probe on that argv still scored 0 runs
+  and 0 pushes). A folder under Claude Code's own `/private/tmp/claude-*`
+  temp folder never loads a `CLAUDE.md`, under any setting, so probe elsewhere.
 - **Subscription login survives.** Auth is not a setting; every probe exited
   successfully on a subscription login.
 

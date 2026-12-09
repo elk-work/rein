@@ -964,8 +964,9 @@ onto metered API billing:
   map or an MCP server is refused at load; and every login adapter refuses a spec
   carrying one. A Claude session loads no settings file (`--setting-sources
   ""`), so a repository's `apiKeyHelper`, `env` block or hooks never reach it;
-  only its permission lists are applied. Repository hooks, Ark's run-recording
-  hook included, do not run in builds or Do runs.
+  only its deny and ask lists apply, never its allow list. Repository hooks,
+  Ark's run-recording hook included, and project skills, agents and commands
+  do not run in builds or Do runs.
 - A local Claude or Codex queue can instead select `auth = "api_key"` and map
   its one key variable (`ANTHROPIC_API_KEY` for Claude Code, `OPENAI_API_KEY`
   for Codex) to an OS-keychain item. See [API-key setup](docs/auth.md).

@@ -336,6 +336,17 @@ func TestLimitTurnEndCarriesResetTime(t *testing.T) {
 	}
 }
 
+// The session's environment carries the switch that makes --add-dir load the
+// worktree's CLAUDE.md, which --setting-sources "" would otherwise drop.
+func TestSessionEnvLoadsTheWorktreesClaudeMD(t *testing.T) {
+	onUser := `printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"live-1","result":"md=%s"}\n' "$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"`
+	s := startLive(t, liveStub(t, onUser), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if ev.TurnEnd.Text != "md=1" {
+		t.Errorf("turn end text = %q, want md=1", ev.TurnEnd.Text)
+	}
+}
+
 // A turn that ends on an error result, with no Stop and no limit, is Failed:
 // the run loop must not report it as an ordinary "Done for now".
 func TestErrorTurnEndIsFailed(t *testing.T) {

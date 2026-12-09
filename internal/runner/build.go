@@ -1082,6 +1082,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				saidNoReview = true
 				qr.logf("build %s: no review after the ship: %s's read-only mode is not trusted to stop a push", runID, qr.q.AgentKind)
 			}
+		case rec.PRFeedback && !reviewSandboxed():
+			if !saidNoReview {
+				saidNoReview = true
+				qr.logf("build %s: no review after the ship: this machine cannot run it in the write sandbox", runID)
+			}
 		case !rec.PRFeedback || sha == "" || sha == rec.ReviewedSHA || rec.Reviews >= maxReviews:
 		case reviewing:
 			reviewNext = sha

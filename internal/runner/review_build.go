@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/secretenv"
 	"github.com/elk-work/rein/internal/worktree"
 )
@@ -45,6 +47,14 @@ const maxReviews = 3
 // (B4 fix round 1; the old argv fired the hooks 2 of 2). No other adapter
 // honours the knobs, and Codex is not measured.
 var reviewKinds = map[string]bool{"claude": true}
+
+// reviewSandboxed is whether this machine can start a review in the write
+// sandbox: a Mac with sandbox-exec. A review outside it fails anyway
+// (reviewBuild), so none is started, counted or sent its diff.
+var reviewSandboxed = func() bool {
+	_, err := os.Stat(sandbox.Exe)
+	return runtime.GOOS == "darwin" && err == nil
+}
 
 // maxFeedbackText is under update_build's pr_feedback text bound, 4000
 // characters (scout 0957, elk-mcp BUILD_MAX_FEEDBACK_TEXT), which it refuses

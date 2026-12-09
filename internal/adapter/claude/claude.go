@@ -42,7 +42,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"os"
 	"os/exec"
@@ -57,6 +56,7 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/power"
+	"github.com/elk-work/rein/internal/worktree"
 )
 
 // Kind is the agent kind this adapter registers under.
@@ -447,7 +447,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	}
 
 	argv := append([]string{bin}, args...)
-	env := childEnv(spec.InheritedEnv(), spec.Env)
+	env := append(childEnv(spec.InheritedEnv(), spec.Env), addDirClaudeMD+"=1") // buildArgs: --add-dir
 	if spec.Sandbox {
 		// Unavailable, or the profile does not start: as before, and the
 		// session says so (Sandboxed), so its asks go to the person.
@@ -634,13 +634,20 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 	// watchdog hooks still fire (probe, 2.1.340). Subscription login also
 	// survives, because auth is not a setting.
 	args = append(args, "--setting-sources", "")
+	// "" drops the repository's CLAUDE.md too, which a build's prompt says
+	// is the authority. --add-dir on the worktree, with
+	// CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 in the session's
+	// environment (Start), loads it back and nothing else of the folder:
+	// probed on 2.1.340, its CLAUDE.md answered 3 of 3, while its hooks ran
+	// 0 times and its skills, agents and commands were not listed.
+	args = append(args, "--add-dir", spec.WorktreeDir)
 
 	// One --settings file carries what Rein adds: the deny rules that keep
 	// the session out of the person's own folders unless the queue allows
 	// them (Elk #1832), the repository's own permission lists, and the
 	// watchdog's hooks.
 	settings := map[string]any{}
-	perms := repoPermissions(spec.WorktreeDir)
+	perms := repoPermissions(spec.WorktreeDir, spec.BaseSHA)
 	if !spec.PersonalFolders {
 		home, _ := os.UserHomeDir() // unknown home: every rule, no exception
 		deny := personalFolderDeniesForRun(home, spec.WorktreeDir)
@@ -677,39 +684,120 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 	return args, nil
 }
 
-// repoPermissions is the allow, deny and ask lists of the worktree's
-// checked-in .claude/settings.json, and nothing else of that file: its
-// hooks, env, apiKeyHelper, defaultMode and the rest are never loaded
-// (buildArgs). settings.local.json is never read. A file that is missing,
-// unreadable or not the shape Claude Code reads is passed over, with a log
-// line when it exists: Rein's own denies still apply.
-func repoPermissions(worktree string) map[string][]string {
+// repoPermissions is the deny and ask lists of the repository's
+// .claude/settings.json as committed at base, the build's base commit, and
+// nothing else of that file: its hooks, env, apiKeyHelper, defaultMode and
+// the rest are never loaded (buildArgs).
+//
+//   - Never allow. Claude Code decides an allow rule before it asks Rein, so a
+//     repository's `allow: ["Bash(git push:*)"]` pushed with no ask (B7
+//     review). Deny and ask can only tighten.
+//   - Never the working tree, which the agent can edit and link elsewhere:
+//     the blob at the base sha, read through git with [worktree.SafeGit].
+//     No base (a Do run), or no file at it, is no repository lists.
+//   - Keys by their exact names, as Claude Code's JSON parser reads them. A
+//     key Go would fold into one of them ("Deny", "PERMISSIONS") makes the
+//     file one Rein cannot read the way Claude Code would.
+//   - A rule anchored at the project root, `Read(/x)`, is rewritten to the
+//     worktree's own absolute path: in Rein's --settings file `/x` would
+//     resolve elsewhere, and the deny would silently stop applying (probe).
+//
+// A file Rein cannot read is passed over with a log line; Rein's own denies
+// still apply. settings.local.json is never read.
+func repoPermissions(wt, base string) map[string][]string {
 	out := map[string][]string{}
-	path := filepath.Join(worktree, ".claude", "settings.json")
-	blob, err := os.ReadFile(path)
+	if !commitSHA.MatchString(base) {
+		return out
+	}
+	cmd := exec.Command("git", worktree.SafeGit("-C", wt, "cat-file", "blob", base+":.claude/settings.json")...)
+	blob, err := cmd.Output()
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			log.Printf("claude: %s cannot be read; its permissions are not applied: %v", path, err)
-		}
+		return out // no file at the base
+	}
+	lists, ok := exactLists(blob)
+	if !ok {
+		log.Printf("claude: .claude/settings.json at %s is not settings Rein can read; its permission lists are not applied", base)
 		return out
 	}
-	var file struct {
-		Permissions struct {
-			Allow []string `json:"allow"`
-			Deny  []string `json:"deny"`
-			Ask   []string `json:"ask"`
-		} `json:"permissions"`
+	root := wt
+	if r, err := filepath.EvalSymlinks(wt); err == nil {
+		root = r
 	}
-	if err := json.Unmarshal(blob, &file); err != nil {
-		log.Printf("claude: %s is not settings Rein can read; its permissions are not applied: %v", path, err)
-		return out
-	}
-	for k, v := range map[string][]string{"allow": file.Permissions.Allow, "deny": file.Permissions.Deny, "ask": file.Permissions.Ask} {
-		if len(v) > 0 {
-			out[k] = v
+	for name, rules := range lists {
+		for i, r := range rules {
+			rules[i] = anchorRule(r, root)
 		}
+		out[name] = rules
 	}
 	return out
+}
+
+// addDirClaudeMD makes Claude Code read CLAUDE.md in an --add-dir folder.
+const addDirClaudeMD = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+
+// commitSHA is a full commit id, never a ref the agent could move.
+var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// exactLists reads permissions.deny and permissions.ask by their exact names;
+// ok is false for a file that does not parse, a list that is not strings, or
+// a case variant of any key on the way.
+func exactLists(blob []byte) (map[string][]string, bool) {
+	folded := func(m map[string]json.RawMessage, names ...string) bool {
+		for k := range m {
+			for _, n := range names {
+				if k != n && strings.EqualFold(k, n) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(blob, &top) != nil || folded(top, "permissions") {
+		return nil, false
+	}
+	out := map[string][]string{}
+	raw, ok := top["permissions"]
+	if !ok || string(raw) == "null" {
+		return out, true
+	}
+	var perms map[string]json.RawMessage
+	if json.Unmarshal(raw, &perms) != nil || folded(perms, "allow", "deny", "ask") {
+		return nil, false
+	}
+	for _, name := range []string{"deny", "ask"} {
+		raw, ok := perms[name]
+		if !ok || string(raw) == "null" {
+			continue
+		}
+		var rules []string
+		if json.Unmarshal(raw, &rules) != nil {
+			return nil, false
+		}
+		if len(rules) > 0 {
+			out[name] = rules
+		}
+	}
+	return out, true
+}
+
+// anchorRule rewrites a path rule anchored at the project root, Tool(/x), to
+// Tool(//<root>/x); any other rule is returned as it is.
+func anchorRule(rule, root string) string {
+	i := strings.IndexByte(rule, '(')
+	if i <= 0 || !strings.HasSuffix(rule, ")") {
+		return rule
+	}
+	switch rule[:i] {
+	case "Read", "Edit", "Write", "MultiEdit", "NotebookEdit":
+	default:
+		return rule
+	}
+	spec := rule[i+1 : len(rule)-1]
+	if !strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, "//") {
+		return rule
+	}
+	return rule[:i] + "(/" + posixPath(root) + spec + ")"
 }
 
 // childEnv is the inherited environment (RunSpec.InheritedEnv) with the spec's overrides applied.

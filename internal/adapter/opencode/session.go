@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -392,7 +393,7 @@ func (s *session) turn(text, mode, goal string) {
 			s.mu.Lock()
 			s.inTurn, s.stopping, s.queued, s.clearGoal = false, false, nil, false
 			s.mu.Unlock()
-			te := adapter.TurnEnd{Text: said}
+			te := adapter.TurnEnd{Text: said, Failed: true}
 			s.emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: said, TurnEnd: &te})
 			return
 		}
@@ -463,6 +464,14 @@ func (s *session) turn(text, mode, goal string) {
 		}
 		te.Stopped = s.stopping
 		s.mu.Unlock()
+		if err == nil && !skipped && !te.Stopped && res.StopReason != "end_turn" {
+			// max_tokens, max_turn_requests, refusal, none or unknown: a
+			// failure, never "Done for now" (as acp's stopStatus).
+			te.Failed = true
+			if te.Text == "" {
+				te.Text = "OpenCode ended the turn with stop reason " + strconv.Quote(res.StopReason) + "."
+			}
+		}
 		te.Goal = s.goalAtTurnEnd()
 		s.mu.Lock()
 		if len(s.queued) > 0 && !s.stopping { // sent while the goal was read
