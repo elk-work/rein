@@ -400,7 +400,7 @@ func (s *Session) liveTurn(text string) {
 			te.Text, te.Failed = err.Error(), true
 			var rpcErr *RPCError
 			if errors.As(err, &rpcErr) {
-				te.Text = rpcErr.Message
+				te.Text = plainMessage(rpcErr.Message)
 				te.RateLimited, te.Refused = refusal(rpcErr)
 				te.Failed = !te.RateLimited && !te.Refused
 			}
@@ -1017,6 +1017,21 @@ func refusal(e *RPCError) (limited, refused bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// plainMessage is an RPC error's words: some agents (Gemini CLI 0.73.0) put
+// the provider's whole JSON error body in the message, and the person reads
+// its own message instead.
+func plainMessage(msg string) string {
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(msg), &body) == nil && body.Error.Message != "" {
+		return body.Error.Message
+	}
+	return msg
 }
 
 func orString(s, fallback string) string {

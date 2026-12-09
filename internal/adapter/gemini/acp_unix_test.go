@@ -297,6 +297,10 @@ func TestALiveTurnTheProviderRefusesSaysWhy(t *testing.T) {
 		{"bad key", badkey, "API key not valid", adapter.TurnEnd{Refused: true}},
 		{"rate limit", `{"code": 429, "message": "Rate limit exceeded. Try again later."}`, "Rate limit", adapter.TurnEnd{RateLimited: true}},
 		{"server", `{"code": 500, "message": "Internal error"}`, "Internal error", adapter.TurnEnd{Failed: true}},
+		// 0.73.0 puts Google's whole error body in the message (probed).
+		{"bad key, 0.73.0", `{"code": -32603, "message": "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"}}"}`,
+			"API key not valid. Please pass a valid API key.", adapter.TurnEnd{Refused: true}},
+		{"quota on a key", `{"code": 500, "message": "Quota exceeded for this API key."}`, "Quota exceeded", adapter.TurnEnd{RateLimited: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fix := filepath.Join(t.TempDir(), "err.jsonl")
@@ -310,7 +314,7 @@ func TestALiveTurnTheProviderRefusesSaysWhy(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = s.Interrupt(context.Background()); drain(t, s) })
 			te := next(t, s, adapter.EventTurnEnd).TurnEnd
-			if !strings.Contains(te.Text, c.text) {
+			if !strings.Contains(te.Text, c.text) || strings.HasPrefix(te.Text, "{") {
 				t.Errorf("text %q, want %q", te.Text, c.text)
 			}
 			if te.Refused != c.want.Refused || te.RateLimited != c.want.RateLimited || te.Failed != c.want.Failed {
