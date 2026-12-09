@@ -134,3 +134,30 @@ func TestSandboxRefusesALinkedWorktree(t *testing.T) {
 		t.Fatalf("Start = %v, want ErrSymlinkRoot", err)
 	}
 }
+
+// Claude's profile is built with the run's source repository, and denies
+// git's pointers in the worktree's entry (B7 review, round 4).
+func TestClaudeProfileDeniesGitsPointers(t *testing.T) {
+	t.Setenv("REIN_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	root := policyWorktree(t)
+	main, work := filepath.Join(root, "main"), filepath.Join(root, "linked")
+	for _, args := range [][]string{{"init", "-q", main}, {"-C", main, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "i"},
+		{"-C", main, "worktree", "add", "-q", "-b", "b", work}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	defer func(w func(context.Context, string, []string) ([]string, error)) { wrapSandbox = w }(wrapSandbox)
+	var profile string
+	wrapSandbox = func(_ context.Context, p string, argv []string) ([]string, error) { profile = p; return argv, nil }
+	if _, _, err := sandboxArgv(t.Context(), work, main, []string{"/usr/bin/true"}); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(main, ".git", "worktrees", "linked")
+	for _, p := range []string{filepath.Join(entry, "commondir"), filepath.Join(entry, "config.worktree")} {
+		if !strings.Contains(profile, `(deny file-write* (subpath "`+p+`"))`) {
+			t.Errorf("the profile does not deny %s:\n%s", p, profile)
+		}
+	}
+}

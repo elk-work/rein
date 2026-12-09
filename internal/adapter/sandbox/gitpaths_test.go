@@ -66,8 +66,9 @@ func TestARewrittenCommondirDoesNotMoveTheWriteRoots(t *testing.T) {
 	}
 }
 
-// The profile denies writes to the worktree entry's commondir.
-func TestProfileDeniesTheCommondir(t *testing.T) {
+// The profile denies writes to the worktree's .git and its entry's commondir
+// and config.worktree.
+func TestProfileDeniesGitsPointers(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not on PATH")
 	}
@@ -86,8 +87,10 @@ func TestProfileDeniesTheCommondir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deny := `(deny file-write* (subpath "` + filepath.Join(main, ".git", "worktrees", "linked", "commondir") + `"))`
-	if !strings.Contains(profile, deny) {
-		t.Errorf("profile does not deny the commondir:\n%s", profile)
+	entry := filepath.Join(main, ".git", "worktrees", "linked")
+	for _, p := range []string{filepath.Join(work, ".git"), filepath.Join(entry, "commondir"), filepath.Join(entry, "config.worktree")} {
+		if deny := `(deny file-write* (subpath "` + p + `"))`; !strings.Contains(profile, deny) {
+			t.Errorf("profile does not deny %s:\n%s", p, profile)
+		}
 	}
 }

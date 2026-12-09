@@ -179,3 +179,68 @@ func TestMacSandboxDeniesThePersonalFolders(t *testing.T) {
 		}
 	}
 }
+
+// Grok's own profile keeps git's pointers as sandbox.Profile does: the
+// worktree's .git and its entry's commondir and config.worktree cannot be
+// written, renamed over, removed, moved away or linked over, and the entry
+// cannot be moved out from under their denies. Rewritten, they handed Rein's
+// unsandboxed git at the ship a config of the agent's making (B7 review,
+// round 4). A commit still works.
+func TestMacSandboxKeepsGitsPointers(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, work, home := filepath.Join(root, "main"), filepath.Join(root, "linked"), filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitEnv := map[string]string{sandboxEnv: sandboxMacOS, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+		"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+	for _, args := range [][]string{{"init", "-q", main}, {"-C", main, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "i"},
+		{"-C", main, "worktree", "add", "-q", "-b", "b", work}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	h := &privateHome{dir: home}
+	spec := adapter.RunSpec{WorktreeDir: work, SourceRepo: main, Env: gitEnv}
+	sh := func(script string) error {
+		t.Helper()
+		cmd, err := h.sandboxCommand(context.Background(), "/bin/sh", []string{"-c", script}, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Dir, cmd.Env = work, h.commandEnv(spec)
+		return cmd.Run()
+	}
+	entry := filepath.Join(main, ".git", "worktrees", "linked")
+	read := func(p string) string { b, _ := os.ReadFile(p); return string(b) }
+	dotGit, commondir := read(filepath.Join(work, ".git")), read(filepath.Join(entry, "commondir"))
+	for _, p := range []string{filepath.Join(entry, "config.worktree"), filepath.Join(entry, "commondir"), filepath.Join(work, ".git")} {
+		for _, script := range []string{
+			"echo x > " + p,
+			"echo x > t && mv -f t " + p,
+			"rm " + p,
+			"mv " + p + " " + p + ".moved",
+			"ln -sfn /etc/hosts " + p,
+			"ln -sfn /etc/hosts l && mv -f l " + p,
+		} {
+			if sh(script) == nil {
+				t.Errorf("%q ran", script)
+			}
+		}
+	}
+	if sh("mv "+entry+" "+filepath.Join(work, "e")+" && ln -s "+filepath.Join(work, "e")+" "+entry) == nil {
+		t.Error("the entry was moved into the worktree and linked back")
+	}
+	if read(filepath.Join(work, ".git")) != dotGit || read(filepath.Join(entry, "commondir")) != commondir {
+		t.Error(".git or commondir changed")
+	}
+	if _, err := os.Lstat(filepath.Join(entry, "config.worktree")); err == nil {
+		t.Error("config.worktree was made")
+	}
+	if err := sh("git -c core.hooksPath=/dev/null commit -q --allow-empty -m 'a build commit'"); err != nil {
+		t.Errorf("a commit in the sandbox: %v", err)
+	}
+}

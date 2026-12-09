@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -31,8 +32,16 @@ func buildChanges(ctx context.Context, wt *worktree.Worktree, redact func(string
 	if redact == nil {
 		redact = func(s string) string { return s }
 	}
+	// Outside any sandbox: no config, hook or file monitor the agent can
+	// write ([worktree.Worktree.WorkGit], [worktree.SafeGit]).
+	env, done, err := wt.WorkGit(ctx, "git")
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	git := func(args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", wt.Dir, "-c", "core.quotepath=off"}, args...)...)
+		cmd := exec.CommandContext(ctx, "git", worktree.SafeGit(append([]string{"-C", wt.Dir, "-c", "core.quotepath=off"}, args...)...)...)
+		cmd.Env = append(os.Environ(), env...)
 		out, err := cmd.Output()
 		// `git diff --no-index` exits 1 when the files differ, which is the
 		// answer, not a failure.

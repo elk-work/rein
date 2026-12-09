@@ -259,7 +259,8 @@ allowed only to:
   `packed-refs.lock` and `packed-refs.new` (by name, never resolved, so a
   link planted there does not move the rule), and the worktree's own
   git dir (`<common>/worktrees/<name>`: its index and HEAD), except that
-  entry's `commondir`. Never the common dir's `config` or `hooks`, which
+  entry's `commondir` and `config.worktree` and the worktree's `.git`, which
+  say where git's repository and config are (`sandbox.GitDenies`). Never the common dir's `config` or `hooks`, which
   Rein's own git and the person's read outside any sandbox. The common dir
   is never asked of the worktree, whose `commondir` names it: it is the
   entry's grandparent, and must be the source repository's own, asked of

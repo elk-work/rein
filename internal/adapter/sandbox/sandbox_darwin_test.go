@@ -252,3 +252,77 @@ func TestRootsStayPut(t *testing.T) {
 		t.Errorf("a linked worktree: %v, want ErrSymlinkRoot", err)
 	}
 }
+
+// Git's own pointers in a linked worktree, the worktree's .git and its
+// entry's commondir and config.worktree, cannot be written, renamed over,
+// removed, moved away or linked over from inside the profile; nor can the
+// entry be moved out from under their denies. A commit still works. Claude
+// and OpenCode both run under this profile (B7 review, round 4).
+func TestProfileKeepsGitsPointers(t *testing.T) {
+	dir, err := os.MkdirTemp(".", ".sandbox-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	root, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		root, err = filepath.Abs(root)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, work := filepath.Join(root, "main"), filepath.Join(root, "linked")
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+	for _, args := range [][]string{{"init", "-q", main}, {"-C", main, "commit", "-q", "--allow-empty", "-m", "i"},
+		{"-C", main, "worktree", "add", "-q", "-b", "b", work}} {
+		cmd := exec.Command("git", args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	ctx := context.Background()
+	profile, err := Profile(ctx, work, main, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Wrap(ctx, profile, []string{"/bin/sh", "-c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := func(script string) error {
+		cmd := exec.Command(argv[0], append(argv[1:], script)...)
+		cmd.Dir, cmd.Env = work, env
+		return cmd.Run()
+	}
+	entry := filepath.Join(main, ".git", "worktrees", "linked")
+	read := func(p string) string { b, _ := os.ReadFile(p); return string(b) }
+	dotGit, commondir := read(filepath.Join(work, ".git")), read(filepath.Join(entry, "commondir"))
+	for _, p := range []string{filepath.Join(entry, "config.worktree"), filepath.Join(entry, "commondir"), filepath.Join(work, ".git")} {
+		for _, script := range []string{
+			"echo x > " + p,
+			"echo x > t && mv -f t " + p,
+			"rm " + p,
+			"mv " + p + " " + p + ".moved",
+			"ln -sfn /etc/hosts " + p,
+			"ln -sfn /etc/hosts l && mv -f l " + p,
+		} {
+			if sh(script) == nil {
+				t.Errorf("%q ran", script)
+			}
+		}
+	}
+	if sh("mv "+entry+" "+filepath.Join(work, "e")) == nil {
+		t.Error("the entry was moved into the worktree")
+	}
+	if read(filepath.Join(work, ".git")) != dotGit || read(filepath.Join(entry, "commondir")) != commondir {
+		t.Error(".git or commondir changed")
+	}
+	if _, err := os.Lstat(filepath.Join(entry, "config.worktree")); err == nil {
+		t.Error("config.worktree was made")
+	}
+	if err := sh("git commit -q --allow-empty -m 'a build commit'"); err != nil {
+		t.Errorf("a commit in the sandbox: %v", err)
+	}
+}

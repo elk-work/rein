@@ -20,7 +20,8 @@ import (
 // .gitignore that hides .env.
 func changesRepo(t *testing.T) *worktree.Worktree {
 	t.Helper()
-	dir := t.TempDir()
+	root := t.TempDir()
+	dir := filepath.Join(root, "src")
 	git := func(args ...string) string {
 		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.email=a@b", "-c", "user.name=a"}, args...)...).CombinedOutput()
 		if err != nil {
@@ -28,12 +29,17 @@ func changesRepo(t *testing.T) *worktree.Worktree {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	git("init", "-q")
+	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
 	writeFile(t, filepath.Join(dir, "tracked.txt"), "one\ntwo\nthree\n")
 	writeFile(t, filepath.Join(dir, ".gitignore"), ".env\n")
 	git("add", ".")
 	git("commit", "-q", "-m", "base")
-	return &worktree.Worktree{Dir: dir, BaseSHA: git("rev-parse", "HEAD")}
+	// A linked worktree, as a build's is.
+	wt := filepath.Join(root, "wt")
+	git("worktree", "add", "-q", "-b", "run", wt)
+	return &worktree.Worktree{Dir: wt, Repo: dir, Branch: "run", BaseSHA: git("rev-parse", "HEAD")}
 }
 
 func writeFile(t *testing.T, path, body string) {
