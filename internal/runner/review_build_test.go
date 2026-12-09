@@ -21,6 +21,11 @@ const mustFix = "1. The login check is skipped when the token is empty.\nMUST_FI
 
 func on() *bool { v := true; return &v }
 
+// fakeDiff makes every pushed range's diff diff.
+func fakeDiff(t *testing.T, diff string) {
+	t.Cleanup(runner.SetReviewDiff(func(string, string) string { return diff }))
+}
+
 // reviewerSpecs are the specs of the sessions that were not the build's own.
 func (h *harness) reviewerSpecs() []adapter.RunSpec {
 	var out []adapter.RunSpec
@@ -53,6 +58,7 @@ func shipOnce(t *testing.T, h *harness, b *buildElk, ship *fakeShip, n int) {
 func TestReviewRunsOncePerHeadSHA(t *testing.T) {
 	ship := &fakeShip{}
 	ship.install(t)
+	fakeDiff(t, "+changed")
 	h := newHarness(t)
 	h.agent.Result.Summary = "Nothing that would break behaviour.\nMUST_FIX: no"
 	h.cfg.Queues[0].Model = "queue-model"
@@ -64,8 +70,10 @@ func TestReviewRunsOncePerHeadSHA(t *testing.T) {
 	shipOnce(t, h, b, ship, 1)
 	waitFor(t, "the review", func() bool { return len(h.reports("review")) == 1 })
 	sp := h.reviewerSpecs()[0]
-	if sp.PermissionMode != adapter.PermissionReadOnly || sp.Live || sp.Sandbox || sp.MCPServers != nil {
-		t.Errorf("reviewer spec = mode %s live %v sandbox %v mcp %v", sp.PermissionMode, sp.Live, sp.Sandbox, sp.MCPServers)
+	if sp.PermissionMode != adapter.PermissionReadOnly || sp.Live || !sp.Sandbox || sp.MCPServers != nil ||
+		!sp.NoTools || !sp.NoProjectSettings || sp.Env != nil || sp.PassEnv != nil || sp.SystemPrompt != "" {
+		t.Errorf("reviewer spec = mode %s live %v sandbox %v mcp %v tools off %v settings off %v env %v pass %v",
+			sp.PermissionMode, sp.Live, sp.Sandbox, sp.MCPServers, sp.NoTools, sp.NoProjectSettings, sp.Env, sp.PassEnv)
 	}
 	if sp.Model != "queue-model" {
 		t.Errorf("reviewer model = %q, want the queue's", sp.Model)
@@ -73,8 +81,8 @@ func TestReviewRunsOncePerHeadSHA(t *testing.T) {
 	if want := h.session(0).Spec().WorktreeDir; sp.WorktreeDir != want {
 		t.Errorf("reviewer dir = %q, want the build's %q", sp.WorktreeDir, want)
 	}
-	if want := "Review `git diff origin/main...HEAD`. List only defects that would break behaviour, security or data. " +
-		"End with MUST_FIX: yes or MUST_FIX: no."; sp.Prompt != want {
+	if want := "Review `git diff origin/main...sha-1`, below. List only defects that would break behaviour, security or data. " +
+		"End with MUST_FIX: yes or MUST_FIX: no.\n\n```diff\n+changed\n```"; sp.Prompt != want {
 		t.Errorf("reviewer prompt = %q", sp.Prompt)
 	}
 	if got := h.reports("review")[0]; got != h.agent.Result.Summary {
@@ -101,6 +109,7 @@ func TestReviewRunsOncePerHeadSHA(t *testing.T) {
 func TestReviewedHeadSurvivesARestart(t *testing.T) {
 	ship := &fakeShip{}
 	ship.install(t)
+	fakeDiff(t, "+changed")
 	h := newHarness(t)
 	b := h.buildElk(nil)
 	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
@@ -126,6 +135,7 @@ func TestReviewedHeadSurvivesARestart(t *testing.T) {
 func TestMustFixTellsBuilderOnAuto(t *testing.T) {
 	ship := &fakeShip{}
 	ship.install(t)
+	fakeDiff(t, "+changed")
 	h := newHarness(t)
 	h.agent.Result.Summary = mustFix
 	b := h.buildElk(nil)
@@ -149,6 +159,7 @@ func TestMustFixTellsBuilderOnAuto(t *testing.T) {
 func TestAskAutonomyOnlyReports(t *testing.T) {
 	ship := &fakeShip{}
 	ship.install(t)
+	fakeDiff(t, "+changed")
 	h := newHarness(t)
 	h.agent.Result.Summary = mustFix
 	b := h.buildElk(nil)
@@ -176,6 +187,7 @@ func TestNoReviewWithoutPRFeedback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ship := &fakeShip{}
 			ship.install(t)
+			fakeDiff(t, "+changed")
 			h := newHarness(t)
 			h.agent.Result.Summary = mustFix
 			b := h.buildElk(nil)
@@ -200,6 +212,7 @@ func TestNoReviewByAnUntrustedAgent(t *testing.T) {
 	t.Cleanup(runner.SetReviewKinds("codex"))
 	ship := &fakeShip{}
 	ship.install(t)
+	fakeDiff(t, "+changed")
 	h := newHarness(t)
 	h.agent.Result.Summary = mustFix
 	b := h.buildElk(nil)
@@ -218,6 +231,7 @@ func TestNoReviewByAnUntrustedAgent(t *testing.T) {
 func TestReviewerErrorIsAStepLine(t *testing.T) {
 	ship := &fakeShip{}
 	ship.install(t)
+	fakeDiff(t, "+changed")
 	h := newHarness(t)
 	h.agent.Result = adapter.Result{Status: adapter.StatusFailed}
 	h.agent.WaitErr = errors.New("agent exited")
@@ -262,6 +276,40 @@ func TestParseReviewVerdict(t *testing.T) {
 	for in, want := range map[string]bool{"a\nMUST_FIX: no": true, "a\nMUST_FIX: yes": true, "a": false, "MUST_FIX: maybe": false} {
 		if _, ok := runner.ParseReviewVerdict(in); ok != want {
 			t.Errorf("parseVerdict(%q) well-formed = %v, want %v", in, ok, want)
+		}
+	}
+}
+
+// At most three reviews per build, and none for an empty diff.
+func TestReviewsStopAtThreeAndSkipAnEmptyDiff(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	t.Cleanup(runner.SetReviewDiff(func(_, sha string) string {
+		if sha == "sha-empty" {
+			return "\n"
+		}
+		return "+" + sha
+	}))
+	h := newHarness(t)
+	h.agent.Result.Summary = "Fine.\nMUST_FIX: no"
+	b := h.buildElk(nil)
+	b.prFeedback = on()
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	for i, sha := range []string{"sha-empty", "sha-1", "sha-2", "sha-3", "sha-4"} {
+		ship.setHead(sha)
+		shipOnce(t, h, b, ship, i+1)
+		if n := i; n >= 1 && n <= 3 {
+			waitFor(t, "review "+sha, func() bool { return len(h.reports("review")) == n })
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := len(h.reviewerSpecs()); n != 3 {
+		t.Errorf("%d reviews, want 3", n)
+	}
+	for _, sp := range h.reviewerSpecs() {
+		if strings.Contains(sp.Prompt, "sha-empty") || strings.Contains(sp.Prompt, "sha-4") {
+			t.Errorf("reviewed %q", sp.Prompt[:60])
 		}
 	}
 }

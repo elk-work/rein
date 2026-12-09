@@ -153,8 +153,10 @@ type buildRecord struct {
 	// PRFeedback is the claim's build_pr_feedback flag: whether a ship is
 	// reviewed (review_build.go). ReviewedSHA is the last pushed head a
 	// review started on, so a restart never reviews it again.
+	// Reviews counts the reviews started, at most maxReviews.
 	PRFeedback  bool   `json:"pr_feedback,omitempty"`
 	ReviewedSHA string `json:"reviewed_sha,omitempty"`
+	Reviews     int    `json:"reviews,omitempty"`
 }
 
 // autoAllowed is whether an ask runs without reaching the person, on
@@ -1065,8 +1067,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 	reviews := make(chan reviewed, 1)
 	reviewCtx, stopReview := context.WithCancel(ctx)
-	defer stopReview()
 	reviewing, reviewNext, saidNoReview := false, "", false
+	defer func() {
+		// Never left running past the build: stopped, and waited for.
+		stopReview()
+		if reviewing {
+			<-reviews
+		}
+	}()
 	review := func(sha string) {
 		switch {
 		case rec.PRFeedback && !reviewKinds[qr.q.AgentKind]:
@@ -1074,26 +1082,39 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				saidNoReview = true
 				qr.logf("build %s: no review after the ship: %s's read-only mode is not trusted to stop a push", runID, qr.q.AgentKind)
 			}
-		case !rec.PRFeedback || sha == "" || sha == rec.ReviewedSHA:
+		case !rec.PRFeedback || sha == "" || sha == rec.ReviewedSHA || rec.Reviews >= maxReviews:
 		case reviewing:
 			reviewNext = sha
 		default:
-			// Recorded before it starts: a restart mid-review does not
-			// spend a second one on the same head.
-			rec.ReviewedSHA, reviewing = sha, true
-			qr.saveBuild(rec)
 			// The pull request's base as Ship opened it (ship.go), else the
 			// commit the branch was cut from; never a guessed branch.
 			base := rec.BaseSHA
 			if strings.HasPrefix(rec.BaseRef, "origin/") {
 				base = rec.BaseRef
 			}
-			// The queue's model: plan_model is an OpenCode "<provider>/<id>"
-			// (RunSpec.PlanModel), which no agent here reads.
-			rs, choice := spec, qr.runModelChoice()
-			rs.Effort = choice.Effort
+			diff, err := reviewDiff(ctx, wt, base, sha)
+			if err != nil {
+				qr.logf("build %s: reading the diff to review %s: %v", runID, sha, err)
+				post(elk.Progress{Kind: elk.ProgressStep, Body: "The review of the pushed changes didn't run."})
+				return
+			}
+			if strings.TrimSpace(diff) == "" {
+				return // nothing to review, and no review spent
+			}
+			// Recorded before it starts: a restart mid-review does not
+			// spend a second one on the same head.
+			rec.ReviewedSHA, reviewing = sha, true
+			rec.Reviews++
+			qr.saveBuild(rec)
+			// The model the build runs on (the claim's, or a switch), else
+			// the queue's.
+			model := spec.Model
+			if model == "" {
+				model = qr.runModelChoice().Model
+			}
+			rs := spec
 			go func() {
-				f, m, u, err := reviewBuild(reviewCtx, a, rs, wt.Dir, base, choice.Model)
+				f, m, u, err := reviewBuild(reviewCtx, a, rs, wt.Dir, base, sha, diff, model)
 				reviews <- reviewed{sha, f, m, u, err}
 			}()
 		}

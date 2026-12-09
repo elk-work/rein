@@ -270,3 +270,20 @@ func TestShipBodyClosesFinishedTasks(t *testing.T) {
 		t.Errorf("body = %s", log)
 	}
 }
+
+// The reviewer reads exactly the pushed range, through the source
+// repository's git records.
+func TestReviewDiffReadsThePushedRange(t *testing.T) {
+	r := newShipRig(t)
+	got := r.ship()
+	writeMode(t, filepath.Join(r.wt.Dir, "later.css"), "p{}\n", 0o644)
+	sh(t, r.wt.Dir, "add", "-A")
+	sh(t, r.wt.Dir, "commit", "-qm", "after the push")
+	diff, err := reviewDiff(context.Background(), r.wt, "origin/main", got.HeadSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diff, "+++ b/dark.css") || strings.Contains(diff, "later.css") {
+		t.Errorf("diff = %q", diff)
+	}
+}

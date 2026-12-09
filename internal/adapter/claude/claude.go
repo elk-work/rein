@@ -592,6 +592,11 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 		// no --append-system-prompt-file at 2.1.251.
 		args = append(args, "--append-system-prompt", spec.SystemPrompt)
 	}
+	if spec.NoTools {
+		// Removes every built-in tool, not only their approval (login.go
+		// does the same; measured on 2.1.340 for a build's review).
+		args = append(args, "--tools", "")
+	}
 	if len(spec.AllowedTools) > 0 {
 		args = append(args, "--allowedTools")
 		args = append(args, spec.AllowedTools...)
@@ -668,7 +673,14 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 	// unaffected either way, because --settings is not one of the sources.
 	// Subscription login also survives, because auth is not a setting: all four
 	// probe combinations exited success on a subscription login.
-	args = append(args, "--setting-sources", a.settingSources())
+	sources := a.settingSources()
+	if spec.NoProjectSettings {
+		// Not even the repository's checked-in hooks, which the agent
+		// building in it can edit. Rein's own watchdog hooks below still
+		// run: --settings is not a source (probe, 2.1.340, B4 fix round 1).
+		sources = ""
+	}
+	args = append(args, "--setting-sources", sources)
 
 	// One --settings file carries both what Rein adds: the deny rules that
 	// keep the session out of the person's own folders unless the queue

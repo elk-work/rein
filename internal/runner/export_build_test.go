@@ -60,3 +60,13 @@ func SetReviewKinds(kinds ...string) (restore func()) {
 	}
 	return func() { reviewKinds = old }
 }
+
+// SetReviewDiff replaces the reviewer's git diff with diff, and returns the
+// restore.
+func SetReviewDiff(diff func(base, sha string) string) (restore func()) {
+	old := reviewDiff
+	reviewDiff = func(_ context.Context, _ *worktree.Worktree, base, sha string) (string, error) {
+		return diff(base, sha), nil
+	}
+	return func() { reviewDiff = old }
+}
