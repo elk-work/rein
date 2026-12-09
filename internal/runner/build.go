@@ -1114,7 +1114,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			rs := spec
 			go func() {
-				f, m, u, err := reviewBuild(reviewCtx, a, rs, wt.Dir, base, sha, diff, model)
+				f, m, u, err := reviewBuild(reviewCtx, a, rs, base, sha, diff, model)
 				reviews <- reviewed{sha, f, m, u, err}
 			}()
 		}
