@@ -299,7 +299,7 @@ func TestProfileKeepsGitsPointers(t *testing.T) {
 	entry := filepath.Join(main, ".git", "worktrees", "linked")
 	read := func(p string) string { b, _ := os.ReadFile(p); return string(b) }
 	dotGit, commondir := read(filepath.Join(work, ".git")), read(filepath.Join(entry, "commondir"))
-	for _, p := range []string{filepath.Join(work, ".git"), filepath.Join(entry, "commondir"), filepath.Join(entry, "config.worktree")} {
+	for _, p := range []string{filepath.Join(entry, "config.worktree"), filepath.Join(entry, "commondir"), filepath.Join(work, ".git")} {
 		for _, script := range []string{
 			"echo x > " + p,
 			"echo x > t && mv -f t " + p,
