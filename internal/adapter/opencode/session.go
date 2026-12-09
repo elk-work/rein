@@ -469,7 +469,7 @@ func (s *session) turn(text, mode, goal string) {
 			// failure, never "Done for now" (as acp's stopStatus).
 			te.Failed = true
 			if te.Text == "" {
-				te.Text = "OpenCode ended the turn with stop reason " + strconv.Quote(res.StopReason) + "."
+				te.Text = "The agent ended the turn with stop reason " + strconv.Quote(res.StopReason) + "."
 			}
 		}
 		te.Goal = s.goalAtTurnEnd()
@@ -774,7 +774,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 		_ = json.Unmarshal(tc.RawInput, &in)
 		if in.Command != "" {
 			dir := orString(in.Workdir, in.Cwd)
-			kind = askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
+			kind = askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseTracked, dir, in.Command)
 			unattended = askpolicy.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
 			leaves = askpolicy.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
 			sends = askpolicy.SendsAs(leaves, in.Command)

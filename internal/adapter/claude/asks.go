@@ -152,7 +152,7 @@ func (s *Session) writeControl(id string, body map[string]any, errText string) e
 // once per session (askpolicy.TrackedAt).
 func (s *Session) trackedAtBase() func(string) bool {
 	if s.atBase == nil {
-		s.atBase = askpolicy.TrackedAt(s.spec.WorktreeDir, s.spec.BaseSHA)
+		s.atBase = askpolicy.TrackedAt(s.spec.BaseTracked)
 	}
 	return s.atBase
 }

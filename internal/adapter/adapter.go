@@ -237,10 +237,19 @@ type RunSpec struct {
 	// ResumeID is empty, so the caller knows it before the first event.
 	SessionID string
 
-	// BaseSHA is the commit the live session's worktree was cut from. What
-	// was tracked there existed before the build; asks read it (deletes of
-	// what was there ask, deletes of what the build made do not).
+	// BaseSHA is the commit the live session's worktree was cut from.
 	BaseSHA string
+	// BaseTracked is every path tracked at BaseSHA, read by the runner
+	// through the source repository's own git (worktree.TrackedAtBase), never
+	// through the worktree: what existed before the build. Asks read it
+	// (deletes of what was there ask, deletes of what the build made do
+	// not). Nil is unknown, and everything counts as existing.
+	BaseTracked []string
+	// RepoLists is the repository's own permission lists, "deny" and "ask"
+	// only, from its .claude/settings.json as committed at the base commit,
+	// read by the runner once before the first session through the source
+	// repository's own git. Adapters run no git for them.
+	RepoLists map[string][]string
 	// CostBaseline is already reported cumulative cost for ResumeID.
 	CostBaseline float64
 

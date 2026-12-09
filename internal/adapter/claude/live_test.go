@@ -500,25 +500,14 @@ func TestInterruptWithdrawsOpenAsk(t *testing.T) {
 	}
 }
 
-// A delete asks only for what was tracked at the build's base commit.
+// A delete asks only for what was tracked at the build's base commit, as the
+// runner read it (spec.BaseTracked).
 func TestDeleteAsksOnlyForWhatExistedBeforeTheBuild(t *testing.T) {
 	wt := t.TempDir()
-	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"}} {
-		if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-	}
-	_ = os.WriteFile(filepath.Join(wt, "old.txt"), []byte("x"), 0o600)
-	for _, args := range [][]string{{"add", "old.txt"}, {"-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "y"}} {
-		if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-	}
-	base, _ := exec.Command("git", "-C", wt, "rev-parse", "HEAD").Output()
 	log := filepath.Join(t.TempDir(), "responses")
 	s := startLive(t, liveStub(t, `if [ "$n" = 1 ]; then echo '`+canUse("r1", "rm new.txt")+`'; else echo '`+canUse("r2", "rm old.txt")+`'; fi`,
 		onResponse(log, `echo '`+liveResult("done")+`'`)),
-		adapter.RunSpec{WorktreeDir: wt, BaseSHA: strings.TrimSpace(string(base))})
+		adapter.RunSpec{WorktreeDir: wt, BaseTracked: []string{"old.txt"}})
 	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd, adapter.EventPermissionRequest); ev.Kind != adapter.EventTurnEnd {
 		t.Fatal("deleting a file the build made asked")
 	}

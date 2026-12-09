@@ -422,6 +422,9 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	})
 	qr.trace.worktreeReady()
 	spec.WorktreeDir = wt.Dir
+	// The repository's deny and ask lists, read at the base before the
+	// session through the source repository's own git (repoLists).
+	spec.RepoLists = repoLists(ctx, wt, qr.logf)
 	spec.SystemPrompt = runSystemPrompt(qr.q, cycle) + "\n\n### Declared environment capabilities — preflight list\n" + strings.Join(host.Names(), ", ") + "\n\n" + deliveryInstructions(wt, wo, qr.q.LandOrDefault())
 	if !qr.r.opts.Hosted {
 		// Repositories the packet declares, or the direction's workflow

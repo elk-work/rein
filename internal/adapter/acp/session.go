@@ -795,7 +795,7 @@ func (s *Session) classify(kind string, input json.RawMessage) (ask string, unat
 	case kind == "execute" && in.Command != "":
 		dir := orString(in.Cwd, in.Workdir)
 		leaves := askpolicy.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
-		return askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command),
+		return askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseTracked, dir, in.Command),
 			askpolicy.ShellUnattended(s.spec.WorktreeDir, dir, in.Command), askpolicy.SendsAs(leaves, in.Command)
 	case kind == "fetch":
 		return askpolicy.Network, askpolicy.PlainURL(in.URL), ""

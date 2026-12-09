@@ -42,7 +42,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,7 +55,6 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/adapter/sandbox"
 	"github.com/elk-work/rein/internal/power"
-	"github.com/elk-work/rein/internal/worktree"
 )
 
 // Kind is the agent kind this adapter registers under.
@@ -647,7 +645,7 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 	// them (Elk #1832), the repository's own permission lists, and the
 	// watchdog's hooks.
 	settings := map[string]any{}
-	perms := repoPermissions(spec.WorktreeDir, spec.BaseSHA)
+	perms := repoPermissions(spec)
 	if !spec.PersonalFolders {
 		home, _ := os.UserHomeDir() // unknown home: every rule, no exception
 		deny := personalFolderDeniesForRun(home, spec.WorktreeDir)
@@ -684,102 +682,28 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 	return args, nil
 }
 
-// repoPermissions is the deny and ask lists of the repository's
-// .claude/settings.json as committed at base, the build's base commit, and
-// nothing else of that file: its hooks, env, apiKeyHelper, defaultMode and
-// the rest are never loaded (buildArgs).
-//
-//   - Never allow. Claude Code decides an allow rule before it asks Rein, so a
-//     repository's `allow: ["Bash(git push:*)"]` pushed with no ask (B7
-//     review). Deny and ask can only tighten.
-//   - Never the working tree, which the agent can edit and link elsewhere:
-//     the blob at the base sha, read through git with [worktree.SafeGit].
-//     No base (a Do run), or no file at it, is no repository lists.
-//   - Keys by their exact names, as Claude Code's JSON parser reads them. A
-//     key Go would fold into one of them ("Deny", "PERMISSIONS") makes the
-//     file one Rein cannot read the way Claude Code would.
-//   - A rule anchored at the project root, `Read(/x)`, is rewritten to the
-//     worktree's own absolute path: in Rein's --settings file `/x` would
-//     resolve elsewhere, and the deny would silently stop applying (probe).
-//
-// A file Rein cannot read is passed over with a log line; Rein's own denies
-// still apply. settings.local.json is never read.
-func repoPermissions(wt, base string) map[string][]string {
+// repoPermissions is the repository's deny and ask lists, as the runner
+// read them at the base commit before the first session (spec.RepoLists;
+// this adapter runs no git for them), copied so the spec's own are not
+// touched. A rule anchored at the project root, `Read(/x)`, is rewritten to
+// the worktree's own absolute path: in Rein's --settings file `/x` would
+// resolve elsewhere, and the deny would silently stop applying (probe).
+func repoPermissions(spec adapter.RunSpec) map[string][]string {
 	out := map[string][]string{}
-	if !commitSHA.MatchString(base) {
-		return out
-	}
-	cmd := exec.Command("git", worktree.SafeGit("-C", wt, "cat-file", "blob", base+":.claude/settings.json")...)
-	blob, err := cmd.Output()
-	if err != nil {
-		return out // no file at the base
-	}
-	lists, ok := exactLists(blob)
-	if !ok {
-		log.Printf("claude: .claude/settings.json at %s is not settings Rein can read; its permission lists are not applied", base)
-		return out
-	}
-	root := wt
-	if r, err := filepath.EvalSymlinks(wt); err == nil {
+	root := spec.WorktreeDir
+	if r, err := filepath.EvalSymlinks(root); err == nil {
 		root = r
 	}
-	for name, rules := range lists {
-		for i, r := range rules {
-			rules[i] = anchorRule(r, root)
+	for _, name := range []string{"deny", "ask"} {
+		for _, r := range spec.RepoLists[name] {
+			out[name] = append(out[name], anchorRule(r, root))
 		}
-		out[name] = rules
 	}
 	return out
 }
 
 // addDirClaudeMD makes Claude Code read CLAUDE.md in an --add-dir folder.
 const addDirClaudeMD = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
-
-// commitSHA is a full commit id, never a ref the agent could move.
-var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
-
-// exactLists reads permissions.deny and permissions.ask by their exact names;
-// ok is false for a file that does not parse, a list that is not strings, or
-// a case variant of any key on the way.
-func exactLists(blob []byte) (map[string][]string, bool) {
-	folded := func(m map[string]json.RawMessage, names ...string) bool {
-		for k := range m {
-			for _, n := range names {
-				if k != n && strings.EqualFold(k, n) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	var top map[string]json.RawMessage
-	if json.Unmarshal(blob, &top) != nil || folded(top, "permissions") {
-		return nil, false
-	}
-	out := map[string][]string{}
-	raw, ok := top["permissions"]
-	if !ok || string(raw) == "null" {
-		return out, true
-	}
-	var perms map[string]json.RawMessage
-	if json.Unmarshal(raw, &perms) != nil || folded(perms, "allow", "deny", "ask") {
-		return nil, false
-	}
-	for _, name := range []string{"deny", "ask"} {
-		raw, ok := perms[name]
-		if !ok || string(raw) == "null" {
-			continue
-		}
-		var rules []string
-		if json.Unmarshal(raw, &rules) != nil {
-			return nil, false
-		}
-		if len(rules) > 0 {
-			out[name] = rules
-		}
-	}
-	return out, true
-}
 
 // anchorRule rewrites a path rule anchored at the project root, Tool(/x), to
 // Tool(//<root>/x); any other rule is returned as it is.

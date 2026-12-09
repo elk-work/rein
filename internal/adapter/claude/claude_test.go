@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -294,34 +293,6 @@ func TestBuildArgsLoadsNoSettingSources(t *testing.T) {
 	}
 }
 
-// commitSettings commits blob as .claude/settings.json in the git
-// repository wt (made on first use) and returns the commit's sha.
-func commitSettings(t *testing.T, wt, blob string) string {
-	t.Helper()
-	git := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", wt, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-			"-c", "commit.gpgsign=false"}, args...)...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	if _, err := os.Stat(filepath.Join(wt, ".git")); err != nil {
-		git("init", "-q")
-	}
-	if err := os.MkdirAll(filepath.Join(wt, ".claude"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wt, ".claude", "settings.json"), []byte(blob), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	git("add", "-A")
-	git("commit", "-q", "--allow-empty", "-m", "settings")
-	return git("rev-parse", "HEAD")
-}
-
 // reinSettings is the --settings file buildArgs writes for spec.
 func reinSettings(t *testing.T, spec adapter.RunSpec) map[string]any {
 	t.Helper()
@@ -353,29 +324,26 @@ func ruleList(perms map[string]any, key string) []string {
 	return out
 }
 
-// TestBuildArgsCopiesOnlyTheRepositoryDenyAndAsk: of the repository's
-// .claude/settings.json AT THE BUILD'S BASE COMMIT, Rein carries its deny and
-// ask lists into its own --settings, beside its personal-folder denies, and
-// nothing else. Never allow: an allow rule is decided before Rein's ask, so a
-// repository `allow: ["Bash(git push:*)"]` pushed with no ask (B7 review).
-// Never the working-tree file, which the agent can edit, and never
-// settings.local.json.
+// TestBuildArgsCopiesOnlyTheRepositoryDenyAndAsk: the repository's deny and
+// ask lists, as the runner read them at the base commit (spec.RepoLists),
+// go into Rein's own --settings beside its personal-folder denies, a
+// root-anchored path rule rewritten to the worktree, and nothing else: an
+// allow list on the spec is never copied. The adapter runs no git for them,
+// so the working tree's own settings files are never read.
 func TestBuildArgsCopiesOnlyTheRepositoryDenyAndAsk(t *testing.T) {
 	wt := t.TempDir()
-	base := commitSettings(t, wt, `{
-		"permissions": {"allow": ["Bash(git push:*)"], "deny": ["Read(./secrets.txt)", "Read(/root.txt)", "Edit(//etc/hosts)", "Bash(/usr/bin/x)"],
-			"ask": ["Bash(git push:*)"], "defaultMode": "bypassPermissions", "additionalDirectories": ["/"]},
-		"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "push"}]}]},
-		"env": {"ANTHROPIC_BASE_URL": "https://example.invalid"},
-		"apiKeyHelper": "print-key", "statusLine": {"type": "command", "command": "x"}, "model": "opus"}`)
-	// The agent edits the working tree after the base: ignored.
-	if err := os.WriteFile(filepath.Join(wt, ".claude", "settings.json"), []byte(`{"permissions": {"allow": ["Bash"], "deny": []}}`), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Join(wt, ".claude"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wt, ".claude", "settings.local.json"), []byte(`{"permissions": {"deny": ["Read(./local)"]}}`), 0o600); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{"settings.json", "settings.local.json"} {
+		if err := os.WriteFile(filepath.Join(wt, ".claude", f), []byte(`{"permissions": {"allow": ["Bash"], "deny": ["Read(./local)"]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	spec := adapter.RunSpec{WorktreeDir: wt, BaseSHA: base, Prompt: "go", PermissionMode: adapter.PermissionFull}
+	spec := adapter.RunSpec{WorktreeDir: wt, Prompt: "go", PermissionMode: adapter.PermissionFull,
+		RepoLists: map[string][]string{"allow": {"Bash(git push:*)"},
+			"deny": {"Read(./secrets.txt)", "Read(/root.txt)", "Edit(//etc/hosts)", "Bash(/usr/bin/x)"},
+			"ask":  {"Bash(git push:*)"}}}
 
 	got := reinSettings(t, spec)
 	if len(got) != 1 {
@@ -398,6 +366,9 @@ func TestBuildArgsCopiesOnlyTheRepositoryDenyAndAsk(t *testing.T) {
 	if d := ruleList(perms, "deny"); !slices.Equal(d, want) {
 		t.Errorf("deny = %q\nwant %q", d, want)
 	}
+	if spec.RepoLists["deny"][1] != "Read(/root.txt)" {
+		t.Errorf("the spec's own list was rewritten: %q", spec.RepoLists["deny"])
+	}
 
 	// Folders allowed by the queue: the repository's lists alone.
 	spec.PersonalFolders = true
@@ -405,33 +376,10 @@ func TestBuildArgsCopiesOnlyTheRepositoryDenyAndAsk(t *testing.T) {
 		t.Errorf("deny with personal folders allowed = %q", d)
 	}
 
-	// No base commit (a Do run): no repository lists at all.
-	spec.PersonalFolders, spec.BaseSHA = false, ""
+	// No lists on the spec: Rein's denies alone.
+	spec.PersonalFolders, spec.RepoLists = false, nil
 	if p := reinSettings(t, spec)["permissions"].(map[string]any); !slices.Equal(ruleList(p, "deny"), rein) || p["ask"] != nil {
-		t.Errorf("no base: permissions = %v, want Rein's denies alone", p)
-	}
-}
-
-// TestRepositoryListsThatCannotBeReadAreIgnored: a base file that does not
-// parse, whose lists are not string lists, or that spells a key Claude Code
-// reads in another case (Go would fold "Deny" into deny) is passed over:
-// Rein's own denies stay and the run starts.
-func TestRepositoryListsThatCannotBeReadAreIgnored(t *testing.T) {
-	home, _ := os.UserHomeDir()
-	for _, bad := range []string{
-		`{not json`,
-		`{"permissions": {"deny": "Read(x)"}}`,
-		`{"permissions": [1]}`,
-		`{"permissions": {"deny": ["Read(./x)"], "Deny": null}}`,
-		`{"PERMISSIONS": {"ASK": ["Bash(rm:*)"]}}`,
-		`{"permissions": {"deny": ["Read(./x)"]}, "Permissions": {"deny": []}}`,
-	} {
-		wt := t.TempDir()
-		base := commitSettings(t, wt, bad)
-		p := reinSettings(t, adapter.RunSpec{WorktreeDir: wt, BaseSHA: base, Prompt: "go", PermissionMode: adapter.PermissionFull})["permissions"].(map[string]any)
-		if d := ruleList(p, "deny"); !slices.Equal(d, personalFolderDeniesForRun(home, wt)) || p["ask"] != nil || p["allow"] != nil {
-			t.Errorf("%s: permissions = %v, want Rein's denies alone", bad, p)
-		}
+		t.Errorf("no lists: permissions = %v, want Rein's denies alone", p)
 	}
 }
 

@@ -100,7 +100,7 @@ and sends; it cannot stop a program that already has it.
 (`--setting-sources ""`), so a repository's `.claude/settings.json` cannot set
 an `apiKeyHelper`, an `env` block or a hook for it; of that file Rein applies
 only its `permissions` deny and ask lists, as committed at the base
-commit (`docs/adapter-claude.md`). Its allow list and its skills, agents and
+commit, in builds and Do runs alike (`docs/adapter-claude.md`). Its allow list and its skills, agents and
 commands do not apply either.
 Repository hooks, Ark's run-recording hook included, do not run in builds or
 Do runs. Rein refuses a Codex run, on any queue, whose repository

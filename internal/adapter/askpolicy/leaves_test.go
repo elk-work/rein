@@ -102,7 +102,7 @@ func TestIndirectLeaves(t *testing.T) {
 	// Each named one asks already, in every mode; the scan decides only
 	// whether a sandboxed build on auto answers it unasked.
 	for cmd, want := range map[string]bool{"npm run deploy": true, "make deploy": true, "./deploy.sh": true, "git p": true} {
-		if k := ShellAsk(wt, "", "", cmd); (k != "") != want {
+		if k := ShellAsk(wt, nil, "", cmd); (k != "") != want {
 			t.Errorf("ShellAsk(%q) = %q", cmd, k)
 		}
 	}
@@ -110,7 +110,7 @@ func TestIndirectLeaves(t *testing.T) {
 	// run free, as before (the re-check of rein#129).
 	for _, cmd := range []string{"grep -rn push src", "ls scripts/upload", "git log --grep upload",
 		`git commit -m "Add push notifications"`} {
-		if k := ShellAsk(wt, "", "", cmd); k != "" {
+		if k := ShellAsk(wt, nil, "", cmd); k != "" {
 			t.Errorf("ShellAsk(%q) = %q, want it free", cmd, k)
 		}
 	}
