@@ -129,10 +129,12 @@ func (a *Adapter) Manifest() adapter.Manifest {
 			"the packet's servers: every session runs under a private GROK_HOME, so " +
 			"the developer's own config.toml servers — the Elk connector that " +
 			"submitted a deliverable under his identity — do not load " +
-			"(ark:rein#21, home.go). Live builds are off (LiveSessions is false): a build " +
-			"runs in full mode, which Grok can only express as yoloMode, so its asks, a " +
-			"git push included, would never arrive. Enabling them needs a probe of the " +
-			"real agent showing asks without yoloMode.",
+			"(ark:rein#21, home.go). Live builds are on, in yolo mode: every action is " +
+			"approved, a push or an upload included, because Grok has no way to ask " +
+			"outside yoloMode; that is a named exception, and the sandbox is what " +
+			"bounds it. Live builds run only on macOS for now, where sandbox-exec " +
+			"fails before Grok starts if the sandbox does not apply; Linux and " +
+			"Windows are refused until a Linux probe of a released Grok is recorded.",
 	}
 }
 
@@ -272,6 +274,11 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err != nil {
 		return nil, err
 	}
+	if spec.Live {
+		if err := liveSandboxRefusal(hostOS); err != nil {
+			return nil, err
+		}
+	}
 	// Do not silently weaken a caller's explicit profile, nor permit an
 	// override such as off to bypass the advertised permission boundary.
 	if profile, set := spec.Env[sandboxEnv]; set && profile != mode.sandboxProfile {
@@ -302,12 +309,29 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	return s, nil
 }
 
-// LiveSessions implements [adapter.LiveCapable]: false. A build runs in full
-// mode, and full is yoloMode, Grok's only way to stop asking; so a live build
-// would never ask, not even for a git push, which must always ask. The live
-// path (acp.Session) is there; turning it on needs a probe of the real agent
-// showing asks without yoloMode.
-func (a *Adapter) LiveSessions() bool { return false }
+// LiveSessions implements [adapter.LiveCapable]: true. A live Grok build runs
+// with every action approved (yoloMode, Grok's only way to stop asking),
+// inside the sandbox: the person picking Grok picks that. It is a named
+// exception to asking before a push or upload. Start refuses a live build
+// off macOS; see liveSandboxRefusal.
+func (a *Adapter) LiveSessions() bool { return true }
+
+// hostOS is the platform the sandbox is chosen for; tests replace it.
+var hostOS = runtime.GOOS
+
+// liveSandboxRefusal is non-nil wherever Rein cannot show the sandbox is on.
+// Only macOS qualifies: the whole agent runs under sandbox-exec, which fails
+// before Grok starts if the profile does not apply. Linux leans on Grok's own
+// bubblewrap refusal, never observed against a released Grok, and Windows has
+// no Grok sandbox. Allow Linux once a probe of a released Grok is recorded.
+func liveSandboxRefusal(goos string) error {
+	if goos == "darwin" {
+		return nil
+	}
+	return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "Grok builds approve every action, " +
+		"so they need a sandbox this computer cannot confirm. For now they run only on a Mac. " +
+		"Pick another agent for this build."}
+}
 
 // permissionMode is how one Rein mode is expressed to Grok: a sandbox profile
 // for the process, and the session `_meta` flags.

@@ -2,6 +2,7 @@ package grok
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -23,10 +24,41 @@ func (w exitOnClose) Close() error {
 	return err
 }
 
-// Live builds are off: full mode is yoloMode, so a build would never ask.
-func TestGrokServesNoLiveBuilds(t *testing.T) {
-	if live, ok := adapter.Adapter(New()).(adapter.LiveCapable); ok && live.LiveSessions() {
-		t.Fatal("grok serves live builds, whose asks would never arrive")
+// Live builds are on: full is yolo inside the sandbox, a named exception.
+func TestGrokServesLiveBuilds(t *testing.T) {
+	if live, ok := adapter.Adapter(New()).(adapter.LiveCapable); !ok || !live.LiveSessions() {
+		t.Fatal("grok does not serve live builds")
+	}
+}
+
+// Live Grok runs on macOS only: elsewhere Rein cannot show the sandbox is on,
+// so the build is refused before any process starts, with a line the person
+// sees (a *adapter.Refusal).
+func TestLiveStartRefusedOffMac(t *testing.T) {
+	old := hostOS
+	defer func() { hostOS = old }()
+	for _, goos := range []string{"windows", "linux"} {
+		hostOS = goos
+		a := New()
+		a.spawn = func(context.Context, adapter.RunSpec) (*process, error) {
+			t.Fatal("a process started without a confirmed sandbox")
+			return nil, nil
+		}
+		spec := baseSpec(adapter.PermissionFull)
+		spec.Live = true
+		_, err := a.Start(context.Background(), spec)
+		var ref *adapter.Refusal
+		if !errors.As(err, &ref) || !errors.Is(err, adapter.ErrNotSupported) {
+			t.Fatalf("%s: Start = %v, want a Refusal wrapping ErrNotSupported", goos, err)
+		}
+		if !strings.Contains(ref.Line, "only on a Mac") {
+			t.Errorf("%s: line %q does not say Mac only", goos, ref.Line)
+		}
+		for _, bad := range []string{"Rein", "OpenCode", "runtime"} {
+			if strings.Contains(ref.Line, bad) {
+				t.Errorf("line %q mentions %s", ref.Line, bad)
+			}
+		}
 	}
 }
 
@@ -35,6 +67,10 @@ func TestGrokServesNoLiveBuilds(t *testing.T) {
 // stays open until it is interrupted. No multi-turn recording of Grok
 // exists, so this replays the one-turn pong.
 func TestLiveSessionOutlivesItsTurn(t *testing.T) {
+	// A replayed process stands in for the sandbox; other platforms refuse.
+	old := hostOS
+	defer func() { hostOS = old }()
+	hostOS = "darwin"
 	a, _ := replayAdapter(t, "pong.jsonl")
 	inner := a.spawn
 	a.spawn = func(ctx context.Context, spec adapter.RunSpec) (*process, error) {
