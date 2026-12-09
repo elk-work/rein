@@ -57,7 +57,7 @@ func TestProfileWrites(t *testing.T) {
 	for k, v := range CacheEnv(cache) {
 		env = append(env, k+"="+v)
 	}
-	profile, err := Profile(ctx, work, []string{cache}, nil)
+	profile, err := Profile(ctx, work, "", []string{cache}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,11 +163,11 @@ func TestRootsStayPut(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	profile, err := Profile(ctx, work, []string{cache}, nil)
+	profile, err := Profile(ctx, work, "", []string{cache}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	git, _ := GitWritePaths(ctx, work)
+	git, _ := GitWritePaths(ctx, work, "")
 	elsewhere := filepath.Join(root, "elsewhere")
 	if err := os.MkdirAll(elsewhere, 0o700); err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestRootsStayPut(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(common, "packed-refs")); err != nil {
 		t.Fatal(err)
 	}
-	planted, err := Profile(ctx, work, []string{cache}, nil)
+	planted, err := Profile(ctx, work, "", []string{cache}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestRootsStayPut(t *testing.T) {
 	if err := os.Symlink("sub", filepath.Join(work, ".claude")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Profile(ctx, work, []string{cache}, nil); !errors.Is(err, ErrSymlinkRoot) {
+	if _, err := Profile(ctx, work, "", []string{cache}, nil); !errors.Is(err, ErrSymlinkRoot) {
 		t.Errorf("a linked .claude: %v, want ErrSymlinkRoot", err)
 	}
 	_ = os.Remove(filepath.Join(work, ".claude"))
@@ -242,13 +242,13 @@ func TestRootsStayPut(t *testing.T) {
 	if err := os.Symlink(elsewhere, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Profile(ctx, work, []string{link}, nil); !errors.Is(err, ErrSymlinkRoot) {
+	if _, err := Profile(ctx, work, "", []string{link}, nil); !errors.Is(err, ErrSymlinkRoot) {
 		t.Errorf("a linked cache root: %v, want ErrSymlinkRoot", err)
 	}
 	if err := os.Symlink(work, filepath.Join(root, "worklink")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Profile(ctx, filepath.Join(root, "worklink"), nil, nil); !errors.Is(err, ErrSymlinkRoot) {
+	if _, err := Profile(ctx, filepath.Join(root, "worklink"), "", nil, nil); !errors.Is(err, ErrSymlinkRoot) {
 		t.Errorf("a linked worktree: %v, want ErrSymlinkRoot", err)
 	}
 }

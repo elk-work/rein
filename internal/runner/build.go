@@ -97,8 +97,13 @@ type buildRecord struct {
 	Branch      string `json:"branch"`
 	Repo        string `json:"repo"`
 	BaseSHA     string `json:"base_sha"`
-	Queue       string `json:"queue"`
-	Cursor      int    `json:"cursor"`
+	// RepoLists is the repository's deny and ask lists at BaseSHA
+	// (repoLists), read once before the first session; ListsRead says they
+	// were, so a record from before them is read once on its next start.
+	RepoLists map[string][]string `json:"repo_lists,omitempty"`
+	ListsRead bool                `json:"lists_read,omitempty"`
+	Queue     string              `json:"queue"`
+	Cursor    int                 `json:"cursor"`
 	// AskStep is the step the open ask landed on, 0 when none is open: what
 	// run_inbox's ask_step takes, and, after a restart, an ask the dead
 	// session took with it, which nobody can answer now.
@@ -573,6 +578,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			rec.GoalRev--
 		}
 	}
+	if !rec.ListsRead { // a failed read is tried again at the next session
+		rec.RepoLists, rec.ListsRead = repoLists(ctx, wt, qr.logf)
+	}
 	qr.saveBuild(rec)
 	if err := prepareShots(ctx, wt); err != nil {
 		qr.logf("build %s: preparing %s: %v", runID, shotsDir, err)
@@ -590,6 +598,12 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
 		Queue:    qr.q.Name, Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
 		Live: true, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir, Sandbox: sandboxFor(rec.Autonomy),
+		RepoLists: rec.RepoLists, SourceRepo: rec.Repo,
+	}
+	if tracked, err := wt.TrackedAtBase(ctx); err == nil {
+		spec.BaseTracked = tracked
+	} else {
+		qr.logf("build %s: reading what the base commit tracks: %v; every delete asks", runID, err)
 	}
 	if qr.q.AgentKind == opencodeKind {
 		spec.Model, spec.PlanModel, spec.ProviderKeys = model, planModel, providerKeys
@@ -1082,6 +1096,11 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				saidNoReview = true
 				qr.logf("build %s: no review after the ship: %s's read-only mode is not trusted to stop a push", runID, qr.q.AgentKind)
 			}
+		case rec.PRFeedback && !reviewSandboxed():
+			if !saidNoReview {
+				saidNoReview = true
+				qr.logf("build %s: no review after the ship: this machine cannot run it in the write sandbox", runID)
+			}
 		case !rec.PRFeedback || sha == "" || sha == rec.ReviewedSHA || rec.Reviews >= maxReviews:
 		case reviewing:
 			reviewNext = sha
@@ -1114,7 +1133,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			}
 			rs := spec
 			go func() {
-				f, m, u, err := reviewBuild(reviewCtx, a, rs, wt.Dir, base, sha, diff, model)
+				f, m, u, err := reviewBuild(reviewCtx, a, rs, base, sha, diff, model)
 				reviews <- reviewed{sha, f, m, u, err}
 			}()
 		}

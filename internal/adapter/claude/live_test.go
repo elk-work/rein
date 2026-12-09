@@ -331,8 +331,30 @@ func TestLimitTurnEndCarriesResetTime(t *testing.T) {
 	if ev.TurnEnd.LimitUntil.Unix() != reset {
 		t.Errorf("LimitUntil = %v, want %v", ev.TurnEnd.LimitUntil, time.Unix(reset, 0))
 	}
-	if ev.TurnEnd.Stopped {
-		t.Error("a limit turn read as a stop")
+	if ev.TurnEnd.Stopped || ev.TurnEnd.Failed {
+		t.Errorf("a limit turn read as a stop or a failure: %+v", ev.TurnEnd)
+	}
+}
+
+// The session's environment carries the switch that makes --add-dir load the
+// worktree's CLAUDE.md, which --setting-sources "" would otherwise drop.
+func TestSessionEnvLoadsTheWorktreesClaudeMD(t *testing.T) {
+	onUser := `printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"live-1","result":"md=%s"}\n' "$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"`
+	s := startLive(t, liveStub(t, onUser), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if ev.TurnEnd.Text != "md=1" {
+		t.Errorf("turn end text = %q, want md=1", ev.TurnEnd.Text)
+	}
+}
+
+// A turn that ends on an error result, with no Stop and no limit, is Failed:
+// the run loop must not report it as an ordinary "Done for now".
+func TestErrorTurnEndIsFailed(t *testing.T) {
+	failed := `{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"live-1","result":"boom"}`
+	s := startLive(t, liveStub(t, `echo '`+failed+`'`), adapter.RunSpec{})
+	ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd)
+	if !ev.TurnEnd.Failed || ev.TurnEnd.Stopped || !ev.TurnEnd.LimitUntil.IsZero() {
+		t.Errorf("turn end = %+v, want Failed", ev.TurnEnd)
 	}
 }
 
@@ -478,25 +500,14 @@ func TestInterruptWithdrawsOpenAsk(t *testing.T) {
 	}
 }
 
-// A delete asks only for what was tracked at the build's base commit.
+// A delete asks only for what was tracked at the build's base commit, as the
+// runner read it (spec.BaseTracked).
 func TestDeleteAsksOnlyForWhatExistedBeforeTheBuild(t *testing.T) {
 	wt := t.TempDir()
-	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"}} {
-		if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-	}
-	_ = os.WriteFile(filepath.Join(wt, "old.txt"), []byte("x"), 0o600)
-	for _, args := range [][]string{{"add", "old.txt"}, {"-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "y"}} {
-		if out, err := exec.Command("git", append([]string{"-C", wt}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-	}
-	base, _ := exec.Command("git", "-C", wt, "rev-parse", "HEAD").Output()
 	log := filepath.Join(t.TempDir(), "responses")
 	s := startLive(t, liveStub(t, `if [ "$n" = 1 ]; then echo '`+canUse("r1", "rm new.txt")+`'; else echo '`+canUse("r2", "rm old.txt")+`'; fi`,
 		onResponse(log, `echo '`+liveResult("done")+`'`)),
-		adapter.RunSpec{WorktreeDir: wt, BaseSHA: strings.TrimSpace(string(base))})
+		adapter.RunSpec{WorktreeDir: wt, BaseTracked: []string{"old.txt"}})
 	if ev := nextEvent(t, s, 10*time.Second, adapter.EventTurnEnd, adapter.EventPermissionRequest); ev.Kind != adapter.EventTurnEnd {
 		t.Fatal("deleting a file the build made asked")
 	}

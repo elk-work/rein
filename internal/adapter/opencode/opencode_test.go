@@ -666,11 +666,56 @@ func TestNonProviderErrorIsNotRefusal(t *testing.T) {
 	}
 	evs := until(t, s, adapter.EventTurnEnd)
 	te := evs[len(evs)-1].TurnEnd
-	if te.Refused {
-		t.Errorf("turn end = %+v, want no refusal for a non-provider error", te)
+	if te.Refused || !te.Failed {
+		t.Errorf("turn end = %+v, want a failure, not a refusal, for a non-provider error", te)
 	}
 	if !strings.HasPrefix(te.Text, "This request requires more credits") {
 		t.Errorf("turn end text = %q, want the error's words", te.Text)
+	}
+	closeSession(t, s)
+}
+
+// TestBuildStopReasonOtherThanEndTurnIsFailed: a build prompt that returns
+// with no error but stops for anything but end_turn (here the token limit)
+// ends the turn Failed, never "Done for now".
+func TestBuildStopReasonOtherThanEndTurnIsFailed(t *testing.T) {
+	edit := func(l string) string {
+		if strings.Contains(l, `"id":6,"result":{"stopReason":"end_turn"`) {
+			return strings.Replace(l, `"end_turn"`, `"max_tokens"`, 1)
+		}
+		return l
+	}
+	a, _ := replayAdapter(t, loadRecording(t, "plan-then-build", edit)...)
+	s, err := a.Start(t.Context(), liveSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if te := evs[len(evs)-1].TurnEnd; !te.Failed || te.Stopped {
+		t.Errorf("turn end = %+v, want Failed", te)
+	}
+	closeSession(t, s)
+}
+
+// TestRefusedGoalIsFailed: OpenCode refusing `/goal` ends the turn in its
+// words, Failed, never "Done for now".
+func TestRefusedGoalIsFailed(t *testing.T) {
+	edit := func(l string) string {
+		if strings.Contains(l, `"id":3,"result":{"stopReason":"end_turn"`) {
+			return `{"t":1,"dir":"agent","msg":{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error: goals are turned off"}}}`
+		}
+		return l
+	}
+	a, _ := replayAdapter(t, loadRecording(t, "goal", edit)...)
+	spec := liveSpec(t)
+	spec.Prompt, spec.PlanModel, spec.SystemPrompt = "", "", ""
+	s := idleSession(t, a, spec)
+	if err := any(s).(adapter.GoalSetter).SetGoal(t.Context(), "goal.txt exists in this folder and contains exactly the word done"); err != nil {
+		t.Fatal(err)
+	}
+	evs := until(t, s, adapter.EventTurnEnd)
+	if te := evs[len(evs)-1].TurnEnd; !te.Failed || te.Text != "goals are turned off" {
+		t.Errorf("turn end = %+v, want Failed in OpenCode's words", te)
 	}
 	closeSession(t, s)
 }

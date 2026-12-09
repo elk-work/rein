@@ -17,6 +17,10 @@ with asks answered by the spike (allowed, except where noted). Each session's
 first turn was an ordinary message; `/goal` went in as a later user message,
 the way a build sets one.
 
+(Since `ark:scout#5927`, 2026-12-08, builds pass `--setting-sources ""`
+instead of `project`: no repository hook runs in a build. This spike was run
+on `project`.)
+
 ## Verdict
 
 **`/goal` works under this argv.** Rein's `--settings` hooks and

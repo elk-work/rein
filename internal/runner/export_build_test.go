@@ -70,3 +70,10 @@ func SetReviewDiff(diff func(base, sha string) string) (restore func()) {
 	}
 	return func() { reviewDiff = old }
 }
+
+// SetReviewSandbox says whether this machine can sandbox a build's review.
+func SetReviewSandbox(can func() bool) (restore func()) {
+	old := reviewSandboxed
+	reviewSandboxed = can
+	return func() { reviewSandboxed = old }
+}

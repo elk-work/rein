@@ -608,6 +608,8 @@ func (s *Session) turnEnd(res *adapter.Result) *adapter.TurnEnd {
 		if rl := s.dec.rateLimit; rl != nil && rl.Exhausted && rl.ExhaustedUntil.After(time.Now()) {
 			te.LimitUntil = rl.ExhaustedUntil
 		}
+		// Neither a Stop nor a limit: an error, never "Done for now".
+		te.Failed = !te.Stopped && te.LimitUntil.IsZero()
 	}
 	return te
 }

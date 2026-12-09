@@ -55,7 +55,7 @@ func TestGitWritePathsLinkedWorktree(t *testing.T) {
 	git("init", main)
 	git("-C", main, "-c", "user.name=Rein Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial")
 	git("-C", main, "worktree", "add", "-b", "probe", work)
-	paths, err := sandbox.GitWritePaths(context.Background(), work)
+	paths, err := sandbox.GitWritePaths(context.Background(), work, main)
 	if err != nil {
 		t.Fatal(err)
 	}

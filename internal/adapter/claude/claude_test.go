@@ -270,53 +270,131 @@ func TestBuildArgsWithoutMCPIsStillIsolated(t *testing.T) {
 	}
 }
 
-// TestBuildArgsCutsTheDevelopersSettings covers the other half of ark:rein#21:
-// --strict-mcp-config stops MCP servers leaking, and nothing else. The
-// developer's hooks, plugins and skills arrive through the settings sources.
-func TestBuildArgsCutsTheDevelopersSettings(t *testing.T) {
-	spec := adapter.RunSpec{
-		WorktreeDir:    t.TempDir(),
-		Prompt:         "go",
-		PermissionMode: adapter.PermissionFull,
-	}
-
-	cases := []struct {
-		name    string
-		adapter *Adapter
-		want    string
-	}{{
-		name:    "by default the repository's own settings are kept",
-		adapter: &Adapter{DisableWatchdog: true},
-		want:    "project",
-	}, {
-		name:    "and a deployment can drop those too",
-		adapter: &Adapter{DisableWatchdog: true, SettingSources: NoSettingSources},
-		want:    "",
-	}, {
-		name:    "an explicit policy is passed through",
-		adapter: &Adapter{DisableWatchdog: true, SettingSources: "project,local"},
-		want:    "project,local",
-	}}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			args, err := tc.adapter.buildArgs(spec, "bypassPermissions", testSession(t))
+// TestBuildArgsLoadsNoSettingSources: every session, a live build's, a
+// one-turn Do run's and a review's, loads no settings file at all. The
+// repository's own .claude/settings.json is editable by the agent building
+// in it, so its hooks ran with the build's credentials (ark:scout#5927).
+func TestBuildArgsLoadsNoSettingSources(t *testing.T) {
+	for name, spec := range map[string]adapter.RunSpec{
+		"one turn": {Prompt: "go", PermissionMode: adapter.PermissionFull},
+		"live":     {Prompt: "go", PermissionMode: adapter.PermissionFull, Live: true, SessionID: "11111111-1111-4111-8111-111111111111"},
+		"review":   {Prompt: "go", PermissionMode: adapter.PermissionReadOnly, NoTools: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec.WorktreeDir = t.TempDir()
+			args, err := (&Adapter{DisableWatchdog: true}).buildArgs(spec, "bypassPermissions", testSession(t))
 			if err != nil {
 				t.Fatalf("buildArgs: %v", err)
 			}
-			i := slices.Index(args, "--setting-sources")
-			if i < 0 {
-				t.Fatalf("argv never limits the setting sources: %v", args)
-			}
-			if got := args[i+1]; got != tc.want {
-				t.Errorf("--setting-sources = %q, want %q", got, tc.want)
-			}
-			// `user` is the developer's own ~/.claude — the one source that
-			// must never come back by default.
-			if tc.adapter.SettingSources == "" && strings.Contains(args[i+1], "user") {
-				t.Error("the default loads the developer's own user settings")
+			if !containsSeq(args, []string{"--setting-sources", ""}) {
+				t.Errorf("argv loads setting sources: %q", args)
 			}
 		})
+	}
+}
+
+// reinSettings is the --settings file buildArgs writes for spec.
+func reinSettings(t *testing.T, spec adapter.RunSpec) map[string]any {
+	t.Helper()
+	args, err := (&Adapter{DisableWatchdog: true}).buildArgs(spec, "bypassPermissions", testSession(t))
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	i := slices.Index(args, "--settings")
+	if i < 0 {
+		t.Fatalf("no --settings: %q", args)
+	}
+	blob, err := os.ReadFile(args[i+1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(blob, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func ruleList(perms map[string]any, key string) []string {
+	var out []string
+	vs, _ := perms[key].([]any)
+	for _, v := range vs {
+		out = append(out, v.(string))
+	}
+	return out
+}
+
+// TestBuildArgsCopiesOnlyTheRepositoryDenyAndAsk: the repository's deny and
+// ask lists, as the runner read them at the base commit (spec.RepoLists),
+// go into Rein's own --settings beside its personal-folder denies, a
+// root-anchored path rule rewritten to the worktree, and nothing else: an
+// allow list on the spec is never copied. The adapter runs no git for them,
+// so the working tree's own settings files are never read.
+func TestBuildArgsCopiesOnlyTheRepositoryDenyAndAsk(t *testing.T) {
+	wt := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wt, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"settings.json", "settings.local.json"} {
+		if err := os.WriteFile(filepath.Join(wt, ".claude", f), []byte(`{"permissions": {"allow": ["Bash"], "deny": ["Read(./local)"]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec := adapter.RunSpec{WorktreeDir: wt, Prompt: "go", PermissionMode: adapter.PermissionFull,
+		RepoLists: map[string][]string{"allow": {"Bash(git push:*)"},
+			"deny": {"Read(./secrets.txt)", "Read(/root.txt)", "Edit(//etc/hosts)", "Bash(/usr/bin/x)"},
+			"ask":  {"Bash(git push:*)"}}}
+
+	got := reinSettings(t, spec)
+	if len(got) != 1 {
+		t.Errorf("--settings carries more than permissions: %v", got)
+	}
+	perms := got["permissions"].(map[string]any)
+	if perms["allow"] != nil || len(perms) != 2 {
+		t.Errorf("permissions = %v, want deny and ask only", perms)
+	}
+	if a := ruleList(perms, "ask"); !slices.Equal(a, []string{"Bash(git push:*)"}) {
+		t.Errorf("ask = %q", a)
+	}
+	resolved, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	rein := personalFolderDeniesForRun(home, wt)
+	want := append([]string{"Read(./secrets.txt)", "Read(/" + posixPath(resolved) + "/root.txt)", "Edit(//etc/hosts)", "Bash(/usr/bin/x)"}, rein...)
+	if d := ruleList(perms, "deny"); !slices.Equal(d, want) {
+		t.Errorf("deny = %q\nwant %q", d, want)
+	}
+	if spec.RepoLists["deny"][1] != "Read(/root.txt)" {
+		t.Errorf("the spec's own list was rewritten: %q", spec.RepoLists["deny"])
+	}
+
+	// Folders allowed by the queue: the repository's lists alone.
+	spec.PersonalFolders = true
+	if d := ruleList(reinSettings(t, spec)["permissions"].(map[string]any), "deny"); !slices.Equal(d, want[:4]) {
+		t.Errorf("deny with personal folders allowed = %q", d)
+	}
+
+	// No lists on the spec: Rein's denies alone.
+	spec.PersonalFolders, spec.RepoLists = false, nil
+	if p := reinSettings(t, spec)["permissions"].(map[string]any); !slices.Equal(ruleList(p, "deny"), rein) || p["ask"] != nil {
+		t.Errorf("no lists: permissions = %v, want Rein's denies alone", p)
+	}
+}
+
+// TestBuildArgsAddsTheWorktreeForItsClaudeMD: --setting-sources "" also
+// drops the repository's CLAUDE.md; --add-dir <worktree> (with the env switch
+// Start sets) brings it back, without its settings or hooks (probe, B7 round 1).
+func TestBuildArgsAddsTheWorktreeForItsClaudeMD(t *testing.T) {
+	wt := t.TempDir()
+	args, err := (&Adapter{DisableWatchdog: true}).buildArgs(adapter.RunSpec{WorktreeDir: wt, Prompt: "go",
+		PermissionMode: adapter.PermissionFull}, "bypassPermissions", testSession(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsSeq(args, []string{"--add-dir", wt}) {
+		t.Errorf("argv does not add the worktree: %q", args)
 	}
 }
 
@@ -373,40 +451,6 @@ func TestStartRefusesBeforeSpawning(t *testing.T) {
 		}
 	})
 
-	// The same keys reaching it through the repository's own settings.
-	for name, settings := range map[string]string{
-		"an apiKeyHelper in project settings": `{"apiKeyHelper": "/usr/local/bin/print-key"}`,
-		"an auth token in the settings env":   `{"env": {"ANTHROPIC_AUTH_TOKEN": "x", "FOO": "bar"}}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			wt := t.TempDir()
-			if err := os.MkdirAll(filepath.Join(wt, ".claude"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(wt, ".claude", "settings.json"), []byte(settings), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			_, err := a.Start(context.Background(), adapter.RunSpec{
-				WorktreeDir: wt, Prompt: "go", PermissionMode: adapter.PermissionFull,
-			})
-			if !errors.Is(err, adapter.ErrNotPlanAuth) || !strings.Contains(err.Error(), ".claude/settings.json") {
-				t.Fatalf("err = %v, want ErrNotPlanAuth naming the settings file", err)
-			}
-		})
-	}
-
-	// Local settings are not loaded by default, so they are not checked.
-	t.Run("an apiKeyHelper in unloaded local settings", func(t *testing.T) {
-		wt := t.TempDir()
-		_ = os.MkdirAll(filepath.Join(wt, ".claude"), 0o755)
-		_ = os.WriteFile(filepath.Join(wt, ".claude", "settings.local.json"), []byte(`{"apiKeyHelper":"x"}`), 0o600)
-		if err := checkSettingsAuth(wt, DefaultSettingSources, false); err != nil {
-			t.Errorf("refused over a file the session does not load: %v", err)
-		}
-		if err := checkSettingsAuth(wt, "project,local", false); !errors.Is(err, adapter.ErrNotPlanAuth) {
-			t.Errorf("did not refuse a loaded local file: %v", err)
-		}
-	})
 }
 
 func TestBuildArgsPassesEffort(t *testing.T) {
@@ -479,13 +523,14 @@ func TestAskPlain(t *testing.T) {
 	}
 }
 
-// A build's review: no tools and no setting sources, so no project hooks
-// (the reviewer's probe, 2.1.340: project hooks and an unlisted command both
-// ran under plan mode alone). Rein's own watchdog hooks stay.
-func TestBuildArgsNoToolsNoProjectSettings(t *testing.T) {
+// A build's review: no tools and, like every session, no setting sources,
+// so no project hooks (the reviewer's probe, 2.1.340: project hooks and an
+// unlisted command both ran under plan mode alone). Rein's own watchdog hooks
+// stay.
+func TestBuildArgsNoTools(t *testing.T) {
 	a := &Adapter{}
 	spec := adapter.RunSpec{WorktreeDir: t.TempDir(), Prompt: "review", PermissionMode: adapter.PermissionReadOnly,
-		NoTools: true, NoProjectSettings: true}
+		NoTools: true}
 	args, err := a.buildArgs(spec, "plan", testSession(t))
 	if err != nil {
 		t.Fatal(err)
@@ -506,7 +551,7 @@ func TestBuildArgsNoToolsNoProjectSettings(t *testing.T) {
 		t.Errorf("settings = %s", blob)
 	}
 	plain, _ := a.buildArgs(adapter.RunSpec{WorktreeDir: t.TempDir(), Prompt: "go", PermissionMode: adapter.PermissionFull}, "bypassPermissions", testSession(t))
-	if slices.Contains(plain, "--tools") || !containsSeq(plain, []string{"--setting-sources", DefaultSettingSources}) {
+	if slices.Contains(plain, "--tools") || !containsSeq(plain, []string{"--setting-sources", ""}) {
 		t.Errorf("an ordinary session changed: %q", plain)
 	}
 }

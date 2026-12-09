@@ -145,11 +145,11 @@ func TestShellAskOutsideDirectory(t *testing.T) {
 	wt := policyWorktree(t)
 	for _, c := range [][2]string{{"/tmp", "npm install"}, {"/", "git commit -am x"}, {"/Users", "go test ./..."},
 		{"/tmp", "git stash"}, {"/tmp", "git fetch origin"}, {"../..", "pip install x"}, {"..", "ls"}} {
-		if got := ShellAsk(wt, "", c[0], c[1]); got != "outside" {
+		if got := ShellAsk(wt, nil, c[0], c[1]); got != "outside" {
 			t.Errorf("ShellAsk(dir %q, %q) = %q, want outside", c[0], c[1], got)
 		}
 	}
-	if got := ShellAsk(wt, "", "", "npm install"); got != "install" {
+	if got := ShellAsk(wt, nil, "", "npm install"); got != "install" {
 		t.Errorf("ShellAsk in the worktree = %q, want install", got)
 	}
 }

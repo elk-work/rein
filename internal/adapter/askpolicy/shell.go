@@ -1,25 +1,22 @@
 package askpolicy
 
 import (
-	"os/exec"
 	"strings"
 )
 
-// TrackedAt reports every file tracked at base, and every directory one lies
-// under. With no base, or one git cannot read, everything counts as existing,
-// so every delete asks.
-func TrackedAt(worktree, base string) func(string) bool {
-	all := func(string) bool { return true }
-	if base == "" {
-		return all
-	}
-	out, err := exec.Command("git", "-C", worktree, "ls-tree", "-r", "-z", "--name-only", base).Output()
-	if err != nil {
-		return all
+// TrackedAt reports every path tracked at the base commit, and every
+// directory one lies under, from the runner's read of it
+// (adapter.RunSpec.BaseTracked; no git here, and never through the
+// worktree). Nil is unknown: everything counts as existing, so every delete
+// asks.
+func TrackedAt(tracked []string) func(string) bool {
+	if tracked == nil {
+		return func(string) bool { return true }
 	}
 	// Folded on macOS, whose file names ignore case (foldCase).
 	set := map[string]bool{}
-	for _, p := range strings.Split(foldCase(string(out)), "\x00") {
+	for _, p := range tracked {
+		p = foldCase(p)
 		for p != "" && !set[p] {
 			set[p] = true
 			i := strings.LastIndexByte(p, '/')
@@ -39,8 +36,8 @@ func TrackedAt(worktree, base string) func(string) bool {
 // absolute; empty is the worktree.
 //
 // A directory outside the worktree is an outside ask, whatever the command.
-func ShellAsk(worktree, baseSHA, dir, command string) string {
-	p := New(worktree, TrackedAt(worktree, baseSHA))
+func ShellAsk(worktree string, tracked []string, dir, command string) string {
+	p := New(worktree, TrackedAt(tracked))
 	cwd, in := p.cwdInside(dir)
 	if !in {
 		return Outside

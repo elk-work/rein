@@ -30,6 +30,10 @@ type pendingReview struct {
 	Prompt, SystemPrompt, Model, Effort string
 	WorkDir                             string
 	Commands, PRs                       []string
+	// RepoLists is the repository's deny and ask lists the run's first
+	// session read at its base (repoLists), put back on a revision after a
+	// restart; never read again, by then the agent has had the git store.
+	RepoLists map[string][]string `json:",omitempty"`
 }
 
 func reviewFile(dir, runID string) string {
@@ -47,7 +51,7 @@ func (qr *queueRunner) saveReview(c reviewCont) error {
 	p := pendingReview{SessionCosts: qr.sessionCosts, Auth: qr.q.Auth, Queue: qr.r.opts.Config.QueueLabel(qr.q), AgentKind: qr.q.AgentKind, Round: c.round,
 		WorkOrder: c.wo, Worktree: c.wt, Repo: c.repo, SessionID: c.sessionID,
 		SentBack: c.sentBack, Verdict: c.verdict, Prompt: c.spec.Prompt, SystemPrompt: c.spec.SystemPrompt,
-		Model: c.spec.Model, Effort: c.spec.Effort, WorkDir: c.spec.WorktreeDir, Commands: c.rec.commands, PRs: c.rec.prs}
+		Model: c.spec.Model, Effort: c.spec.Effort, WorkDir: c.spec.WorktreeDir, Commands: c.rec.commands, PRs: c.rec.prs, RepoLists: c.spec.RepoLists}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -147,15 +151,7 @@ func (qr *queueRunner) resumeReviews(ctx context.Context) {
 		c := reviewCont{round: p.Round, a: a, wo: p.WorkOrder, wt: p.Worktree, repo: p.Repo,
 			sessionID: p.SessionID, sentBack: p.SentBack, verdict: p.Verdict,
 			rec: runRecord{commands: p.Commands, prs: p.PRs}, pending: &elk.Usage{}, clean: &cleanupStack{}, restored: true}
-		runtime, _ := SplitRequirements(p.WorkOrder.RequiredCapabilities)
-		c.spec = adapter.RunSpec{Auth: qr.q.Auth, RunID: p.WorkOrder.RunID, AgentKind: qr.q.AgentKind,
-			Prompt: p.Prompt, SystemPrompt: p.SystemPrompt, Model: p.Model, Effort: p.Effort,
-			WorktreeDir: p.WorkDir, PermissionMode: qr.mode, RequiredCapabilities: runtime, Queue: qr.q.Name,
-			Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
-			Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter}}
-		if p.Worktree != nil {
-			c.spec.WorktreeDir = p.Worktree.Dir
-		}
+		c.spec = qr.restoredSpec(p)
 		c.clean.add(child.closeLog)
 		c.clean.add(child.holdAcrossSleep(ctx, c.wo.RunID))
 		c.clean.add(func() {
@@ -176,6 +172,20 @@ func (qr *queueRunner) resumeReviews(ctx context.Context) {
 		qr.reviews.Add(1)
 		go func() { defer qr.reviews.Done(); defer untrack(); child.continueReview(ctx, c) }()
 	}
+}
+
+// restoredSpec is a saved review's run spec, rebuilt after a restart.
+func (qr *queueRunner) restoredSpec(p pendingReview) adapter.RunSpec {
+	runtime, _ := SplitRequirements(p.WorkOrder.RequiredCapabilities)
+	spec := adapter.RunSpec{Auth: qr.q.Auth, RunID: p.WorkOrder.RunID, AgentKind: qr.q.AgentKind,
+		Prompt: p.Prompt, SystemPrompt: p.SystemPrompt, Model: p.Model, Effort: p.Effort,
+		WorktreeDir: p.WorkDir, PermissionMode: qr.mode, RequiredCapabilities: runtime, Queue: qr.q.Name,
+		Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders, RepoLists: p.RepoLists,
+		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter}}
+	if p.Worktree != nil {
+		spec.WorktreeDir, spec.SourceRepo = p.Worktree.Dir, p.Worktree.Repo
+	}
+	return spec
 }
 
 // Only rebuild runtime resources when the review actually requests a revision.

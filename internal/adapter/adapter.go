@@ -237,10 +237,23 @@ type RunSpec struct {
 	// ResumeID is empty, so the caller knows it before the first event.
 	SessionID string
 
-	// BaseSHA is the commit the live session's worktree was cut from. What
-	// was tracked there existed before the build; asks read it (deletes of
-	// what was there ask, deletes of what the build made do not).
+	// BaseSHA is the commit the live session's worktree was cut from.
 	BaseSHA string
+	// SourceRepo is the run's source repository, the person's checkout the
+	// worktree was cut from: the trusted root its git folders are pinned to
+	// when a sandbox profile is written. Empty when unknown.
+	SourceRepo string
+	// BaseTracked is every path tracked at BaseSHA, read by the runner
+	// through the source repository's own git (worktree.TrackedAtBase), never
+	// through the worktree: what existed before the build. Asks read it
+	// (deletes of what was there ask, deletes of what the build made do
+	// not). Nil is unknown, and everything counts as existing.
+	BaseTracked []string
+	// RepoLists is the repository's own permission lists, "deny" and "ask"
+	// only, from its .claude/settings.json as committed at the base commit,
+	// read by the runner once before the first session through the source
+	// repository's own git. Adapters run no git for them.
+	RepoLists map[string][]string
 	// CostBaseline is already reported cumulative cost for ResumeID.
 	CostBaseline float64
 
@@ -304,12 +317,9 @@ type RunSpec struct {
 	Sandbox bool
 
 	// NoTools starts the session with no tools at all (a build's review,
-	// runner review_build.go, which only reads its prompt). NoProjectSettings
-	// loads none of the repository's checked-in settings, so none of its
-	// hooks run: the agent building in the worktree can edit them. Only the
-	// claude adapter honours either; a caller that needs them checks the
-	// agent kind.
-	NoTools, NoProjectSettings bool
+	// runner review_build.go, which only reads its prompt). Only the claude
+	// adapter honours it; a caller that needs it checks the agent kind.
+	NoTools bool
 
 	// Timeouts bound the session. Zero values mean the adapter's default.
 	Timeouts Timeouts

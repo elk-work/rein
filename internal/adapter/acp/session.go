@@ -406,7 +406,8 @@ func (s *Session) liveTurn(text string) {
 			}
 		case !skipped:
 			if _, ferr := s.stopStatus(s.endTurn(res)); ferr != nil && !s.isStopping() {
-				te.Text = ferr.Error()
+				// max_tokens, max_turn_requests, refusal, none or unknown.
+				te.Text, te.Failed = ferr.Error(), true
 			}
 		}
 		s.mu.Lock()
@@ -794,7 +795,7 @@ func (s *Session) classify(kind string, input json.RawMessage) (ask string, unat
 	case kind == "execute" && in.Command != "":
 		dir := orString(in.Cwd, in.Workdir)
 		leaves := askpolicy.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
-		return askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command),
+		return askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseTracked, dir, in.Command),
 			askpolicy.ShellUnattended(s.spec.WorktreeDir, dir, in.Command), askpolicy.SendsAs(leaves, in.Command)
 	case kind == "fetch":
 		return askpolicy.Network, askpolicy.PlainURL(in.URL), ""

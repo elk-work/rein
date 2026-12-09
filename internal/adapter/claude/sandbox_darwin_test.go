@@ -36,7 +36,7 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 	if out, err := exec.Command("git", "init", "-q", wt).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)
 	}
-	argv, _, err := sandboxArgv(t.Context(), wt, []string{bin, "--version"})
+	argv, _, err := sandboxArgv(t.Context(), wt, "", []string{bin, "--version"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 	// Opened for appending, nothing written: harmless if the sandbox fails.
 	home, _ := os.UserHomeDir()
 	for _, f := range []string{".claude.json", ".claude/settings.json", ".claude/shell-snapshots/x"} {
-		sh, _, err := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", ": >> " + filepath.Join(home, f)})
+		sh, _, err := sandboxArgv(t.Context(), wt, "", []string{"/bin/sh", "-c", ": >> " + filepath.Join(home, f)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,7 +61,7 @@ func TestClaudeStartsInTheSandbox(t *testing.T) {
 	}
 	projects := filepath.Join(home, ".claude", "projects", nonAlnum.ReplaceAllString(wt, "-"))
 	t.Cleanup(func() { _ = os.RemoveAll(projects) })
-	sh, _, _ := sandboxArgv(t.Context(), wt, []string{"/bin/sh", "-c", "mkdir -p " + projects + " && : > " + projects + "/x.jsonl"})
+	sh, _, _ := sandboxArgv(t.Context(), wt, "", []string{"/bin/sh", "-c", "mkdir -p " + projects + " && : > " + projects + "/x.jsonl"})
 	if out, err := exec.Command(sh[0], sh[1:]...).CombinedOutput(); err != nil {
 		t.Errorf("the sandbox kept a session from its own transcripts: %v %s", err, out)
 	}

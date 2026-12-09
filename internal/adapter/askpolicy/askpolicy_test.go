@@ -357,7 +357,7 @@ func TestShellAskLocalhostIsNotNetwork(t *testing.T) {
 		{"curl -d a=1 http://localhost:8000/ https://example.com", "upload"},
 		{"npm install x && curl -d a=1 https://example.com", "upload"},
 	} {
-		if got := ShellAsk(wt, "", "", c.cmd); got != c.want {
+		if got := ShellAsk(wt, nil, "", c.cmd); got != c.want {
 			t.Errorf("ShellAsk(%q) = %q, want %q", c.cmd, got, c.want)
 		}
 	}
@@ -429,7 +429,7 @@ func TestAskPolicyReviewHoles(t *testing.T) {
 		{"curl -o .claude/agents/x.md http://localhost:8000/", "outside"},
 		{"wget -P site http://localhost:8000/", ""},
 	} {
-		if got := ShellAsk(wt, "", "", c.cmd); got != c.want {
+		if got := ShellAsk(wt, nil, "", c.cmd); got != c.want {
 			t.Errorf("ShellAsk(%q) = %q, want %q", c.cmd, got, c.want)
 		}
 	}

@@ -46,6 +46,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,14 +121,6 @@ type Adapter struct {
 	// ResolveWranglerConnector overrides the named OS keychain resolver for tests.
 	ResolveWranglerConnector func(context.Context, string) (string, error)
 
-	// SettingSources is the value passed to --setting-sources. Empty means
-	// [DefaultSettingSources], which keeps the repository's own checked-in
-	// settings and drops the developer's.
-	//
-	// Set it to "" via the sentinel [NoSettingSources] to load nothing at all,
-	// for a deployment that wants a run to depend on nothing but its packet.
-	SettingSources string
-
 	// BackgroundWait, BackgroundSettle and BackgroundBeat override
 	// [defaultBackgroundWait], [defaultBackgroundSettle] and
 	// [defaultBackgroundBeat]. Zero means the default; tests shorten them.
@@ -138,34 +131,6 @@ type Adapter struct {
 	// clock is what the session's timeouts are measured on; nil is
 	// [power.System]. Tests set it to move awake time and wall time apart.
 	clock power.Clock
-}
-
-// Setting-source policies for [Adapter.SettingSources].
-const (
-	// DefaultSettingSources keeps settings checked into the repository under
-	// work and drops the two personal sources: `user` (~/.claude — the
-	// developer's hooks, plugins and skills) and `local`
-	// (.claude/settings.local.json, gitignored).
-	DefaultSettingSources = "project"
-
-	// NoSettingSources loads no settings files at all, the repository's
-	// included. Pass it to [Adapter.SettingSources] for a run that depends on
-	// nothing but its packet.
-	NoSettingSources = "none"
-)
-
-// settingSources resolves the configured policy to the flag's value. The
-// "none" sentinel exists because the flag wants an empty string for "nothing",
-// and an empty Go field has to keep meaning "unset" so the default applies.
-func (a *Adapter) settingSources() string {
-	switch a.SettingSources {
-	case "":
-		return DefaultSettingSources
-	case NoSettingSources:
-		return ""
-	default:
-		return a.SettingSources
-	}
 }
 
 // New returns a Claude Code adapter with the default binary and grace period.
@@ -424,19 +389,10 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	// ANTHROPIC_API_KEY when it is present. That is a change of auth model,
 	// exactly the kind of silent downgrade the contract forbids. The daemon's
 	// own environment cannot carry one in (RunSpec.InheritedEnv drops them);
-	// the spec and the repository's settings can, so both are checked here,
-	// and the start-up line is checked again once the session reports it.
+	// the spec can, so it is checked here, and the start-up line is checked
+	// again once the session reports it. No settings file can: the session
+	// loads none (buildArgs).
 	if err := spec.CheckPlanEnv(); err != nil {
-		return nil, err
-	}
-	if err := checkSettingsAuth(spec.WorktreeDir, a.settingSources(), spec.APIKeyAuth()); err != nil {
-		var keyErr *adapter.APIAuthError
-		if errors.As(err, &keyErr) {
-			return nil, err // says which repository setting would redirect the key
-		}
-		if spec.APIKeyAuth() {
-			return nil, &adapter.APIAuthError{Because: "repository settings supply authentication; remove apiKeyHelper and metered env settings"}
-		}
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -489,11 +445,11 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	}
 
 	argv := append([]string{bin}, args...)
-	env := childEnv(spec.InheritedEnv(), spec.Env)
+	env := append(childEnv(spec.InheritedEnv(), spec.Env), addDirClaudeMD+"=1") // buildArgs: --add-dir
 	if spec.Sandbox {
 		// Unavailable, or the profile does not start: as before, and the
 		// session says so (Sandboxed), so its asks go to the person.
-		wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, argv)
+		wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, spec.SourceRepo, argv)
 		switch {
 		case err == nil:
 			argv, env, s.sandboxed = wrapped, childEnv(env, caches), true
@@ -661,36 +617,46 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 	}
 	args = append(args, "--mcp-config", mcpPath, "--strict-mcp-config")
 
-	// --setting-sources cuts the rest of the developer's machine state. The
-	// default keeps `project` — the settings checked into the repository being
-	// worked on, which are reviewed and shared — and drops `user` (~/.claude,
-	// the developer's own hooks, plugins and skills) and `local`
-	// (.claude/settings.local.json, personal and gitignored).
+	// --setting-sources "" loads no settings file: not the developer's
+	// (`user`, ~/.claude: their hooks, plugins and skills), not `local`
+	// (.claude/settings.local.json), and not the repository's own `project`
+	// file either. The agent building in the worktree can edit that file, and
+	// its hooks ran on SessionStart and Stop with the network open: an edited
+	// hook script pushed 4 of 4 times sandboxed and 10 of 10 unsandboxed, with
+	// no ask (ark:scout#5927; ruled 2026-12-08, "Ignore repo settings"). So
+	// no repository hook runs in a build or a Do run, Ark's run-recording
+	// hook included. Of that file Rein keeps only its permission lists, copied
+	// into Rein's own --settings below ([repoPermissions]).
 	//
-	// Verified on 2.1.251: with it, a session reports no plugins and the
-	// developer's SessionStart hook does not fire, while the repository's own
-	// checked-in hooks still do — and this adapter's own --settings file is
-	// unaffected either way, because --settings is not one of the sources.
-	// Subscription login also survives, because auth is not a setting: all four
-	// probe combinations exited success on a subscription login.
-	sources := a.settingSources()
-	if spec.NoProjectSettings {
-		// Not even the repository's checked-in hooks, which the agent
-		// building in it can edit. Rein's own watchdog hooks below still
-		// run: --settings is not a source (probe, 2.1.340, B4 fix round 1).
-		sources = ""
-	}
-	args = append(args, "--setting-sources", sources)
+	// --settings is not a source, so Rein's own file still applies and its
+	// watchdog hooks still fire (probe, 2.1.340). Subscription login also
+	// survives, because auth is not a setting.
+	args = append(args, "--setting-sources", "")
+	// "" drops the repository's CLAUDE.md too, which a build's prompt says
+	// is the authority. --add-dir on the worktree, with
+	// CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 in the session's
+	// environment (Start), loads it back and nothing else of the folder:
+	// probed on 2.1.340, its CLAUDE.md answered 3 of 3, while its hooks ran
+	// 0 times and its skills, agents and commands were not listed.
+	args = append(args, "--add-dir", spec.WorktreeDir)
 
-	// One --settings file carries both what Rein adds: the deny rules that
-	// keep the session out of the person's own folders unless the queue
-	// allows them (Elk #1832), and the watchdog's hooks.
+	// One --settings file carries what Rein adds: the deny rules that keep
+	// the session out of the person's own folders unless the queue allows
+	// them (Elk #1832), the repository's own permission lists, and the
+	// watchdog's hooks.
 	settings := map[string]any{}
+	perms := repoPermissions(spec)
 	if !spec.PersonalFolders {
 		home, _ := os.UserHomeDir() // unknown home: every rule, no exception
-		if deny := personalFolderDeniesForRun(home, spec.WorktreeDir); len(deny) > 0 {
-			settings["permissions"] = map[string]any{"deny": deny}
+		deny := personalFolderDeniesForRun(home, spec.WorktreeDir)
+		if len(deny) > 0 {
+			// Rein's denies always kept: a repository allow cannot lift
+			// them, because deny wins in Claude Code.
+			perms["deny"] = append(slices.Clone(perms["deny"]), deny...)
 		}
+	}
+	if len(perms) > 0 {
+		settings["permissions"] = perms
 	}
 	if !a.DisableWatchdog {
 		if wd, err := newWatchdog(s.hookEvents); err == nil {
@@ -706,13 +672,56 @@ func (a *Adapter) buildArgs(spec adapter.RunSpec, mode string, s *Session) ([]st
 		case err == nil:
 			args = append(args, "--settings", path)
 		case settings["permissions"] != nil:
-			// Never run without the folder rules the person did not waive.
+			// Never run without the folder rules the person did not waive,
+			// nor the repository's own denies.
 			return nil, err
 		}
 	}
 
 	// Deliberately never `--bare`: it disables subscription auth.
 	return args, nil
+}
+
+// repoPermissions is the repository's deny and ask lists, as the runner
+// read them at the base commit before the first session (spec.RepoLists;
+// this adapter runs no git for them), copied so the spec's own are not
+// touched. A rule anchored at the project root, `Read(/x)`, is rewritten to
+// the worktree's own absolute path: in Rein's --settings file `/x` would
+// resolve elsewhere, and the deny would silently stop applying (probe).
+func repoPermissions(spec adapter.RunSpec) map[string][]string {
+	out := map[string][]string{}
+	root := spec.WorktreeDir
+	if r, err := filepath.EvalSymlinks(root); err == nil {
+		root = r
+	}
+	for _, name := range []string{"deny", "ask"} {
+		for _, r := range spec.RepoLists[name] {
+			out[name] = append(out[name], anchorRule(r, root))
+		}
+	}
+	return out
+}
+
+// addDirClaudeMD makes Claude Code read CLAUDE.md in an --add-dir folder.
+const addDirClaudeMD = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+
+// anchorRule rewrites a path rule anchored at the project root, Tool(/x), to
+// Tool(//<root>/x); any other rule is returned as it is.
+func anchorRule(rule, root string) string {
+	i := strings.IndexByte(rule, '(')
+	if i <= 0 || !strings.HasSuffix(rule, ")") {
+		return rule
+	}
+	switch rule[:i] {
+	case "Read", "Edit", "Write", "MultiEdit", "NotebookEdit":
+	default:
+		return rule
+	}
+	spec := rule[i+1 : len(rule)-1]
+	if !strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, "//") {
+		return rule
+	}
+	return rule[:i] + "(/" + posixPath(root) + spec + ")"
 }
 
 // childEnv is the inherited environment (RunSpec.InheritedEnv) with the spec's overrides applied.

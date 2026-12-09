@@ -4,7 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +39,13 @@ func (h *harness) reviewerSpecs() []adapter.RunSpec {
 	return out
 }
 
+// reviewOn makes reviews possible: this machine can sandbox them, and the
+// fake's sessions say they run in the sandbox.
+func reviewOn(t *testing.T, h *harness) {
+	t.Cleanup(runner.SetReviewSandbox(func() bool { return true }))
+	h.agent.Sandbox = true
+}
+
 // feedback is every update_build pr_feedback argument.
 func (h *harness) feedback() []map[string]any {
 	var out []map[string]any
@@ -60,6 +69,7 @@ func TestReviewRunsOncePerHeadSHA(t *testing.T) {
 	ship.install(t)
 	fakeDiff(t, "+changed")
 	h := newHarness(t)
+	reviewOn(t, h)
 	h.agent.Result.Summary = "Nothing that would break behaviour.\nMUST_FIX: no"
 	h.cfg.Queues[0].Model = "queue-model"
 	b := h.buildElk(nil)
@@ -71,15 +81,21 @@ func TestReviewRunsOncePerHeadSHA(t *testing.T) {
 	waitFor(t, "the review", func() bool { return len(h.reports("review")) == 1 })
 	sp := h.reviewerSpecs()[0]
 	if sp.PermissionMode != adapter.PermissionReadOnly || sp.Live || !sp.Sandbox || sp.MCPServers != nil ||
-		!sp.NoTools || !sp.NoProjectSettings || sp.Env != nil || sp.PassEnv != nil || sp.SystemPrompt != "" {
-		t.Errorf("reviewer spec = mode %s live %v sandbox %v mcp %v tools off %v settings off %v env %v pass %v",
-			sp.PermissionMode, sp.Live, sp.Sandbox, sp.MCPServers, sp.NoTools, sp.NoProjectSettings, sp.Env, sp.PassEnv)
+		!sp.NoTools || sp.Env != nil || sp.PassEnv != nil || sp.SystemPrompt != "" {
+		t.Errorf("reviewer spec = mode %s live %v sandbox %v mcp %v tools off %v env %v pass %v",
+			sp.PermissionMode, sp.Live, sp.Sandbox, sp.MCPServers, sp.NoTools, sp.Env, sp.PassEnv)
 	}
 	if sp.Model != "queue-model" {
 		t.Errorf("reviewer model = %q, want the queue's", sp.Model)
 	}
-	if want := h.session(0).Spec().WorktreeDir; sp.WorktreeDir != want {
-		t.Errorf("reviewer dir = %q, want the build's %q", sp.WorktreeDir, want)
+	// The diff is in the prompt: the reviewer starts in a fresh folder of
+	// its own, never the worktree, and the folder goes with it.
+	if build := h.session(0).Spec().WorktreeDir; sp.WorktreeDir == "" || sp.WorktreeDir == build ||
+		strings.HasPrefix(sp.WorktreeDir, build+string(filepath.Separator)) {
+		t.Errorf("reviewer dir = %q, want a fresh one, not the build's %q", sp.WorktreeDir, build)
+	}
+	if _, err := os.Stat(sp.WorktreeDir); !os.IsNotExist(err) {
+		t.Errorf("reviewer dir %q left behind: %v", sp.WorktreeDir, err)
 	}
 	if want := "Review `git diff origin/main...sha-1`, below. List only defects that would break behaviour, security or data. " +
 		"End with MUST_FIX: yes or MUST_FIX: no.\n\n```diff\n+changed\n```"; sp.Prompt != want {
@@ -111,6 +127,7 @@ func TestReviewedHeadSurvivesARestart(t *testing.T) {
 	ship.install(t)
 	fakeDiff(t, "+changed")
 	h := newHarness(t)
+	reviewOn(t, h)
 	b := h.buildElk(nil)
 	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
 	wt := filepath.Join(t.TempDir(), "wt")
@@ -137,6 +154,7 @@ func TestMustFixTellsBuilderOnAuto(t *testing.T) {
 	ship.install(t)
 	fakeDiff(t, "+changed")
 	h := newHarness(t)
+	reviewOn(t, h)
 	h.agent.Result.Summary = mustFix
 	b := h.buildElk(nil)
 	b.prFeedback, b.autonomy, b.feedback = on(), "auto", "sent"
@@ -161,6 +179,7 @@ func TestAskAutonomyOnlyReports(t *testing.T) {
 	ship.install(t)
 	fakeDiff(t, "+changed")
 	h := newHarness(t)
+	reviewOn(t, h)
 	h.agent.Result.Summary = mustFix
 	b := h.buildElk(nil)
 	b.prFeedback, b.autonomy, b.feedback = on(), "ask", "held"
@@ -189,6 +208,7 @@ func TestNoReviewWithoutPRFeedback(t *testing.T) {
 			ship.install(t)
 			fakeDiff(t, "+changed")
 			h := newHarness(t)
+			reviewOn(t, h)
 			h.agent.Result.Summary = mustFix
 			b := h.buildElk(nil)
 			b.prFeedback = flag
@@ -214,6 +234,7 @@ func TestNoReviewByAnUntrustedAgent(t *testing.T) {
 	ship.install(t)
 	fakeDiff(t, "+changed")
 	h := newHarness(t)
+	reviewOn(t, h)
 	h.agent.Result.Summary = mustFix
 	b := h.buildElk(nil)
 	b.prFeedback = on()
@@ -233,6 +254,7 @@ func TestReviewerErrorIsAStepLine(t *testing.T) {
 	ship.install(t)
 	fakeDiff(t, "+changed")
 	h := newHarness(t)
+	reviewOn(t, h)
 	h.agent.Result = adapter.Result{Status: adapter.StatusFailed}
 	h.agent.WaitErr = errors.New("agent exited")
 	b := h.buildElk(nil)
@@ -253,6 +275,75 @@ func TestReviewerErrorIsAStepLine(t *testing.T) {
 	}
 	b.push(comment("keep going"))
 	waitFor(t, "the next turn", func() bool { return len(h.reports("turn_end")) == 2 })
+}
+
+// A reviewer that calls a tool, or that does not run in the sandbox, has
+// broken its walls: its findings are not sent, and the build goes on.
+func TestReviewFailsOnAToolCallOrNoSandbox(t *testing.T) {
+	for name, set := range map[string]func(h *harness){
+		"tool call": func(h *harness) {
+			h.agent.Script = []adapter.Event{{Kind: adapter.EventToolUse, Tool: &adapter.ToolUse{ID: "t1", Name: "Bash"}}}
+		},
+		"not sandboxed": func(h *harness) { h.agent.Sandbox = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ship := &fakeShip{}
+			ship.install(t)
+			fakeDiff(t, "+changed")
+			h := newHarness(t)
+			reviewOn(t, h)
+			h.agent.Result.Summary = mustFix
+			set(h)
+			b := h.buildElk(nil)
+			b.prFeedback, b.autonomy, b.feedback = on(), "auto", "sent"
+			h.startLoop(runner.Options{})
+			waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+			shipOnce(t, h, b, ship, 1)
+			waitFor(t, "the step", func() bool {
+				return slices.Contains(h.reports("step"), "The review of the pushed changes didn't run.")
+			})
+			if n := len(h.reports("review")) + len(h.feedback()); n != 0 {
+				t.Errorf("%d review reports or pr_feedback", n)
+			}
+			if !strings.Contains(h.log.String(), "reviewing sha-1") {
+				t.Errorf("no log line: %s", h.log.String())
+			}
+		})
+	}
+}
+
+// A machine that cannot sandbox a review runs none: one log line, no
+// session, no diff sent, and nothing spent, so the same head is reviewed
+// once it can.
+func TestNoReviewWithoutASandbox(t *testing.T) {
+	ship := &fakeShip{}
+	ship.install(t)
+	fakeDiff(t, "+changed")
+	h := newHarness(t)
+	h.agent.Sandbox = true
+	var can atomic.Bool
+	t.Cleanup(runner.SetReviewSandbox(can.Load))
+	h.agent.Result.Summary = mustFix
+	b := h.buildElk(nil)
+	b.prFeedback = on()
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	shipOnce(t, h, b, ship, 1)
+	waitFor(t, "the ship's step", func() bool { return len(h.reports("step")) > 0 })
+	time.Sleep(300 * time.Millisecond)
+	if n := len(h.reviewerSpecs()); n != 0 {
+		t.Errorf("%d reviewer sessions with no sandbox", n)
+	}
+	if slices.Contains(h.reports("step"), "The review of the pushed changes didn't run.") {
+		t.Error("a review was spent")
+	}
+	can.Store(true)
+	shipOnce(t, h, b, ship, 2)
+	waitFor(t, "the review once it can", func() bool { return len(h.reports("review")) == 1 })
+	// Read after the review's report: the log line was written before it.
+	if !strings.Contains(h.log.String(), "no review after the ship: this machine cannot run it in the write sandbox") {
+		t.Errorf("no log line: %s", h.log.String())
+	}
 }
 
 func TestParseReviewVerdict(t *testing.T) {
@@ -291,6 +382,7 @@ func TestReviewsStopAtThreeAndSkipAnEmptyDiff(t *testing.T) {
 		return "+" + sha
 	}))
 	h := newHarness(t)
+	reviewOn(t, h)
 	h.agent.Result.Summary = "Fine.\nMUST_FIX: no"
 	b := h.buildElk(nil)
 	b.prFeedback = on()

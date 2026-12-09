@@ -19,7 +19,7 @@ import (
 // a session starts, runs Bash, commits and resumes with only this.
 // Package caches go to Rein's own (sandbox.CacheDir), through env, which
 // the session's environment must take on.
-func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string, map[string]string, error) {
+func sandboxArgv(ctx context.Context, worktree, repo string, argv []string) ([]string, map[string]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, nil, err
@@ -44,7 +44,7 @@ func sandboxArgv(ctx context.Context, worktree string, argv []string) ([]string,
 		}
 		allow = append(allow, dir)
 	}
-	profile, err := sandbox.Profile(ctx, worktree, allow, nil)
+	profile, err := sandbox.Profile(ctx, worktree, repo, allow, nil)
 	if err != nil {
 		return nil, nil, err
 	}

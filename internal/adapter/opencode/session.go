@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -392,7 +393,7 @@ func (s *session) turn(text, mode, goal string) {
 			s.mu.Lock()
 			s.inTurn, s.stopping, s.queued, s.clearGoal = false, false, nil, false
 			s.mu.Unlock()
-			te := adapter.TurnEnd{Text: said}
+			te := adapter.TurnEnd{Text: said, Failed: true}
 			s.emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: said, TurnEnd: &te})
 			return
 		}
@@ -437,6 +438,7 @@ func (s *session) turn(text, mode, goal string) {
 			// Only an error OpenCode marks as the provider's is a refusal;
 			// anything else ends the turn with its words.
 			te.Text, te.Refused = strings.TrimPrefix(rpcErr.Message, "Internal error: "), providerRefusal(rpcErr)
+			te.Failed = !te.Refused
 		} else if !skipped {
 			s.reportUsage(res, s.modelFor(mode))
 			s.mu.Lock()
@@ -462,6 +464,14 @@ func (s *session) turn(text, mode, goal string) {
 		}
 		te.Stopped = s.stopping
 		s.mu.Unlock()
+		if err == nil && !skipped && !te.Stopped && res.StopReason != "end_turn" {
+			// max_tokens, max_turn_requests, refusal, none or unknown: a
+			// failure, never "Done for now" (as acp's stopStatus).
+			te.Failed = true
+			if te.Text == "" {
+				te.Text = "The agent ended the turn with stop reason " + strconv.Quote(res.StopReason) + "."
+			}
+		}
 		te.Goal = s.goalAtTurnEnd()
 		s.mu.Lock()
 		if len(s.queued) > 0 && !s.stopping { // sent while the goal was read
@@ -764,7 +774,7 @@ func (s *session) OnRequest(id json.RawMessage, method string, params json.RawMe
 		_ = json.Unmarshal(tc.RawInput, &in)
 		if in.Command != "" {
 			dir := orString(in.Workdir, in.Cwd)
-			kind = askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseSHA, dir, in.Command)
+			kind = askpolicy.ShellAsk(s.spec.WorktreeDir, s.spec.BaseTracked, dir, in.Command)
 			unattended = askpolicy.ShellUnattended(s.spec.WorktreeDir, dir, in.Command)
 			leaves = askpolicy.ShellLeaves(s.spec.WorktreeDir, dir, in.Command)
 			sends = askpolicy.SendsAs(leaves, in.Command)

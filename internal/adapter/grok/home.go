@@ -286,7 +286,7 @@ func (h *privateHome) configure(ctx context.Context, binary string, spec adapter
 			profile["deny"] = deny
 		}
 	}
-	paths, err := sandbox.GitWritePaths(ctx, spec.WorktreeDir)
+	paths, err := sandbox.GitWritePaths(ctx, spec.WorktreeDir, spec.SourceRepo)
 	if err != nil {
 		return err
 	}
