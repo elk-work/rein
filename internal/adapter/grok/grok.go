@@ -132,9 +132,9 @@ func (a *Adapter) Manifest() adapter.Manifest {
 			"(ark:rein#21, home.go). Live builds are on, in yolo mode: every action is " +
 			"approved, a push or an upload included, because Grok has no way to ask " +
 			"outside yoloMode; that is a named exception, and the sandbox is what " +
-			"bounds it. A live build is refused where no sandbox applies (Windows), " +
-			"and Start fails if the sandbox does not apply (sandbox-exec on macOS, " +
-			"bubblewrap on Linux).",
+			"bounds it. Live builds run only on macOS for now, where sandbox-exec " +
+			"fails before Grok starts if the sandbox does not apply; Linux and " +
+			"Windows are refused until a Linux probe of a released Grok is recorded.",
 	}
 }
 
