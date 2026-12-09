@@ -402,16 +402,21 @@ buffer that becomes this turn's summary. The adapter mutes the translator for
 the duration of the call and emits one progress event saying how much it
 skipped.
 
-## `Send` is refused, and live builds are off
+## `Send` is refused, and live builds run in yolo mode
 
 Since 2026-12-08 Grok runs on the shared ACP session (`internal/adapter/acp`),
 which has a live path (`RunSpec.Live`): one process across turns, each turn
 ending with a turn end, a message sent mid-turn queued as the next turn, and
-Stop as `session/cancel`. Grok does not offer it: `LiveSessions` is false. A
-build runs in full mode, and full maps to `yoloMode`, the only mode Grok has
-for not asking, so a live build would never ask, not even before a `git push`
-with the person's credentials, which must always ask. Turning live builds on
-needs a probe of the real agent showing that asks arrive without `yoloMode`.
+Stop as `session/cancel`. Grok offers it: `LiveSessions` is true. A build runs
+in full mode, and full maps to `yoloMode`, the only mode Grok has for not
+asking, so a live Grok build approves every action, a `git push` or an upload
+included. That is a ruling (Nathanael, 2026-12-09): picking Grok means picking
+yolo inside the sandbox, a named exception to asking before a push. The
+sandbox is the bound: Rein's Seatbelt profile on macOS, `rein-worktree` under
+bubblewrap on Linux. It fails closed. Windows has no Grok sandbox, so `Start`
+refuses a live build there with a plain line; macOS without `sandbox-exec` and
+Linux without bubblewrap do not start, and a sandbox Grok warns it did not
+apply fails the handshake (`sandboxFailed`). `read_only` is unchanged.
 What follows is the one-turn run, which is unchanged.
 
 

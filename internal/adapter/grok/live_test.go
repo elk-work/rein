@@ -2,6 +2,7 @@ package grok
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -23,10 +24,35 @@ func (w exitOnClose) Close() error {
 	return err
 }
 
-// Live builds are off: full mode is yoloMode, so a build would never ask.
-func TestGrokServesNoLiveBuilds(t *testing.T) {
-	if live, ok := adapter.Adapter(New()).(adapter.LiveCapable); ok && live.LiveSessions() {
-		t.Fatal("grok serves live builds, whose asks would never arrive")
+// Live builds are on: full is yolo inside the sandbox, a named exception.
+func TestGrokServesLiveBuilds(t *testing.T) {
+	if live, ok := adapter.Adapter(New()).(adapter.LiveCapable); !ok || !live.LiveSessions() {
+		t.Fatal("grok does not serve live builds")
+	}
+}
+
+// Where Grok has no sandbox (Windows), a live build is refused before any
+// process starts, with a line a person can read; read_only and the
+// sandboxed platforms are untouched.
+func TestLiveStartRefusedWithoutSandbox(t *testing.T) {
+	old := hostOS
+	defer func() { hostOS = old }()
+	hostOS = "windows"
+	a := New()
+	a.spawn = func(context.Context, adapter.RunSpec) (*process, error) {
+		t.Fatal("a process started without a sandbox")
+		return nil, nil
+	}
+	spec := baseSpec(adapter.PermissionFull)
+	spec.Live = true
+	_, err := a.Start(context.Background(), spec)
+	if !errors.Is(err, adapter.ErrNotSupported) {
+		t.Fatalf("Start = %v, want ErrNotSupported", err)
+	}
+	for _, bad := range []string{"Rein", "OpenCode", "runtime"} {
+		if strings.Contains(err.Error(), bad) {
+			t.Errorf("message %q mentions %s", err, bad)
+		}
 	}
 }
 
