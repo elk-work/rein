@@ -449,7 +449,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if spec.Sandbox {
 		// Unavailable, or the profile does not start: as before, and the
 		// session says so (Sandboxed), so its asks go to the person.
-		wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, argv)
+		wrapped, caches, err := sandboxArgv(ctx, spec.WorktreeDir, spec.SourceRepo, argv)
 		switch {
 		case err == nil:
 			argv, env, s.sandboxed = wrapped, childEnv(env, caches), true

@@ -41,7 +41,7 @@ func (a *Adapter) sandboxWrap(ctx context.Context, spec adapter.RunSpec, root st
 			}
 			allow = append(allow, filepath.Join(root, d))
 		}
-		profile, err := sandbox.Profile(ctx, spec.WorktreeDir, allow, nil)
+		profile, err := sandbox.Profile(ctx, spec.WorktreeDir, spec.SourceRepo, allow, nil)
 		if err != nil {
 			return nil, nil, err
 		}

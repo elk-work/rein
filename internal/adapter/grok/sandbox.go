@@ -51,7 +51,7 @@ func (h *privateHome) writeMacSandbox(ctx context.Context, spec adapter.RunSpec)
 	if err != nil {
 		return "", err
 	}
-	paths, err := sandbox.GitWritePaths(ctx, work)
+	paths, err := sandbox.GitWritePaths(ctx, work, spec.SourceRepo)
 	if err != nil {
 		return "", err
 	}

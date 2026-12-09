@@ -183,7 +183,7 @@ func (qr *queueRunner) restoredSpec(p pendingReview) adapter.RunSpec {
 		Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders, RepoLists: p.RepoLists,
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter}}
 	if p.Worktree != nil {
-		spec.WorktreeDir = p.Worktree.Dir
+		spec.WorktreeDir, spec.SourceRepo = p.Worktree.Dir, p.Worktree.Repo
 	}
 	return spec
 }

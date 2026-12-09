@@ -51,8 +51,10 @@ func CacheEnv(cache string) map[string]string {
 // but those allowed, the worktree's own .git and .claude denied again, and
 // deny last, so it wins (Seatbelt takes the last rule that matches). Paths
 // are resolved through symlinks (/tmp, /var); a path not there yet is taken
-// as given, resolved as far as it exists.
-func Profile(ctx context.Context, wt string, allow, deny []string) (string, error) {
+// as given, resolved as far as it exists. repo is the run's source
+// repository, which the worktree's git folders are pinned to
+// ([GitWritePaths]).
+func Profile(ctx context.Context, wt, repo string, allow, deny []string) (string, error) {
 	// The worktree, and its .git and .claude, which are denied by path: a
 	// link there would carry the deny somewhere else.
 	for _, p := range []string{wt, filepath.Join(wt, ".git"), filepath.Join(wt, ".claude")} {
@@ -71,7 +73,7 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	git, err := GitWritePaths(ctx, work)
+	git, err := GitWritePaths(ctx, work, repo)
 	if err != nil {
 		return "", err
 	}
@@ -127,7 +129,16 @@ func Profile(ctx context.Context, wt string, allow, deny []string) (string, erro
 	b.WriteString("(allow file-write* (regex #\"^/private/var/folders/[^/]+/[^/]+/[TC]/\")\n" +
 		"  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (literal \"/dev/ptmx\")\n" +
 		"  (regex #\"^/dev/tty\") (subpath \"/dev/fd\"))\n")
-	for _, p := range append([]string{filepath.Join(work, ".git"), filepath.Join(work, ".claude")}, deny...) {
+	denied := []string{filepath.Join(work, ".git"), filepath.Join(work, ".claude")}
+	for _, p := range git {
+		// A linked worktree's commondir, which git never rewrites: pointed
+		// elsewhere, every later git call in the worktree, the agent's own
+		// fetch included, would use another repository's config and store.
+		if filepath.Base(filepath.Dir(p)) == "worktrees" {
+			denied = append(denied, filepath.Join(p, "commondir"))
+		}
+	}
+	for _, p := range append(denied, deny...) {
 		if err := rule("deny", p); err != nil {
 			return "", err
 		}
@@ -190,10 +201,19 @@ func resolve(path string) string {
 // shared objects, refs and ref logs, and the worktree's own git dir (its
 // index and HEAD). Never the whole common dir: that would expose other
 // worktrees' indexes and the repository's configuration and hooks.
-func GitWritePaths(ctx context.Context, dir string) ([]string, error) {
-	resolveGit := func(flag string) (string, error) {
+//
+// The common dir is never asked of the worktree: git finds it through the
+// entry's `commondir` file, which the agent can write, and pointed at
+// another repository's .git the next profile would allow writes to that
+// repository's objects and refs (B7 review, round 3). It is the entry's
+// grandparent, <common>/worktrees/<name>, the entry named by the worktree's
+// .git (denied to the agent); and when repo, the run's source repository, is
+// known, it must be repo's own common dir, asked of repo itself, or no
+// profile is written.
+func GitWritePaths(ctx context.Context, dir, repo string) ([]string, error) {
+	resolveGit := func(in, flag string) (string, error) {
 		cmd := exec.CommandContext(ctx, "git", worktree.SafeGit("rev-parse", "--path-format=absolute", flag)...)
-		cmd.Dir = dir
+		cmd.Dir = in
 		cmd.Env = append(os.Environ(), "LC_ALL=C")
 		out, err := cmd.Output()
 		if err != nil {
@@ -211,16 +231,25 @@ func GitWritePaths(ctx context.Context, dir string) ([]string, error) {
 		}
 		return path, nil
 	}
-	common, err := resolveGit("--git-common-dir")
+	gitDir, err := resolveGit(dir, "--git-dir")
 	if err != nil {
 		return nil, err
 	}
-	if common == "" {
+	if gitDir == "" {
 		return []string{}, nil
 	}
-	gitDir, err := resolveGit("--git-dir")
-	if err != nil {
-		return nil, err
+	common := gitDir
+	if filepath.Base(filepath.Dir(gitDir)) == "worktrees" {
+		common = filepath.Dir(filepath.Dir(gitDir))
+	}
+	if repo != "" {
+		want, err := resolveGit(repo, "--git-common-dir")
+		if err != nil {
+			return nil, err
+		}
+		if want != common {
+			return nil, fmt.Errorf("sandbox: %s's git folder %s is not one of %s's (%s)", dir, gitDir, repo, want)
+		}
 	}
 	paths := []string{filepath.Join(common, "objects"), filepath.Join(common, "refs"), filepath.Join(common, "logs", "refs")}
 	if gitDir != common {

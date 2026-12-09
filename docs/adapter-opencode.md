@@ -258,9 +258,14 @@ allowed only to:
   of the repository's common dir, and exactly its `packed-refs`,
   `packed-refs.lock` and `packed-refs.new` (by name, never resolved, so a
   link planted there does not move the rule), and the worktree's own
-  git dir (`<common>/worktrees/<name>`: its index and HEAD). Never the
-  common dir's `config` or `hooks`, which Rein's own git and the person's
-  read outside any sandbox;
+  git dir (`<common>/worktrees/<name>`: its index and HEAD), except that
+  entry's `commondir`. Never the common dir's `config` or `hooks`, which
+  Rein's own git and the person's read outside any sandbox. The common dir
+  is never asked of the worktree, whose `commondir` names it: it is the
+  entry's grandparent, and must be the source repository's own, asked of
+  that repository, or no profile is written. Otherwise an agent that pointed
+  `commondir` at another repository's `.git` got write access to that
+  repository's objects and refs in the next profile (B7 review, round 3);
 - the temp dirs: `$TMPDIR`, `/private/tmp`, and the per-user
   `/private/var/folders/<x>/<y>/T` and `C`;
 - `/dev/null`, `/dev/zero`, `/dev/dtracehelper`, `/dev/ptmx`, `/dev/tty*`

@@ -172,16 +172,21 @@ beside Rein's personal-folder denies (which are always kept).
   Builds and Do runs alike: before the first session the runner reads the file
   as committed at the run's base sha through the source repository's own git
   directory (as `worktree.PinnedGit`), with Rein's safe git options plus
-  `--no-lazy-fetch --no-replace-objects`, and hands the lists to the adapter
-  on the spec; the adapter runs no git for them. A build keeps them on its
-  record, so a later session uses the same lists. Never the working tree, and
+  `--no-replace-objects` (and `--no-lazy-fetch` where git is 2.44 or newer;
+  an older git, such as the hosted image's 2.39, refuses the flag, and the
+  pin alone keeps the read off the agent's config), and hands the lists to
+  the adapter on the spec; the adapter runs no git for them. A build keeps
+  them on its record, and a Do run waiting on review keeps them on its saved
+  review, so a later session, even after a restart, uses the same lists
+  without reading them again. A read that failed is tried again at the next
+  session. Never the working tree, and
   never git run through it: the agent can rewrite the worktree's `commondir`
   to a config whose upload-pack runs outside the sandbox, or `git replace` the
   base to swap the file (B7 review, round 2). What the ask policy reads as
   tracked at the base is read the same way.
 - **A read that fails is logged.** No file at the base is no lists. A git
-  failure (30 s timeout, a base the clone does not hold, a git too old for
-  `--no-lazy-fetch`, 2.44+) is no lists with a log line naming it.
+  failure (30 s timeout, a base the clone does not hold) is no lists with a
+  log line naming it.
 - **Exact keys.** Keys are read by their exact names, as Claude Code reads them.
   A case variant such as `"Deny"` or `"PERMISSIONS"` makes the file unreadable
   to Rein, and its lists are ignored.

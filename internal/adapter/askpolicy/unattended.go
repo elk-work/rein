@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/elk-work/rein/internal/worktree"
 )
 
 // What a build on autonomy auto answers without the person (Nathanael and
@@ -272,11 +274,13 @@ func (p *Policy) cwdInside(dir string) (string, bool) {
 	return dir, in
 }
 
-// remotes are the worktree's configured git remotes, read once per policy.
+// remotes are the worktree's configured git remotes, read once per policy,
+// with Rein's safe git options ([worktree.SafeGit]). The worktree's commondir
+// that names the config is denied to a sandboxed agent (sandbox.Profile).
 func (p *Policy) remotes() map[string]bool {
 	if p.gitRemotes == nil {
 		p.gitRemotes = map[string]bool{}
-		out, _ := exec.Command("git", "-C", p.worktree, "remote").Output()
+		out, _ := exec.Command("git", worktree.SafeGit("-C", p.worktree, "remote")...).Output()
 		for _, r := range strings.Fields(string(out)) {
 			p.gitRemotes[r] = true
 		}

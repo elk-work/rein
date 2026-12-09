@@ -239,6 +239,10 @@ type RunSpec struct {
 
 	// BaseSHA is the commit the live session's worktree was cut from.
 	BaseSHA string
+	// SourceRepo is the run's source repository, the person's checkout the
+	// worktree was cut from: the trusted root its git folders are pinned to
+	// when a sandbox profile is written. Empty when unknown.
+	SourceRepo string
 	// BaseTracked is every path tracked at BaseSHA, read by the runner
 	// through the source repository's own git (worktree.TrackedAtBase), never
 	// through the worktree: what existed before the build. Asks read it

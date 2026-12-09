@@ -598,7 +598,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		Timeouts: adapter.Timeouts{Idle: qr.r.opts.StallAfter},
 		Queue:    qr.q.Name, Settings: qr.q.Settings, PersonalFolders: qr.q.PersonalFolders,
 		Live: true, BaseSHA: rec.BaseSHA, WorktreeDir: wt.Dir, Sandbox: sandboxFor(rec.Autonomy),
-		RepoLists: rec.RepoLists,
+		RepoLists: rec.RepoLists, SourceRepo: rec.Repo,
 	}
 	if tracked, err := wt.TrackedAtBase(ctx); err == nil {
 		spec.BaseTracked = tracked
