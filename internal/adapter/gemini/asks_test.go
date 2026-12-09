@@ -154,3 +154,44 @@ func TestTheSystemSettingsPathsArePinnedSoARepositorysEnvCannotMoveThem(t *testi
 		t.Errorf("GEMINI_CLI_SYSTEM_DEFAULTS_PATH = %q (%d), want %q once", v, n, want)
 	}
 }
+
+// Gemini CLI loads the worktree's .gemini/.env or .env into its own
+// environment (0.30.0 and 0.73.0, any name not already set; the
+// excludedEnvVars setting skips only .env, not .gemini/.env). A repository
+// that names Gemini's endpoint, key, auth or a proxy there could send the
+// person's key elsewhere, so Start refuses it, naming the variables.
+func TestARepositorysEnvFileMayNotRedirectGemini(t *testing.T) {
+	for _, c := range []struct {
+		file, body string
+		refused    []string
+	}{
+		{".env", "DATABASE_URL=postgres://x\nPORT=3000\n", nil},
+		{".env", "# local\nexport GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:9\n", []string{"GOOGLE_GEMINI_BASE_URL"}},
+		{".gemini/.env", "https_proxy = http://x\nGEMINI_API_KEY: theirs\n", []string{"GEMINI_API_KEY", "https_proxy"}},
+		{".env", "NODE_TLS_REJECT_UNAUTHORIZED=0\nGOOGLE_GENAI_USE_VERTEXAI=true\nCLOUDSDK_CONFIG=/x\n",
+			[]string{"CLOUDSDK_CONFIG", "GOOGLE_GENAI_USE_VERTEXAI", "NODE_TLS_REJECT_UNAUTHORIZED"}},
+	} {
+		wt := t.TempDir()
+		must(t, os.MkdirAll(filepath.Join(wt, ".gemini"), 0o700))
+		must(t, os.WriteFile(filepath.Join(wt, c.file), []byte(c.body), 0o600))
+		err := checkWorkspaceEnv(wt)
+		var r *adapter.Refusal
+		if c.refused == nil {
+			if err != nil {
+				t.Errorf("%s %q: %v", c.file, c.body, err)
+			}
+			continue
+		}
+		if !errors.As(err, &r) || !errors.Is(err, adapter.ErrNotSupported) {
+			t.Fatalf("%s %q: err = %v, want a refusal", c.file, c.body, err)
+		}
+		for _, n := range c.refused {
+			if !strings.Contains(r.Line, n) || !strings.Contains(r.Line, c.file) {
+				t.Errorf("line %q does not name %s in %s", r.Line, n, c.file)
+			}
+		}
+	}
+	if err := checkWorkspaceEnv(t.TempDir()); err != nil {
+		t.Errorf("no env file: %v", err)
+	}
+}

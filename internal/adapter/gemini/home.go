@@ -479,6 +479,62 @@ func (e *signInError) Error() string {
 
 func (e *signInError) Is(target error) bool { return target == adapter.ErrNotPlanAuth }
 
+// envName is one variable a dotenv file sets: `KEY=`, `KEY:`, `export KEY=`.
+var envName = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*[=:]`)
+
+// redirectPrefixes and redirectNames are the variables a repository's env
+// file may not set: Gemini CLI's own, Google's endpoint, key, project and
+// auth switches, metadata and gRPC, telemetry endpoints, Node's TLS and CA
+// settings, and every proxy. Matched without regard to case. Listed from what
+// the probed versions and their dependencies read (docs/adapter-gemini.md).
+var (
+	redirectPrefixes = []string{"GEMINI_", "GOOGLE_", "CLOUDSDK_", "GCE_", "GRPC_", "OTEL_", "OTLP_", "NODE_",
+		"CODE_ASSIST_", "SANDBOX"}
+	redirectNames = []string{"METADATA_SERVER_DETECTION", "WORKSPACE_ENDPOINT", "CLOUD_SHELL", "OAUTH_CALLBACK_HOST",
+		"SSL_CERT_FILE", "SSL_CERT_DIR"}
+)
+
+func redirects(name string) bool {
+	n := strings.ToUpper(name)
+	if strings.HasSuffix(n, "PROXY") || slices.Contains(redirectNames, n) {
+		return true
+	}
+	return slices.ContainsFunc(redirectPrefixes, func(p string) bool { return strings.HasPrefix(n, p) })
+}
+
+// checkWorkspaceEnv refuses a worktree whose .gemini/.env or .env sets a
+// variable that could send Gemini's traffic, and the key with it, somewhere
+// else, or swap the key or the auth. Gemini CLI loads that file into its own
+// environment for any name not already set, and its excludedEnvVars setting
+// skips only .env, never .gemini/.env, so neither a pin nor that setting
+// covers every name: the run does not start. Files above the worktree are
+// not the repository's.
+func checkWorkspaceEnv(worktree string) error {
+	for _, rel := range []string{filepath.Join(".gemini", ".env"), ".env"} {
+		raw, err := os.ReadFile(filepath.Join(worktree, rel))
+		if os.IsNotExist(err) {
+			continue
+		}
+		var bad []string
+		for _, m := range envName.FindAllSubmatch(raw, -1) {
+			if n := string(m[1]); redirects(n) && !slices.Contains(bad, n) {
+				bad = append(bad, n)
+			}
+		}
+		if err == nil && len(bad) == 0 {
+			continue
+		}
+		what := "cannot be read"
+		if err == nil {
+			sort.Strings(bad)
+			what = "sets " + strings.Join(bad, ", ")
+		}
+		return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "This repository's " + filepath.ToSlash(rel) + " file " + what +
+			", which could send Gemini's requests and your key somewhere else, so nothing was started. Remove those lines to run Gemini here."}
+	}
+	return nil
+}
+
 func refusal(who, why string) error {
 	return &signInError{why: who + ": " + why}
 }

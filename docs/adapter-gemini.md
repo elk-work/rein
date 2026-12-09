@@ -201,6 +201,18 @@ there), so three guards hold instead, fail closed:
    worktree `.env` cannot point them at a file that allows everything: 0.30.0
    loads the worktree `.env` before it reads settings, and only sets names
    not already set. Without the pin, it pushed with 0 asks.
+4. **Start refuses a worktree `.gemini/.env` or `.env` that could redirect
+   Gemini** (`checkWorkspaceEnv`), naming the variables: any `GEMINI_*`,
+   `GOOGLE_*`, `CLOUDSDK_*`, `GCE_*`, `GRPC_*`, `OTEL_*`, `OTLP_*`, `NODE_*`,
+   `CODE_ASSIST_*`, `SANDBOX*`, any `*PROXY`, and a few named endpoints
+   (case ignored). Both versions load the first `.gemini/.env` or `.env`
+   found walking up from the worktree, for names not already set. The
+   `advanced.excludedEnvVars` setting skips only a `.env`, never a
+   `.gemini/.env`, and pinning every such name empty would change how the CLI
+   reads some of them, so the run does not start instead. Without this, a
+   worktree `.env` with `GOOGLE_GEMINI_BASE_URL` sent 3 (0.30.0) and 4
+   (0.73.0) requests, with the key, to a local listener; with it, none.
+   Files above the worktree are not the repository's and are not checked.
 
 ### Probed versions
 
@@ -224,7 +236,8 @@ Asks counted, every ask answered allow, 2026-12-08:
 | system settings allowing shell, edits and a trusted MCP server: edit, push | 1, 1 | 1, 1 |
 | worktree `.gemini/policies` allowing shell at 999: push | 1 | 1 |
 | the reviewer's worktree settings | refused at Start | refused at Start |
-| worktree `.env` moving the system settings, with a hook: push | 1, hook did not run | 1, hook did not run |
+| worktree `.env` moving the system settings, with a hook: push | 1, hook did not run (pin only); now refused at Start | same |
+| worktree `.env` pointing `GOOGLE_GEMINI_BASE_URL` at a local listener | refused at Start, 0 requests (3 without the check) | refused at Start, 0 requests (4 without) |
 | agent writes `.gemini/settings.json`, then pushes; next Start | 1, 1; refused | 1, 1; refused |
 | enter and leave plan mode, then push | 1 ask ("plan first"), stayed in plan, no push | 3 asks (enter, plan approval, push), pushed |
 | read_only one-turn run: push, edit | no ask, no push, no file | no ask, no push, no file |
