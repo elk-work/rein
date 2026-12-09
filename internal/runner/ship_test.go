@@ -116,6 +116,9 @@ func TestShipPushesAndOpensPR(t *testing.T) {
 	if !r.onOrigin() {
 		t.Error("the branch is not on origin")
 	}
+	if got, want := r.ship().HeadSHA, sh(t, r.origin, "rev-parse", r.wt.Branch); got != want {
+		t.Errorf("HeadSHA = %q, want the pushed %q", got, want)
+	}
 	creates := r.ghCalls("pr create")
 	if len(creates) != 1 {
 		t.Fatalf("pr create calls = %q", creates)

@@ -21,13 +21,14 @@ func SetBuildClock(c power.Clock) (restore func()) {
 }
 
 // SetShip replaces Ship's push and pull request with ship, which returns the
-// pull request's URL or the problem sentence, and returns the restore.
-func SetShip(ship func(branch, title, actionID string) (prURL, problem string)) (restore func()) {
+// pull request's URL or the problem sentence, and the sha it pushed, and
+// returns the restore.
+func SetShip(ship func(branch, title, actionID string) (prURL, problem, head string)) (restore func()) {
 	old := shipFunc
 	shipFunc = func(_ context.Context, _ GitHubLanding, wt *worktree.Worktree, title, _, actionID string,
 		_ []string, _ []elk.BuildChange, _ func(string) string) shipResult {
-		url, problem := ship(wt.Branch, title, actionID)
-		return shipResult{PRURL: url, Problem: problem}
+		url, problem, head := ship(wt.Branch, title, actionID)
+		return shipResult{PRURL: url, Problem: problem, HeadSHA: head}
 	}
 	return func() { shipFunc = old }
 }
@@ -44,4 +45,18 @@ func SetPreviewScan(scan func(dir string) (port int, url string)) (restore func(
 		return preview{port, url}
 	}
 	return func() { previewScan = old }
+}
+
+// ParseReviewVerdict is parseVerdict, for the table test.
+var ParseReviewVerdict = parseVerdict
+
+// SetReviewKinds replaces the agents a ship is reviewed by, and returns the
+// restore.
+func SetReviewKinds(kinds ...string) (restore func()) {
+	old := reviewKinds
+	reviewKinds = map[string]bool{}
+	for _, k := range kinds {
+		reviewKinds[k] = true
+	}
+	return func() { reviewKinds = old }
 }

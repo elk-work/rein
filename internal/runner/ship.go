@@ -24,6 +24,8 @@ import (
 // sentence the builder reads.
 type shipResult struct {
 	PRURL, Problem string
+	// HeadSHA is the commit the push sent, with a PRURL.
+	HeadSHA string
 }
 
 // maxShipChanges is how many changed files the pull request's body lists.
@@ -60,20 +62,27 @@ func shipBuild(ctx context.Context, g GitHubLanding, wt *worktree.Worktree, titl
 		return shipResult{Problem: "The push failed: " + redact(err.Error()) + "."}
 	}
 	env := append(pinned, "GIT_TERMINAL_PROMPT=0")
-	out, err = g.runEnv(ctx, dir, env, git, worktree.SafeGit("rev-list", "--count", wt.BaseSHA+".."+ref)...)
+	// The branch's commit, once: what is counted, pushed and reviewed is
+	// that commit, whatever the branch moves to meanwhile.
+	out, err = g.runEnv(ctx, dir, env, git, worktree.SafeGit("rev-parse", "--verify", ref+"^{commit}")...)
+	if err != nil {
+		return shipResult{Problem: "The push failed: " + redact(errLine(err, out)) + "."}
+	}
+	head := strings.TrimSpace(out)
+	out, err = g.runEnv(ctx, dir, env, git, worktree.SafeGit("rev-list", "--count", wt.BaseSHA+".."+head)...)
 	if err != nil {
 		return shipResult{Problem: "The push failed: " + redact(errLine(err, out)) + "."}
 	}
 	if strings.TrimSpace(out) == "0" {
 		return shipResult{Problem: "There is nothing to ship yet."}
 	}
-	if out, err = g.runEnv(ctx, dir, env, git, worktree.SafeGit("push", "origin", ref+":refs/heads/"+wt.Branch)...); err != nil {
+	if out, err = g.runEnv(ctx, dir, env, git, worktree.SafeGit("push", "origin", head+":refs/heads/"+wt.Branch)...); err != nil {
 		return shipResult{Problem: pushProblem(wt.Branch, out, err, redact)}
 	}
 
 	// 3. A pull request already there: one per branch.
 	if url, _ := branchPR(ctx, g, dir, env, gh, wt.Branch); url != "" {
-		return shipResult{PRURL: url}
+		return shipResult{PRURL: url, HeadSHA: head}
 	}
 
 	// 4. Open one.
@@ -84,7 +93,7 @@ func shipBuild(ctx context.Context, g GitHubLanding, wt *worktree.Worktree, titl
 	out, err = g.runEnv(ctx, dir, env, gh, args...)
 	if err == nil {
 		if url := strings.TrimSpace(lastLine(out)); strings.HasPrefix(url, "https://") {
-			return shipResult{PRURL: url}
+			return shipResult{PRURL: url, HeadSHA: head}
 		}
 	}
 	// Someone opened it meanwhile (the builder by hand, another device):
@@ -92,7 +101,7 @@ func shipBuild(ctx context.Context, g GitHubLanding, wt *worktree.Worktree, titl
 	url, listErr := branchPR(ctx, g, dir, env, gh, wt.Branch)
 	switch {
 	case url != "":
-		return shipResult{PRURL: url}
+		return shipResult{PRURL: url, HeadSHA: head}
 	case errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) || errors.Is(listErr, exec.ErrNotFound) ||
 		strings.Contains(out, "gh auth login") || strings.Contains(out, "not logged"):
 		return shipResult{Problem: "Sign in to the GitHub CLI on this Mac to open pull requests."}
