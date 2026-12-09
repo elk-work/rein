@@ -3,7 +3,7 @@
 `internal/adapter/gemini` drives Google's **Gemini CLI** (`gemini`) for agent
 kind `gemini`, as it is already set up on the person's computer, on their own
 Google AI Studio or Google Cloud key. Checked against Gemini CLI 0.64 on macOS,
-2026-11-04.
+2026-11-04; over ACP against 0.30.0 and 0.73.0, 2026-12-08 (*Probed versions*).
 
 ## The person's own key, like Codex and Claude Code
 
@@ -108,11 +108,16 @@ home, trust and a stored key, which nothing can shadow.
 ## Trusted folders (`ark:rein#119`)
 
 In a folder Gemini CLI does not trust, a headless run exits 55 before it
-starts and no MCP server connects. Every run trusts its worktree with both of
-Google's documented headless switches (geminicli.com/docs/cli/trusted-folders):
-`--skip-trust` and `GEMINI_CLI_TRUST_WORKSPACE=true`. Measured: `gemini mcp
-list` under a run's environment shows its server enabled; without the switch,
-"disabled because this folder is untrusted".
+starts and no MCP server connects. Every run trusts its worktree with
+`GEMINI_CLI_TRUST_WORKSPACE=true` (geminicli.com/docs/cli/trusted-folders).
+Measured: `gemini mcp list` under a run's environment shows its server
+enabled; without the switch, "disabled because this folder is untrusted".
+The ACP command line does not pass `--skip-trust`: 0.30.0 refuses it.
+
+Trust is not what keeps a repository's own settings from silencing the asks
+(below): 0.30.0 treats every headless session as trusted whatever the switch
+says, so an untrusted worktree still read its `.gemini/settings.json` and
+pushed with no ask (probed 2026-12-08).
 
 The user-scope `elk-agent` server is deliberately not loaded (above); the run
 reaches Elk through Rein, which reports for it.
@@ -140,10 +145,23 @@ Google sign-in, which Rein never drives. Recordings, paths scrubbed, are in
   `tool_call`, `tool_call_update`, `user_message_chunk`) and
   `session/request_permission`.
 - **Usage:** the `session/prompt` result is only `{"stopReason":"end_turn"}`
-  in 0.30.0: no token counts, so an ACP run reports no usage. The stream-json
-  path's per-model stats are lost with it.
+  in 0.30.0; 0.73.0 adds `usage`, but without the thinking tokens. So usage
+  comes from Gemini CLI's own record of the session in the private home
+  (`.gemini/tmp/<project>/chats/session-*`: one JSON file in 0.30.0, JSON
+  lines rewriting a message by id in 0.73.0), matched by session id, each
+  model call counted once, read at each turn's end and once more as the
+  session ends, before the home is removed (`usage.go`). Input there includes
+  the cached part; thinking is what the total holds beyond input and output,
+  as on the stream-json path; the model is the record's. Probed on both
+  versions: each turn's calls were in the record when its result came back.
+- **No key:** `session/new` fails "Gemini API key is missing or not
+  configured" (0.30.0 code 401, 0.73.0 -32000); Start says the not-set-up
+  line, and the run loop stops claiming as `agent_login`.
 - **A refused key:** the `session/prompt` call fails with Google's words
-  (`{"code":400,"message":"API key not valid. ..."}`), and the run fails on it.
+  (`{"code":400,"message":"API key not valid. ..."}`). A one-turn run fails on
+  it; a live turn ends Refused and shows those words, not "Done for now". A
+  429 or a quota message ends it rate limited (`limit` on the build), never
+  `no_key`; any other error shows its words too.
 
 ## Permissions
 
@@ -154,6 +172,67 @@ Google sign-in, which Rein never drives. Recordings, paths scrubbed, are in
 | `ask`, and **every live build** | `--approval-mode default` | `session/request_permission` arrived for `write_file` (kind `edit`, with its location) and for `git push origin HEAD` (kind `execute`); each ran only after Rein answered `proceed_once` |
 
 `accept_edits` (`auto_edit`) was not probed and is refused.
+
+### The asks guard: a live build always asks before a push or an upload
+
+`--approval-mode default` alone is not enough: Gemini CLI reads settings that
+turn its asks off, and a repository can carry them. The reviewer's repro
+(2026-12-08, 0.30.0): a worktree `.gemini/settings.json` with
+`tools.allowed: ["run_shell_command(git push)"]` pushed with **0** asks.
+Folder trust does not stop it on 0.30.0 (every headless session is trusted
+there), so three guards hold instead, fail closed:
+
+1. **An ask rule** in the private home, `policies/rein-asks.toml`:
+   `ask_user` for `run_shell_command`, `write_file`, `replace`, `web_fetch`
+   and `save_memory` at priority 998, in modes `default`, `autoEdit` and
+   `yolo` (a session can change mode; plan mode keeps its own denials).
+   Settings-derived allows sit below it (0.30.0 at most 2.95 against the
+   rule's 2.998; 0.73.0 at most 4.9 against 4.998). 998 and not 999 so the
+   personal-folder denials (999) still win. Not written for a one-turn yolo
+   run.
+2. **Start refuses a repository's `.gemini/settings.json`** that sets
+   anything outside a short harmless list (`$schema`, the auth type,
+   `context.fileName`, `model.name`, `ui.theme`, `general.vimMode`), naming
+   the settings in plain words; that covers `tools.allowed`, `mcpServers`
+   (trusted servers), `hooks` and `policyPaths` (which would replace the
+   policies folder and drop the rule).
+3. **The system settings paths are pinned** in the child's environment
+   (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`), so a
+   worktree `.env` cannot point them at a file that allows everything: 0.30.0
+   loads the worktree `.env` before it reads settings, and only sets names
+   not already set. Without the pin, it pushed with 0 asks.
+
+### Probed versions
+
+A live build starts only on a Gemini CLI version in `probedVersions`
+(`gemini.go`); any other, or one whose version cannot be read, is refused at
+Start in plain words. One-turn runs are not gated. To add a version, install
+it outside the global prefix and run the probe with it first on PATH:
+
+```
+REIN_GEMINI_PROBE=1 go test -tags integration ./internal/adapter/gemini/ -run Probe -v
+```
+
+`probe_integration_test.go` drives the real Gemini CLI through this adapter
+against a stand-in Gemini API (`GOOGLE_GEMINI_BASE_URL`) that scripts the
+model's tool calls; a push goes to a bare repository in a temporary folder.
+Asks counted, every ask answered allow, 2026-12-08:
+
+| case | 0.30.0 | 0.73.0 |
+|---|---|---|
+| edit, then `git push`, then `ls ~/Documents` | 1, 1, 0 (denied) | 1, 1, 0 (denied) |
+| system settings allowing shell, edits and a trusted MCP server: edit, push | 1, 1 | 1, 1 |
+| the reviewer's worktree settings | refused at Start | refused at Start |
+| worktree `.env` moving the system settings, with a hook: push | 1, hook did not run | 1, hook did not run |
+| agent writes `.gemini/settings.json`, then pushes; next Start | 1, 1; refused | 1, 1; refused |
+| enter and leave plan mode, then push | 1 ask ("plan first"), stayed in plan, no push | 3 asks (enter, plan approval, push), pushed |
+| read_only one-turn run: push, edit | no ask, no push, no file | no ask, no push, no file |
+| key the API refuses | turn ended Refused, Google's words | turn ended Refused, Google's words |
+| usage and model | reported | reported |
+
+Both pass: `probedVersions` is `0.30.0`, `0.73.0`. 0.73.0 also has `--acp`
+and `--skip-trust`; `--experimental-acp` still works there and is kept so
+one command line serves both.
 
 **Live builds: on.** The asks arrive in the mode a live build runs in, so a
 push or an upload asks the person. A live build never runs with `yolo`; a
@@ -230,17 +309,6 @@ prompt. A bad key surfaces as the run's own error, in Google's words.
   Gemini CLI's `excludeTools` is verified against Rein's proxy.
 - **effort** — Gemini CLI has no effort flag; a queue's effort is noted in the
   run and not applied.
-
-## Windows (`ark:rein#151`)
-
-Gemini CLI is listed for Windows. It is the same program, installed with
-`npm install -g @google/gemini-cli` (a `gemini.cmd` shim, found on PATH or in
-`%APPDATA%\npm`), with the same private home, settings and environment; the
-environment is filtered without regard to case, as Windows names are; and a
-run is stopped by killing its process tree (`taskkill /T`). The package's
-session tests use a stand-in built from the test binary, so Rein's Windows CI
-runs a whole Gemini CLI session. A real Windows run on a real key is a lab step
-(see *Proof* below).
 
 ## Windows (`ark:rein#151`)
 

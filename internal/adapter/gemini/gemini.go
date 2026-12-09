@@ -127,14 +127,16 @@ func geminiCLIManifest() adapter.Manifest {
 		Platforms: []adapter.Platform{adapter.AnyArch("darwin"), adapter.AnyArch("linux"), adapter.AnyArch("windows")},
 		Notes: "Runs on the person's own Gemini CLI, on their own Google AI Studio or Google " +
 			"Cloud key, never a personal Google sign-in (Casey, 2026-11-11). Driven over ACP " +
-			"(`--experimental-acp`, probed on 0.30.0, docs/adapter-gemini.md). approvals is `yes`: " +
-			"in `--approval-mode default` edits and shell commands reach Rein as " +
-			"session/request_permission, so live builds run in that mode and ask the person; " +
+			"(`--experimental-acp`, docs/adapter-gemini.md). approvals is `yes`: " +
+			"in `--approval-mode default`, with an ask rule in the private home, edits and shell " +
+			"commands reach Rein as session/request_permission, so live builds run in that mode " +
+			"and ask the person; a live build starts only on a Gemini CLI whose asks were probed " +
+			"(0.30.0, 0.73.0) and in a repository whose .gemini/settings.json cannot turn asks off; " +
 			"read_only is `--approval-mode plan` (measured: write_file denied by policy) and a " +
 			"one-turn full run is `--approval-mode yolo`. resume is `no`: Gemini CLI 0.30.0 " +
 			"replays history after session/load answers, into the next turn, and each run's " +
-			"private home is removed at its end. No token usage: the ACP prompt result carries " +
-			"none. mcp is `yes` for allow-listed servers, through the private home's settings; " +
+			"private home is removed at its end. Token usage comes from Gemini CLI's own record " +
+			"of the session in the private home. mcp is `yes` for allow-listed servers, through the private home's settings; " +
 			"the Elk run connector is not offered, as for Codex and Grok. worktree is `partial`: " +
 			"in full mode the agent can reach outside the worktree.",
 	}
