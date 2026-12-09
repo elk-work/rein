@@ -129,16 +129,12 @@ func Profile(ctx context.Context, wt, repo string, allow, deny []string) (string
 	b.WriteString("(allow file-write* (regex #\"^/private/var/folders/[^/]+/[^/]+/[TC]/\")\n" +
 		"  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (literal \"/dev/ptmx\")\n" +
 		"  (regex #\"^/dev/tty\") (subpath \"/dev/fd\"))\n")
-	denied := []string{filepath.Join(work, ".git"), filepath.Join(work, ".claude")}
-	for _, p := range git {
-		// A linked worktree's commondir, which git never rewrites: pointed
-		// elsewhere, every later git call in the worktree, the agent's own
-		// fetch included, would use another repository's config and store.
-		if filepath.Base(filepath.Dir(p)) == "worktrees" {
-			denied = append(denied, filepath.Join(p, "commondir"))
-		}
-	}
+	denied := append([]string{filepath.Join(work, ".git"), filepath.Join(work, ".claude")}, GitDenies(work, git)...)
 	for _, p := range append(denied, deny...) {
+		// Denied by path: a link there would carry the deny to its target.
+		if err := notLink(p); err != nil {
+			return "", err
+		}
 		if err := rule("deny", p); err != nil {
 			return "", err
 		}
@@ -152,6 +148,23 @@ func Profile(ctx context.Context, wt, repo string, allow, deny []string) (string
 	// Finder, System Events) into doing what it may not.
 	b.WriteString("(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))\n")
 	return b.String(), nil
+}
+
+// GitDenies are the files inside a linked worktree's write roots ([GitWritePaths])
+// that tell git where its repository and its config are: the worktree's .git,
+// and its entry's commondir and config.worktree, which git reads when the
+// repository has extensions.worktreeConfig (`git sparse-checkout` turns it
+// on). Git never rewrites them in a build. Rewritten, every later git call in
+// the worktree, the agent's own and Rein's, would take a config of the agent's
+// making and run its filters (B7 review, round 4). Every profile denies them;
+// a checkout that is not a linked worktree has none.
+func GitDenies(work string, git []string) []string {
+	for _, p := range git {
+		if filepath.Base(filepath.Dir(p)) == "worktrees" {
+			return []string{filepath.Join(work, ".git"), filepath.Join(p, "commondir"), filepath.Join(p, "config.worktree")}
+		}
+	}
+	return nil
 }
 
 // ErrSymlinkRoot is a write root that is a symbolic link: the profile would

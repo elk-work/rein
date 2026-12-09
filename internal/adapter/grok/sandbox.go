@@ -51,11 +51,11 @@ func (h *privateHome) writeMacSandbox(ctx context.Context, spec adapter.RunSpec)
 	if err != nil {
 		return "", err
 	}
-	paths, err := sandbox.GitWritePaths(ctx, work, spec.SourceRepo)
+	git, err := sandbox.GitWritePaths(ctx, work, spec.SourceRepo)
 	if err != nil {
 		return "", err
 	}
-	paths = append(paths, work, home)
+	paths := append(append([]string{}, git...), work, home)
 	if sessions, err := filepath.EvalSymlinks(filepath.Join(home, "sessions")); err == nil {
 		paths = append(paths, sessions)
 	} else if !os.IsNotExist(err) {
@@ -80,6 +80,17 @@ func (h *privateHome) writeMacSandbox(ctx context.Context, spec adapter.RunSpec)
 	fmt.Fprintf(&b, "(deny file-write* (literal %s))\n", strconv.Quote(home))
 	for _, name := range []string{"hooks", "hooks-paths", "config.toml", "sandbox.toml", "sandbox.sb", "trusted_folders.toml", "managed_config.toml", "requirements.toml", "auth.json"} {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %s))\n", strconv.Quote(filepath.Join(home, name)))
+	}
+	// The checkout and its git roots stay put, as sandbox.Profile pins them:
+	// an entry moved into the checkout and linked back would take its
+	// commondir out from under the deny below. And git's own pointers,
+	// which would hand Rein's git outside the sandbox a config of the
+	// agent's making (B7 review, round 4).
+	for _, path := range append(append([]string{}, git...), work) {
+		fmt.Fprintf(&b, "(deny file-write* (literal %s))\n", strconv.Quote(path))
+	}
+	for _, path := range sandbox.GitDenies(work, git) {
+		fmt.Fprintf(&b, "(deny file-write* (subpath %s))\n", strconv.Quote(path))
 	}
 	// The person's own folders, closed to reads as well, unless the queue
 	// allows them (personal_folders.go). Last, so they win.
