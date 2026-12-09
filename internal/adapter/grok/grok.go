@@ -274,7 +274,7 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err != nil {
 		return nil, err
 	}
-	if spec.Live && mode.sandboxProfile != sandboxReadOnly {
+	if spec.Live {
 		if err := liveSandboxRefusal(hostOS); err != nil {
 			return nil, err
 		}
@@ -313,22 +313,24 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 // with every action approved (yoloMode, Grok's only way to stop asking),
 // inside the sandbox: the person picking Grok picks that. It is a named
 // exception to asking before a push or upload. Start refuses a live build
-// where no sandbox applies; see liveSandboxRefusal.
+// off macOS; see liveSandboxRefusal.
 func (a *Adapter) LiveSessions() bool { return true }
 
 // hostOS is the platform the sandbox is chosen for; tests replace it.
 var hostOS = runtime.GOOS
 
-// liveSandboxRefusal is non-nil where a live build would approve every action
-// with nothing to bound it. Grok has no sandbox on Windows. On macOS
-// sandbox-exec and on Linux bubblewrap are required, and their absence stops
-// Start (exec error, or Grok refusing to start), so they need no check here.
+// liveSandboxRefusal is non-nil wherever Rein cannot show the sandbox is on.
+// Only macOS qualifies: the whole agent runs under sandbox-exec, which fails
+// before Grok starts if the profile does not apply. Linux leans on Grok's own
+// bubblewrap refusal, never observed against a released Grok, and Windows has
+// no Grok sandbox. Allow Linux once a probe of a released Grok is recorded.
 func liveSandboxRefusal(goos string) error {
-	if goos == "windows" {
-		return fmt.Errorf("%w: grok builds approve every action and need a sandbox, "+
-			"which Windows does not have; pick another agent for this build", adapter.ErrNotSupported)
+	if goos == "darwin" {
+		return nil
 	}
-	return nil
+	return &adapter.Refusal{Err: adapter.ErrNotSupported, Line: "Grok builds approve every action, " +
+		"so they need a sandbox this computer cannot confirm. For now they run only on a Mac. " +
+		"Pick another agent for this build."}
 }
 
 // permissionMode is how one Rein mode is expressed to Grok: a sandbox profile

@@ -412,11 +412,13 @@ in full mode, and full maps to `yoloMode`, the only mode Grok has for not
 asking, so a live Grok build approves every action, a `git push` or an upload
 included. That is a ruling (Nathanael, 2026-12-09): picking Grok means picking
 yolo inside the sandbox, a named exception to asking before a push. The
-sandbox is the bound: Rein's Seatbelt profile on macOS, `rein-worktree` under
-bubblewrap on Linux. It fails closed. Windows has no Grok sandbox, so `Start`
-refuses a live build there with a plain line; macOS without `sandbox-exec` and
-Linux without bubblewrap do not start, and a sandbox Grok warns it did not
-apply fails the handshake (`sandboxFailed`). `read_only` is unchanged.
+sandbox is the bound, and live Grok builds run on a Mac only for now: there
+the whole agent runs under `sandbox-exec` with Rein's Seatbelt profile, which
+fails before Grok starts if it does not apply. Linux depends on Grok's own
+bubblewrap refusal, which has not been observed against a released Grok, and
+Windows has no Grok sandbox, so `Start` refuses a live build on both with a
+plain line (`*adapter.Refusal`). Allow Linux once a probe is recorded.
+`read_only` is unchanged.
 What follows is the one-turn run, which is unchanged.
 
 
