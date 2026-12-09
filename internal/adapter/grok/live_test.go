@@ -61,6 +61,10 @@ func TestLiveStartRefusedWithoutSandbox(t *testing.T) {
 // stays open until it is interrupted. No multi-turn recording of Grok
 // exists, so this replays the one-turn pong.
 func TestLiveSessionOutlivesItsTurn(t *testing.T) {
+	// A replayed process stands in for the sandbox; Windows would refuse.
+	old := hostOS
+	defer func() { hostOS = old }()
+	hostOS = "linux"
 	a, _ := replayAdapter(t, "pong.jsonl")
 	inner := a.spawn
 	a.spawn = func(ctx context.Context, spec adapter.RunSpec) (*process, error) {
