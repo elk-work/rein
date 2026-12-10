@@ -48,16 +48,16 @@ func CacheEnv(cache string) map[string]string {
 }
 
 // Profile is the SBPL for an agent working in wt: every write denied
-// but those allowed, the worktree's own .git and .claude denied again, and
+// but those allowed, the worktree's own .git, .claude and .codex denied again, and
 // deny last, so it wins (Seatbelt takes the last rule that matches). Paths
 // are resolved through symlinks (/tmp, /var); a path not there yet is taken
 // as given, resolved as far as it exists. repo is the run's source
 // repository, which the worktree's git folders are pinned to
 // ([GitWritePaths]).
 func Profile(ctx context.Context, wt, repo string, allow, deny []string) (string, error) {
-	// The worktree, and its .git and .claude, which are denied by path: a
-	// link there would carry the deny somewhere else.
-	for _, p := range []string{wt, filepath.Join(wt, ".git"), filepath.Join(wt, ".claude")} {
+	// The worktree, and its .git, .claude and .codex, which are denied by
+	// path: a link there would carry the deny somewhere else.
+	for _, p := range []string{wt, filepath.Join(wt, ".git"), filepath.Join(wt, ".claude"), filepath.Join(wt, ".codex")} {
 		if err := notLink(p); err != nil {
 			return "", err
 		}
@@ -129,7 +129,7 @@ func Profile(ctx context.Context, wt, repo string, allow, deny []string) (string
 	b.WriteString("(allow file-write* (regex #\"^/private/var/folders/[^/]+/[^/]+/[TC]/\")\n" +
 		"  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (literal \"/dev/ptmx\")\n" +
 		"  (regex #\"^/dev/tty\") (subpath \"/dev/fd\"))\n")
-	denied := append([]string{filepath.Join(work, ".git"), filepath.Join(work, ".claude")}, GitDenies(work, git)...)
+	denied := append([]string{filepath.Join(work, ".git"), filepath.Join(work, ".claude"), filepath.Join(work, ".codex")}, GitDenies(work, git)...)
 	for _, p := range append(denied, deny...) {
 		// Denied by path: a link there would carry the deny to its target.
 		if err := notLink(p); err != nil {

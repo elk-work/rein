@@ -108,13 +108,20 @@ func realCodexHome() (string, error) {
 // newPrivateHome builds one. It fails rather than falling back to the real
 // home: a session that cannot be isolated must not start, because the failure
 // mode is a run acting as the developer.
-func newPrivateHome(runID string) (*privateHome, error) { return newHome(runID, true) }
+func newPrivateHome(runID string) (*privateHome, error) {
+	history, err := historyDir()
+	if err != nil {
+		return nil, err
+	}
+	return newHome("", runID, history)
+}
 
-// newHome builds a private home, with Rein's Codex history linked in when
-// withHistory is set. A session needs it — for its transcript and for resume.
+// newHome builds a private home, with the Codex history in history linked
+// in, unless history is "". A session needs it — for its transcript and for resume.
 // A headroom read (headroom.go) does not, and without it Codex has nothing to
-// index before it answers initialize.
-func newHome(runID string, withHistory bool, api ...bool) (*privateHome, error) {
+// index before it answers initialize. parent is the folder it is made in;
+// "" is the system's temporary folder.
+func newHome(parent, runID, history string, api ...bool) (*privateHome, error) {
 	hosted := len(api) > 0 && api[0]
 	real := ""
 	var err error
@@ -129,19 +136,14 @@ func newHome(runID string, withHistory bool, api ...bool) (*privateHome, error) 
 		}
 		links["auth.json"] = filepath.Join(real, "auth.json")
 	}
-	var history string
-	if withHistory {
-		history, err = historyDir()
-		if err != nil {
-			return nil, err
-		}
+	if history != "" {
 		if err := os.MkdirAll(filepath.Join(history, "sessions"), 0o700); err != nil {
 			return nil, fmt.Errorf("codex: creating Rein's Codex history at %s: %w", history, err)
 		}
 		links["sessions"] = filepath.Join(history, "sessions")
 	}
 
-	dir, err := os.MkdirTemp("", "rein-codex-home-"+sanitizeRunID(runID))
+	dir, err := os.MkdirTemp(parent, "rein-codex-home-"+sanitizeRunID(runID))
 	if err != nil {
 		return nil, fmt.Errorf("codex: creating a private CODEX_HOME: %w", err)
 	}

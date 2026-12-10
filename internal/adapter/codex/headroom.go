@@ -220,7 +220,7 @@ func (h *probeHandler) onRequest(json.RawMessage, string, json.RawMessage) {}
 // holds the login and nothing else, run from inside that home so it reads no
 // project configuration either.
 func (a *Adapter) spawnProbeProcess(ctx context.Context) (*process, error) {
-	home, err := newHome("headroom", false)
+	home, err := newHome("", "headroom", "")
 	if err != nil {
 		return nil, err
 	}

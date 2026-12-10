@@ -325,12 +325,104 @@ among the full windows. The schema says a client "must not infer recovery from
 percentages or reset times", so the run loop re-reads before it claims again
 after a hold rather than trusting the clock.
 
-## One turn per session
+## One turn per session, or live
 
 Rein's unit of work is an Elk run: one packet in, one deliverable out. Codex
 threads outlive turns, so the thread id is what `Result.SessionID` reports and
 what a later `ResumeID` takes — but the session this adapter hands back ends
 when its turn does. A follow-up is a new session against the same thread.
+
+**A live session (`RunSpec.Live`, an Elk V2 build) keeps the app server and
+the thread open across turns** (`live.go`, verified against codex-cli 0.175.0):
+
+- Each turn is a `turn/start` on the same thread, with the spec's `model` and
+  `effort`. Its own `turn/completed` is a `turn_end`, never `done`. `Send`
+  between turns starts the next turn; during one it steers it.
+- `StopTurn` is `turn/interrupt {threadId, turnId}`: the turn completes as
+  `interrupted`, the `turn_end` says Stopped, and the thread waits for the next
+  message. `Interrupt` ends the session; between turns it ends it at once.
+- `Send` and `StopTurn` never wait on the app server's answer. The build loop
+  that calls them also reads the events, and an answer arrives on the read
+  loop, which waits while it hands an event over. They queue for one worker
+  instead, in order, and a turn that cannot start ends at once as failed.
+- A resume (`thread/resume` on the stored thread id) with no prompt comes back
+  idle. A build switching models resumes the thread with the new `model`, and
+  every later `turn/start` carries it. `thread/resume` of a thread Codex no
+  longer has answers `-32600 no rollout found for thread id …`, which is
+  `ErrSessionNotFound`, so the build starts a fresh session on its branch.
+- A resumed thread's first token total, before any new turn, is taken as the
+  baseline, not as spend: its earlier turns were reported by earlier sessions.
+- A turn that fails on `usageLimitExceeded` ends with the window's reset when
+  the last rate-limit reading gave one; `rateLimitExceeded` and
+  `serverOverloaded` end rate limited; anything else ends failed, in Codex's
+  words.
+- The idle guard (`Timeouts.Idle`) is the adapter's in a live session: a turn
+  with no event for that long, while no question waits on the person, is
+  interrupted and the session ends timed out.
+
+**A live Codex build asks as an OpenCode build does.** The thread runs with
+`danger-full-access`, approvalPolicy `untrusted` and `approvalsReviewer: user`
+(on `thread/start`, `thread/resume` and every `turn/start`; 0.175.0 otherwise
+routes eligible accounts' approvals to `auto_review`, a model of its own), so
+Codex sends every command and patch it does not already trust to Rein, and
+the live ask policy (`internal/adapter/askpolicy`) answers it (`liveAsk`,
+verified against codex-cli 0.175.0 with `TestIntegrationLiveAsks`):
+
+- `item/commandExecution/requestApproval`: Codex shows every command as
+  `/bin/zsh -lc '<script>'`. The script is unwrapped (`shellScript`) when it
+  is exactly one quoted word with no expansion, and the policy reads it; a
+  line it cannot unwrap asks as unknown. An approval that is not for running
+  a command (`kind` other than `command`: terminal input, a checkpoint for a
+  person) asks as unknown, and one for network access
+  (`networkApprovalContext`) as network, never judged by the command's text.
+- `item/fileChange/requestApproval` names only the item, so the changes come
+  from that item's `item/started`: a write outside the worktree or into its
+  `.git` is outside, removing or moving a file tracked at the base is a
+  delete, a patch whose changes were not seen is unknown.
+- An MCP tool call arrives as `mcpServer/elicitation/request` with
+  `_meta.codex_approval_kind: "mcp_tool_call"`. The build's own Elk tools run
+  free; any other tool asks as unknown. Accepting is `{action: accept,
+  content: {}}`, refusing `{action: decline}`. Any other elicitation is still
+  declined.
+- `item/permissions/requestApproval` asks as outside.
+
+What the policy frees is approved at once. Everything else is a
+`permission_request` the build loop shows and answers through `Respond`, and
+the answer is Codex's decision (`accept` / `decline`). A turn that ends with an
+ask open withdraws it, and a request that arrives after the session ended is
+declined. A thread that comes back on any other approval policy or reviewer
+is refused, so a build never runs unasked. The worktree's `.codex/` (project
+config, rules, hooks) is guarded like `.claude/settings*`: a write there asks,
+and the sandbox refuses it.
+
+On autonomy auto on a Mac (`RunSpec.Sandbox`) the app server also runs under
+Rein's write sandbox (`sandbox.go`, `internal/adapter/sandbox`), and its asks
+are marked unattended unless they push or upload, as OpenCode's are: writes go
+only to the worktree, its git storage, the temp folders, Rein's package
+caches, the run's private home (made under `$REIN_HOME/codex/homes` there,
+since the sandbox closes the temp folder's `rein-*` entries) less what Codex
+reads to decide what runs (`config.toml`, `rules/`, `hooks.json`,
+`AGENTS.md`, `AGENTS.override.md`, `skills/`), the build's own history and
+the login. **A build's history is its own**: a live session links
+`$REIN_HOME/codex/builds/<hash of the worktree path>/sessions` rather than the
+shared `$REIN_HOME/codex/sessions`, so a sandboxed build cannot touch another
+build's rollouts, and a resume (a restart, a model switch, a new run on the
+same folder) finds its thread there. Codex's own Seatbelt sandbox is off
+under `danger-full-access`, so the two never nest. A live session whose
+sandbox does not start is refused; a one-turn run reports it through
+`Sandboxed` and starts as before.
+
+**The login under the sandbox.** How 0.175.0 writes a refreshed login could
+not be settled from the binary: its strings show an "auth storage commit
+lock" and "auth file has no parent", which fits a write beside the auth file,
+but not whether it follows the private home's link first, and no refresh was
+forced on a real login. So the sandbox allows writing the real `auth.json`
+(as `auth.json*`, which covers a lock or temporary file named after it; the
+agent can already read the file). A refresh through the link, in place or
+by a rename inside the private home, then succeeds; the second leaves the
+newer login in the private home, which the rotated-login rule (Isolation,
+above) keeps. One that renames a randomly named file inside the real
+`~/.codex` would still be refused: the known limit.
 
 `Send` answers the oldest pending tool question first. Each string is preserved
 as one answer, keyed by the question ID; the JSON-RPC reply is sent only after
@@ -373,9 +465,9 @@ loop writes the same text to `rein.log` and the run's event log. Before
 `ark:rein#38` it said `initialize: context deadline exceeded` to Elk and nothing
 at all locally.
 `Timeouts.Total` is enforced: the adapter interrupts the turn and reports
-`timed_out`. `Timeouts.Idle` is **not** the adapter's to enforce — the contract
-defines it as the run loop's watchdog input, and the `idle` event above is what
-feeds it.
+`timed_out`. On a one-turn run `Timeouts.Idle` is **not** the adapter's to
+enforce — the contract defines it as the run loop's watchdog input, and the
+`idle` event above is what feeds it. A live session enforces it itself (above).
 
 ## Tests
 

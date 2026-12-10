@@ -12,14 +12,14 @@ import (
 	"github.com/elk-work/rein/internal/adapter"
 )
 
-// session is one `codex app-server` process running one turn.
+// session is one `codex app-server` process on one thread.
 //
-// **One turn per session, deliberately.** Rein's unit of work is an Elk run:
-// one packet in, one deliverable out. Codex threads outlive turns, so the
-// thread id is what Result.SessionID reports and what a later resume takes —
-// but the session this adapter hands back ends when its turn does. A follow-up
-// is a new session against the same thread, not a second turn smuggled into
-// the first.
+// Without RunSpec.Live it runs one turn: Rein's unit of work is an Elk run,
+// one packet in, one deliverable out, and the session ends when its turn
+// does. A follow-up is a new session against the same thread. With Live (an
+// Elk V2 build) the process and the thread stay open across turns: each
+// turn ends with an EventTurnEnd, Send starts the next one, and StopTurn
+// stops the running one without ending the session (live.go).
 type session struct {
 	connectorURL string
 	a            *Adapter
@@ -65,8 +65,25 @@ type session struct {
 	pending     map[string]pendingApproval
 	questions   []*pendingQuestions
 	interrupted bool
-	result      adapter.Result
-	err         error
+	// Live sessions only (live.go). inTurn is true from a turn/start until
+	// its turn/completed; stopping marks a turn StopTurn interrupted.
+	// work is the queue Send and StopTurn hand their calls to.
+	inTurn   bool
+	stopping bool
+	work     chan func()
+	workOnce sync.Once
+	// changes are the file changes Codex announced, by item id, for the
+	// approval that names only the item (live.go).
+	changes map[string]json.RawMessage
+	// answeredAt is when the person last answered an ask: the idle guard
+	// counts from it too. Not lastEmit, whose lock a blocked emit holds.
+	answeredAt time.Time
+	// turnSeen: the read loop has seen this session's own turn/started for
+	// the running turn. Set and read only there, so it orders against the
+	// token readings (onUsage).
+	turnSeen bool
+	result   adapter.Result
+	err      error
 
 	// rateLimit is the subscription window as the last
 	// `account/rateLimits/updated` described it, for [session.Telemetry].
@@ -162,8 +179,14 @@ func (s *session) handshake(ctx context.Context) error {
 			Model:                 s.spec.Model,
 			DeveloperInstructions: s.spec.SystemPrompt,
 			Config:                s.threadConfig(),
+			ApprovalsReviewer:     s.reviewer(),
 		}, &thr)
 		if err != nil {
+			var rpcErr *rpcError
+			if errors.As(err, &rpcErr) && strings.Contains(rpcErr.Message, "no rollout found") {
+				// codex-cli 0.175.0's words for a thread it no longer has.
+				return fmt.Errorf("%w: codex has no thread %s", adapter.ErrSessionNotFound, s.spec.ResumeID)
+			}
 			return s.startupError("thread/resume "+s.spec.ResumeID, err)
 		}
 	} else {
@@ -174,17 +197,37 @@ func (s *session) handshake(ctx context.Context) error {
 			Model:                 s.spec.Model,
 			DeveloperInstructions: s.spec.SystemPrompt,
 			Config:                s.threadConfig(),
+			ApprovalsReviewer:     s.reviewer(),
 		}, &thr)
 		if err != nil {
 			return s.startupError("thread/start", err)
 		}
 	}
 
+	if s.spec.Live && (thr.ApprovalPolicy != string(s.approval) || thr.ApprovalsReviewer != "user") {
+		// A build that cannot ask the person must not run (live.go).
+		return &adapter.Refusal{Err: adapter.ErrNotSupported,
+			Line: "Codex would not ask you before what leaves the build's folder (approval policy " +
+				orString(thr.ApprovalPolicy, "unknown") + ", reviewer " + orString(thr.ApprovalsReviewer, "unknown") +
+				"), so the build did not start."}
+	}
 	s.mu.Lock()
 	s.threadID = thr.Thread.ID
 	s.model = thr.Model
 	s.transcriptPath = thr.Thread.Path
 	s.mu.Unlock()
+
+	if s.spec.Live {
+		// A live session with no prompt comes back idle: the next Send
+		// starts its turn.
+		if s.spec.Prompt == "" {
+			return nil
+		}
+		if err := s.startTurn(ctx, s.spec.Prompt); err != nil {
+			return s.startupError("turn/start", err)
+		}
+		return nil
+	}
 
 	prompt := s.spec.Prompt
 	if prompt == "" {
@@ -335,6 +378,10 @@ func (s *session) run() {
 		s.finishProcessExit(err)
 	}()
 
+	if idle := s.spec.Timeouts.Idle; idle > 0 && s.spec.Live {
+		go s.watchIdle(idle)
+	}
+
 	if total := s.spec.Timeouts.Total; total > 0 {
 		go func() {
 			t := time.NewTimer(total)
@@ -477,6 +524,9 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 			s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "subagent turn started", Raw: params})
 			return
 		}
+		s.mu.Lock()
+		s.turnSeen = true
+		s.mu.Unlock()
 		s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "turn started", Raw: params})
 
 	case notifyTurnCompleted:
@@ -494,6 +544,10 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 			}
 			s.emit(adapter.Event{Kind: adapter.EventProgress,
 				Text: who + " turn " + orString(n.Turn.Status, "completed"), Raw: params})
+			return
+		}
+		if s.spec.Live {
+			s.endLiveTurn(n.Turn)
 			return
 		}
 		s.finishTurn(n.Turn)
@@ -589,6 +643,12 @@ func (s *session) onItemStarted(item threadItem, raw json.RawMessage) {
 		s.emit(adapter.Event{Kind: adapter.EventToolUse, Text: item.Command, Raw: raw,
 			Tool: &adapter.ToolUse{ID: item.ID, Name: "shell", Input: jsonObject("command", item.Command, "cwd", item.Cwd)}})
 	case itemFileChange:
+		s.mu.Lock()
+		if s.changes == nil {
+			s.changes = map[string]json.RawMessage{}
+		}
+		s.changes[item.ID] = item.Changes
+		s.mu.Unlock()
 		s.emit(adapter.Event{Kind: adapter.EventToolUse, Text: "applying a patch", Raw: raw,
 			Tool: &adapter.ToolUse{ID: item.ID, Name: "apply_patch", Input: item.Changes}})
 	case itemMCPToolCall:
@@ -652,7 +712,25 @@ func (s *session) onItemCompleted(item threadItem, own bool, raw json.RawMessage
 // tokens are the run's spend too and are counted, against its own total.
 func (s *session) onUsage(threadID string, u threadTokenUsage, raw json.RawMessage) {
 	s.mu.Lock()
-	prev := s.reportedTotal[threadID]
+	prev, seen := s.reportedTotal[threadID]
+	// A resumed thread's total carries its earlier turns, which earlier
+	// sessions reported (codex-cli 0.175.0 sends it right after
+	// thread/resume). Its first reading is the baseline: all of it between
+	// turns, all but the last call's when a turn started first. The thread
+	// id is checked loosely: this can arrive before the handshake has
+	// recorded the resumed thread's.
+	if !seen && s.spec.Live && s.spec.ResumeID != "" &&
+		(threadID == "" || s.threadID == "" || threadID == s.threadID) {
+		prev = u.Total
+		if s.turnSeen {
+			prev = tokenUsageBreakdown{
+				InputTokens:           u.Total.InputTokens - u.Last.InputTokens,
+				OutputTokens:          u.Total.OutputTokens - u.Last.OutputTokens,
+				CachedInputTokens:     u.Total.CachedInputTokens - u.Last.CachedInputTokens,
+				CacheWriteInputTokens: u.Total.CacheWriteInputTokens - u.Last.CacheWriteInputTokens,
+			}
+		}
+	}
 	s.reportedTotal[threadID] = u.Total
 	inc := adapter.Usage{
 		InputTokens:      u.Total.InputTokens - prev.InputTokens,
@@ -673,6 +751,18 @@ func (s *session) onUsage(threadID string, u threadTokenUsage, raw json.RawMessa
 // onRequest implements [handler]. Every server request gets an answer, even
 // the ones this adapter refuses: an unanswered request wedges the turn.
 func (s *session) onRequest(id json.RawMessage, method string, params json.RawMessage) {
+	select {
+	case <-s.done:
+		// Nobody is left to answer: nothing is approved after the end.
+		s.declineRequest(id, method, codeRequestFailed, "rein: the session has ended")
+		return
+	default:
+	}
+	if s.spec.Live && (method == reqCommandApproval || method == reqFileChangeApproval || method == reqPermissionsApproval ||
+		method == reqMCPElicitation && liveElicitation(params)) {
+		s.liveAsk(id, method, params)
+		return
+	}
 	switch method {
 	case reqCommandApproval:
 		var p commandApprovalParams
@@ -768,6 +858,12 @@ func (s *session) approvalRequested(id json.RawMessage, method string, profile j
 // answerApproval writes the vendor-shaped answer for one approval method.
 func (s *session) answerApproval(id json.RawMessage, method string, profile json.RawMessage, allow bool) {
 	switch method {
+	case reqMCPElicitation: // an MCP tool call's approval (live.go)
+		if allow {
+			_ = s.conn.reply(id, map[string]any{"action": "accept", "content": map[string]any{}})
+			return
+		}
+		_ = s.conn.reply(id, map[string]any{"action": "decline"})
 	case reqPermissionsApproval:
 		// The response grants a profile; there is no "decline" in the shape.
 		// Allowing echoes the requested profile back — request and grant are
@@ -838,6 +934,9 @@ func (s *session) Send(ctx context.Context, input string) (retErr error) {
 	}
 	threadID, turnID := s.threadID, s.turnID
 	s.mu.Unlock()
+	if s.spec.Live {
+		return s.sendLive(input)
+	}
 	if turnID == "" {
 		return fmt.Errorf("codex: no turn is running")
 	}
@@ -868,6 +967,9 @@ func (s *session) Respond(ctx context.Context, resp adapter.PermissionResponse) 
 		return fmt.Errorf("codex: no permission request %q is waiting", resp.ID)
 	}
 	s.answerApproval(p.id, p.method, p.profile, resp.Allow)
+	s.mu.Lock()
+	s.answeredAt = time.Now() // the idle guard starts over after the wait
+	s.mu.Unlock()
 	if !resp.Allow && resp.Reason != "" {
 		// The decision shapes carry no reason field, so the only way the agent
 		// learns why is to be told. An agent that does not know why retries the
@@ -894,10 +996,26 @@ func (s *session) Interrupt(ctx context.Context) (retErr error) {
 	s.mu.Lock()
 	s.interrupted = true
 	threadID, turnID := s.threadID, s.turnID
+	idle := s.spec.Live && !s.inTurn
 	s.mu.Unlock()
+	if idle {
+		// A live session between turns has no turn to end: nothing would
+		// ever arrive to finish it. Not on the caller's goroutine, which
+		// reads the events only once this returns (runner.interrupt).
+		go s.finish(adapter.StatusInterrupted, "", nil)
+		return nil
+	}
 
 	var err error
-	if turnID != "" {
+	if turnID != "" && s.spec.Live {
+		// Not on the caller's goroutine, which may be the one the read loop
+		// is waiting on to take an event (live.go).
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = s.conn.call(ctx, methodTurnInterrupt, turnInterruptParams{ThreadID: threadID, TurnID: turnID}, nil)
+		}()
+	} else if turnID != "" {
 		err = s.conn.call(ctx, methodTurnInterrupt, turnInterruptParams{
 			ThreadID: threadID, TurnID: turnID,
 		}, nil)

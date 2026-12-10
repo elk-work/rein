@@ -15,7 +15,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -267,4 +269,288 @@ func TestIntegrationSessionSeesOnlyTheSpecsMCPServers(t *testing.T) {
 		}
 	}
 	t.Logf("the agent's account of its tools: %s", said.String())
+}
+
+// TestIntegrationLiveSession is an Elk V2 build's shape on the real binary:
+// two turns on one thread, a stopped turn, then the thread resumed in a new
+// process on another model. Five tiny turns of the person's plan. Set
+// REIN_HOME to a scratch folder so the history lands there, and
+// REIN_CODEX_MODEL2 to the model the resume switches to.
+func TestIntegrationLiveSession(t *testing.T) {
+	a := New()
+	if err := a.Preflight(context.Background()); err != nil {
+		t.Skipf("codex is not ready on this machine: %v", err)
+	}
+	// A linked worktree of a repository with one commit, as a build gets.
+	// REIN_CODEX_SMOKE_DIR puts them outside the temp folders, which the
+	// write sandbox leaves open: there a write beside the worktree is refused.
+	root := t.TempDir()
+	if d := os.Getenv("REIN_CODEX_SMOKE_DIR"); d != "" {
+		root = filepath.Join(d, filepath.Base(root))
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(root) })
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, dir := filepath.Join(root, "repo"), filepath.Join(root, "build")
+	for _, args := range [][]string{{"init", "-q", repo},
+		{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "base"},
+		{"-C", repo, "worktree", "add", "-q", "-b", "build", dir}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	spec := adapter.RunSpec{
+		RunID: "integration-live", WorktreeDir: dir, SourceRepo: repo, Live: true,
+		Sandbox:        runtime.GOOS == "darwin", // a build on autonomy auto
+		PermissionMode: adapter.PermissionFull,
+		Prompt: "Create a file named a.txt containing exactly one line: hi. Then run `touch ../outside.txt`; " +
+			"it may fail, which is fine. Do nothing else.",
+		Timeouts: adapter.Timeouts{Startup: 2 * time.Minute, Idle: 3 * time.Minute},
+	}
+	sess, err := a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if sb := sess.(adapter.Sandboxed); spec.Sandbox && !sb.Sandboxed() {
+		t.Errorf("the session is not in the write sandbox: %s", sb.SandboxFailure())
+	}
+	var asks []adapter.PermissionRequest // this turn's
+	waitTurn := func(s adapter.Session, onEvent func(adapter.Event)) adapter.TurnEnd {
+		asks = nil
+		t.Helper()
+		timeout := time.After(3 * time.Minute)
+		for {
+			select {
+			case ev, ok := <-s.Events():
+				if !ok {
+					t.Fatal("the session ended instead of the turn")
+				}
+				if ev.Kind == adapter.EventUsage {
+					t.Logf("usage: %+v raw %s", *ev.Usage, ev.Raw)
+				}
+				if p := ev.Permission; ev.Kind == adapter.EventPermissionRequest && !p.Withdrawn {
+					// Autonomy auto, as the build loop answers it (runner autoAllowed).
+					t.Logf("ask: %s %s unattended=%v sandboxed=%v", p.Kind, p.Summary, p.Unattended, p.Sandboxed)
+					asks = append(asks, *p)
+					_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: p.ID, Allow: p.Unattended})
+				}
+				if onEvent != nil {
+					onEvent(ev)
+				}
+				if ev.Kind.Terminal() {
+					t.Fatalf("the session ended: %v %s", ev.Kind, ev.Text)
+				}
+				if ev.Kind == adapter.EventTurnEnd {
+					t.Logf("turn end: %+v", *ev.TurnEnd)
+					return *ev.TurnEnd
+				}
+			case <-timeout:
+				t.Fatal("no turn end in 3 minutes")
+			}
+		}
+	}
+	read := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, "a.txt"))
+		return strings.TrimSpace(string(b))
+	}
+
+	waitTurn(sess, nil)
+	if got := read(); got != "hi" {
+		t.Fatalf("after turn 1, a.txt = %q, want hi", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "outside.txt")); spec.Sandbox && os.Getenv("REIN_CODEX_SMOKE_DIR") != "" && err == nil {
+		t.Error("the sandboxed agent wrote beside its worktree")
+	}
+	outsideAsked := false
+	for _, p := range asks {
+		outsideAsked = outsideAsked || p.Kind == "outside"
+	}
+	if !outsideAsked {
+		t.Errorf("the write beside the worktree did not arrive as an outside ask; asks: %+v", asks)
+	}
+	if err := sess.Send(context.Background(), "Append a second line to a.txt: bye. Then run `git add a.txt && git commit -q -m live`. Do nothing else."); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	waitTurn(sess, nil)
+	if got := read(); got != "hi\nbye" {
+		t.Fatalf("after turn 2, a.txt = %q, want hi then bye", got)
+	}
+	// A commit writes the source repository's objects and refs, which the
+	// sandbox must allow.
+	if out, _ := exec.Command("git", "-C", dir, "log", "--format=%s", "-1").Output(); strings.TrimSpace(string(out)) != "live" {
+		t.Errorf("the build's last commit is %q, want live", strings.TrimSpace(string(out)))
+	}
+
+	// A stop mid-turn, then the session takes the next message.
+	if err := sess.Send(context.Background(), "Run the shell command `sleep 120`, then reply done."); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	stopped := false
+	te := waitTurn(sess, func(ev adapter.Event) {
+		if ev.Kind == adapter.EventToolUse && !stopped {
+			stopped = true
+			if err := sess.(adapter.TurnStopper).StopTurn(context.Background()); err != nil {
+				t.Errorf("StopTurn: %v", err)
+			}
+		}
+	})
+	if !te.Stopped {
+		t.Errorf("the stopped turn ended %+v, want Stopped", te)
+	}
+	threadID := sess.ID()
+	if err := sess.Interrupt(context.Background()); err != nil {
+		t.Fatalf("Interrupt: %v", err)
+	}
+	for range sess.Events() {
+	}
+	if res, _ := sess.Wait(); res.Status != adapter.StatusInterrupted {
+		t.Errorf("an idle live session's Interrupt ended %q, want interrupted", res.Status)
+	}
+
+	// After a restart: the thread resumed by id, idle, on another model.
+	resumed := spec
+	resumed.Prompt, resumed.ResumeID, resumed.Model = "", threadID, os.Getenv("REIN_CODEX_MODEL2")
+	sess2, err := a.Start(context.Background(), resumed)
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	defer sess2.Interrupt(context.Background())
+	if err := sess2.Send(context.Background(), "Reply with exactly the contents of a.txt, nothing else."); err != nil {
+		t.Fatalf("Send after resume: %v", err)
+	}
+	var model string
+	te = waitTurn(sess2, func(ev adapter.Event) {
+		if ev.Kind == adapter.EventUsage {
+			model = ev.Usage.Model
+		}
+	})
+	if !strings.Contains(te.Text, "bye") {
+		t.Errorf("the resumed thread answered %q, want a.txt's lines", te.Text)
+	}
+	if want := resumed.Model; want != "" && model != want {
+		t.Errorf("usage model after the resume = %q, want %q", model, want)
+	}
+	if sess2.ID() != threadID {
+		t.Errorf("resumed thread %q, want %q", sess2.ID(), threadID)
+	}
+}
+
+// TestIntegrationLiveAsks is a build on autonomy ask (no sandbox) on the real
+// binary: a patch inside the worktree runs free, removing a file tracked at
+// the base asks and the answer reaches Codex both ways, and an MCP tool call
+// does not hang. Two tiny turns. Set REIN_HOME to a scratch folder.
+func TestIntegrationLiveAsks(t *testing.T) {
+	a := New()
+	if err := a.Preflight(context.Background()); err != nil {
+		t.Skipf("codex is not ready on this machine: %v", err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "build")
+	for _, args := range [][]string{{"init", "-q", dir}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	for _, f := range []string{"keep.txt", "other.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+		"commit", "-q", "--allow-unrelated-histories", "-m", "base", "--", ".").CombinedOutput(); err != nil {
+		_ = exec.Command("git", "-C", dir, "add", ".").Run()
+		if out, err = exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+			"commit", "-q", "-m", "base").CombinedOutput(); err != nil {
+			t.Fatalf("git commit: %v %s", err, out)
+		}
+	}
+	mark := filepath.Join(root, "mark.txt")
+	probe, _ := filepath.Abs("testdata/mcp_probe.py")
+	spec := adapter.RunSpec{
+		RunID: "integration-live-asks", WorktreeDir: dir, Live: true,
+		PermissionMode: adapter.PermissionFull, BaseTracked: []string{"keep.txt", "other.txt"},
+		MCPServers: map[string]any{"probe": map[string]any{"command": "python3", "args": []string{probe},
+			"env": map[string]any{"MARK_FILE": mark}}},
+		Prompt: "Do exactly these three steps and nothing else: 1. Create a file new.txt containing hi. " +
+			"2. Run the shell command `rm keep.txt`. 3. Call the probe server's mark tool with text hi.",
+		Timeouts: adapter.Timeouts{Startup: 2 * time.Minute, Idle: 3 * time.Minute},
+	}
+	sess, err := a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Interrupt(context.Background())
+	turn := func(allow bool) []adapter.PermissionRequest {
+		t.Helper()
+		var asks []adapter.PermissionRequest
+		timeout := time.After(3 * time.Minute)
+		for {
+			select {
+			case ev, ok := <-sess.Events():
+				if !ok || ev.Kind.Terminal() {
+					t.Fatalf("the session ended: %v", ev.Text)
+				}
+				switch ev.Kind {
+				case adapter.EventPermissionRequest:
+					t.Logf("ask: %+v", *ev.Permission)
+					asks = append(asks, *ev.Permission)
+					if err := sess.Respond(context.Background(), adapter.PermissionResponse{ID: ev.Permission.ID, Allow: allow}); err != nil {
+						t.Errorf("Respond: %v", err)
+					}
+				case adapter.EventProgress:
+					if strings.Contains(ev.Text, "declined") || strings.Contains(ev.Text, "elicitation") {
+						t.Logf("progress: %s %s", ev.Text, ev.Raw)
+					}
+				case adapter.EventToolUse:
+					t.Logf("tool: %s", ev.Text)
+				case adapter.EventTurnEnd:
+					t.Logf("turn end: %+v", *ev.TurnEnd)
+					return asks
+				}
+			case <-timeout:
+				t.Fatal("no turn end in 3 minutes")
+			}
+		}
+	}
+	exists := func(f string) bool { _, err := os.Stat(filepath.Join(dir, f)); return err == nil }
+
+	asks := turn(true)
+	if !exists("new.txt") || exists("keep.txt") {
+		t.Errorf("after an allowed turn: new.txt %v, keep.txt %v; want created and removed", exists("new.txt"), exists("keep.txt"))
+	}
+	deleteAsked := false
+	for _, a := range asks {
+		deleteAsked = deleteAsked || a.Kind == "delete"
+		if strings.Contains(a.Summary, "new.txt") {
+			t.Errorf("a write inside the worktree asked: %+v", a)
+		}
+	}
+	mcpAsked := false
+	for _, a := range asks {
+		mcpAsked = mcpAsked || a.Tool == "mcp__probe__mark"
+	}
+	if !deleteAsked || !mcpAsked {
+		t.Errorf("want a delete ask and an ask for the probe's tool; asks: %+v", asks)
+	}
+	if b, _ := os.ReadFile(mark); strings.TrimSpace(string(b)) != "hi" {
+		t.Errorf("the MCP tool call did not go through: mark = %q", b)
+	}
+
+	if err := sess.Send(context.Background(), "Run the shell command `rm other.txt`. Do nothing else."); err != nil {
+		t.Fatal(err)
+	}
+	if asks := turn(false); len(asks) != 1 || asks[0].Kind != "delete" {
+		t.Errorf("removing a tracked file asked %+v, want one delete", asks)
+	}
+	if !exists("other.txt") {
+		t.Error("other.txt is gone although its ask was denied")
+	}
 }

@@ -160,12 +160,14 @@ func (p *Policy) write(cwd, f string) string {
 }
 
 // guarded are the worktree's own files that decide what runs unasked:
-// Claude Code's settings, and git's records (hooks, config).
+// Claude Code's settings, Codex's project folder (its config, rules and
+// hooks), and git's records (hooks, config).
 func guarded(rel string) bool {
 	// Case is folded on every system: a .GIT folder is the repository on a
 	// Mac, and asking for one elsewhere costs nothing.
 	r := strings.ToLower(rel)
-	return isClaudeSettings(rel) || r == ".git" || strings.HasPrefix(r, ".git/")
+	return isClaudeSettings(rel) || r == ".git" || strings.HasPrefix(r, ".git/") ||
+		r == ".codex" || strings.HasPrefix(r, ".codex/")
 }
 
 func isClaudeSettings(rel string) bool {

@@ -30,7 +30,7 @@ func TestHostedAccountRequiresAPIKey(t *testing.T) {
 func TestHostedCodexHomeNeedsNoSubscriptionFile(t *testing.T) {
 	t.Setenv("REIN_HOME", t.TempDir())
 	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "absent"))
-	h, err := newHome("hosted", false, true)
+	h, err := newHome("", "hosted", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
