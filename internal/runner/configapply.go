@@ -250,6 +250,22 @@ func (r *Runner) reconcileIdleTo(next config.Config) {
 	if !still {
 		r.pendingCfg = nil
 		r.pendingKeys = nil
+	} else {
+		// The file is what these queues should serve. pendingCfg may still
+		// point at the edit this file withdrew. Adopting that would publish
+		// it, and start a queue the file no longer lists, after the hash of
+		// the file has already been accepted.
+		copied := next
+		r.pendingCfg = &copied
+		var keys []string
+		for _, qr := range r.qrs {
+			if qr.removed.Load() || !qr.claimsPaused.Load() {
+				continue
+			}
+			keys = append(keys, qr.workspace+"/"+qr.q.Name)
+		}
+		sort.Strings(keys)
+		r.pendingKeys = keys
 	}
 	r.qrsMu.Unlock()
 }

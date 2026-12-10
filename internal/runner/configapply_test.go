@@ -148,6 +148,87 @@ func TestRevertPausesAQueueThatAlreadyApplied(t *testing.T) {
 	}
 }
 
+// A file put back while one queue is mid-run on an edit it already took must
+// adopt the file, not that edit. Otherwise a queue the file no longer lists
+// is started, and the accepted hash means the disk is not read again.
+func TestRevertAdoptsTheFileNotTheEditItWithdrew(t *testing.T) {
+	const oldBody = "" +
+		"workspace = \"Scout\"\n" +
+		"\n" +
+		"[[queues]]\n" +
+		"name = \"mac-claude\"\n" +
+		"agent_kind = \"claude\"\n" +
+		"\n" +
+		"[[queues]]\n" +
+		"name = \"mac-codex\"\n" +
+		"agent_kind = \"codex\"\n"
+	newBody := strings.Replace(oldBody, "agent_kind = \"claude\"\n", "agent_kind = \"claude\"\nparallel = 2\n", 1) +
+		"\n[[queues]]\nname = \"mac-grok\"\nagent_kind = \"grok\"\n"
+	old := loadCfg(t, oldBody)
+	edited := loadCfg(t, newBody)
+	abandoned := edited
+	r := &Runner{opts: Options{Config: old, Out: io.Discard}, pendingCfg: &abandoned}
+	claudeQ, ok := edited.Queue("mac-claude")
+	if !ok {
+		t.Fatal("edited config has no mac-claude")
+	}
+	codexQ, ok := old.Queue("mac-codex")
+	if !ok {
+		t.Fatal("file has no mac-codex")
+	}
+	claude := &queueRunner{r: r, q: claudeQ, workspace: "Scout", bound: edited, boundSet: true}
+	claude.tel.runID = "run-claude"
+	codex := &queueRunner{r: r, q: codexQ, workspace: "Scout", bound: old, boundSet: true}
+	codex.tel.runID = "run-codex"
+	codex.pending = &queuePending{cfg: edited, q: claudeQ}
+	codex.claimsPaused.Store(true)
+	r.qrs = []*queueRunner{claude, codex}
+
+	r.reconcileIdleTo(old)
+	if r.pendingCfg == nil {
+		t.Fatal("the revert left nothing to adopt")
+	}
+	for _, q := range r.pendingCfg.Queues {
+		if q.Name == "mac-grok" {
+			t.Fatal("the withdrawn queue was still the config to adopt")
+		}
+	}
+	if !claude.claimsPaused.Load() {
+		t.Fatal("the queue mid-run on the withdrawn edit was not paused")
+	}
+	if codex.claimsPaused.Load() {
+		t.Fatal("the queue already serving the file stayed paused")
+	}
+
+	home := t.TempDir()
+	store := keyring.NewFileStore(filepath.Join(home, keyring.FileName))
+	if err := store.Set("Scout", "mac-claude", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	r.opts.Store = store
+	r.opts.NewClient = func(url, token string) (*elk.Client, error) {
+		return elk.New("http://127.0.0.1:1", token)
+	}
+	r.host = &HostCapabilities{}
+	claude.tel.runID = ""
+	if _, err := claude.applyConfigChange(); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, q := range r.opts.Config.Queues {
+		names = append(names, q.Name)
+		if q.Name == "mac-claude" && q.Parallel != 0 {
+			t.Fatal("the adopted config kept parallel=2")
+		}
+	}
+	if strings.Join(names, ",") != "mac-claude,mac-codex" {
+		t.Fatalf("adopted queues = %v, want the file", names)
+	}
+	if r.pendingCfg != nil {
+		t.Fatal("the revert was not adopted once the run finished")
+	}
+}
+
 func loadCfg(t *testing.T, body string) config.Config {
 	t.Helper()
 	path := t.TempDir() + "/config.toml"
