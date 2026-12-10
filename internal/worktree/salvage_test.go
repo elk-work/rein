@@ -29,6 +29,8 @@ func TestSalvage(t *testing.T) {
 	salvageGit(t, repo, "init", "-q")
 	salvageGit(t, repo, "config", "user.email", "rein@example.test")
 	salvageGit(t, repo, "config", "user.name", "Rein Test")
+	// Recovery asserts exact bytes, independent of the host Git line-ending defaults.
+	salvageGit(t, repo, "config", "core.autocrlf", "false")
 	put("tracked", "original\n")
 	put("binary", "\x00original")
 	put(".gitignore", "ignored\n")

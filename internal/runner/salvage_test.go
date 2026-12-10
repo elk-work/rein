@@ -62,6 +62,8 @@ func TestStuckCleanupSalvagesWorkAndReportsLocation(t *testing.T) {
 			salvageGitIn(t, repo, "init", "-q", "-b", "main")
 			salvageGitIn(t, repo, "config", "user.email", "rein@example.test")
 			salvageGitIn(t, repo, "config", "user.name", "Rein Test")
+			// Recovery asserts exact bytes, independent of the host Git line-ending defaults.
+			salvageGitIn(t, repo, "config", "core.autocrlf", "false")
 			if err := os.WriteFile(filepath.Join(repo, "tracked"), []byte("base\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
