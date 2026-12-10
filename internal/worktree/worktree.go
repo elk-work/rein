@@ -525,8 +525,7 @@ var initStopRE = regexp.MustCompile(`(?m)^elk-init-stop: (\S+) ?(.*)$`)
 // been discarded: its work is merged, sits on a pushed branch in a PR, or was
 // thrown away, and a source clone that keeps every `rein/run-*` branch grew
 // to 1,173 of them. `git worktree remove --force` also discards uncommitted
-// changes — the trade a v0 that reaps immediately after submit is making, and
-// the reason `rein run --keep-worktrees` exists. The tip is logged when the
+// changes, so the runner calls Salvage before reaping (including retries). The tip is logged when the
 // branch is deleted; unpushed work remains reachable by its branch name.
 //
 // Every `.ark` link is removed FIRST. Neither git nor os.RemoveAll follows a

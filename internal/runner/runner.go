@@ -347,6 +347,8 @@ type Options struct {
 
 // WorktreeManager is the slice of internal/worktree the loop uses.
 type WorktreeManager interface {
+	// Salvage saves uncommitted work before reporting a blocker or reaping.
+	Salvage(ctx context.Context, wt *worktree.Worktree, dest string) (string, error)
 	Create(ctx context.Context, req worktree.Request) (*worktree.Worktree, error)
 	Reap(ctx context.Context, wt *worktree.Worktree) error
 	// Remove takes the worktree away and keeps its branch: a dropped build.
