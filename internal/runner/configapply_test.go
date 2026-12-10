@@ -1,11 +1,15 @@
 package runner
 
 import (
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/elk-work/rein/internal/config"
+	"github.com/elk-work/rein/internal/elk"
+	"github.com/elk-work/rein/internal/keyring"
 )
 
 func TestQueuesTouchedIgnoresACommentAndAScopedDefault(t *testing.T) {
@@ -96,6 +100,51 @@ func TestFingerprintSeesAnMCPServerBody(t *testing.T) {
 	q, _ := cur.Queue("mac-claude")
 	if queueFingerprint(cur, q) == queueFingerprint(next, q) {
 		t.Fatal("an MCP server URL change looked like a comment")
+	}
+}
+
+// A queue that already installed an edit, then claimed, must be paused when
+// the file is put back. The process config was never moved, so the file
+// matches it and the edit looks empty. The checker only records the edit.
+func TestRevertPausesAQueueThatAlreadyApplied(t *testing.T) {
+	const base = "workspace = \"Scout\"\n\n[[queues]]\nname = \"mac-claude\"\nagent_kind = \"claude\"\n"
+	cur := loadCfg(t, base)
+	edited := loadCfg(t, strings.Replace(base, "agent_kind = \"claude\"\n", "agent_kind = \"claude\"\nparallel = 2\n", 1))
+	nq, _ := edited.Queue("mac-claude")
+	r := &Runner{opts: Options{Config: cur, Out: io.Discard}}
+	qr := &queueRunner{r: r, q: nq, workspace: "Scout", bound: edited, boundSet: true}
+	qr.tel.runID = "run-7"
+	r.qrs = []*queueRunner{qr}
+
+	r.reconcileIdleTo(cur)
+	if !qr.claimsPaused.Load() {
+		t.Fatal("a queue serving settings the file has left was left claiming")
+	}
+	if qr.pending == nil || qr.pending.q.Parallel != 0 {
+		t.Fatalf("pending = %#v, want the file's queue back", qr.pending)
+	}
+	if qr.q.Parallel != 2 {
+		t.Fatal("the checker rewrote a queue that still holds a run")
+	}
+	home := t.TempDir()
+	store := keyring.NewFileStore(filepath.Join(home, keyring.FileName))
+	if err := store.Set("Scout", "mac-claude", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	r.opts.Store = store
+	r.opts.NewClient = func(url, token string) (*elk.Client, error) {
+		return elk.New("http://127.0.0.1:1", token)
+	}
+	r.host = &HostCapabilities{}
+	qr.tel.runID = ""
+	if _, err := qr.applyConfigChange(); err != nil {
+		t.Fatal(err)
+	}
+	if qr.claimsPaused.Load() || qr.q.Parallel != 0 {
+		t.Fatalf("after the run, paused=%v parallel=%d", qr.claimsPaused.Load(), qr.q.Parallel)
+	}
+	if qr.config().Queues[0].Parallel != 0 {
+		t.Fatal("the queue kept resolving against the settings the file left")
 	}
 }
 

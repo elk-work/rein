@@ -123,7 +123,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	// A hosted run has exactly its selected allowlisted repository. Local
 	// checkout probes cannot establish this capability before the clone exists.
 	if qr.r.opts.Hosted {
-		target, err := ResolveHostedRepo(qr.r.opts.Config, qr.q, wo.Text)
+		target, err := ResolveHostedRepo(qr.config(), qr.q, wo.Text)
 		if err != nil {
 			return qr.stuck(ctx, wo, "Rein could not tell which repository this run is in", err.Error())
 		}
@@ -431,7 +431,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	if !qr.r.opts.Hosted {
 		// Repositories the packet declares, or the direction's workflow
 		// reaches, beyond this one (reach.go, ark:rein#85).
-		if reach := resolveReach(ctx, qr.r.opts.Config, qr.q, wo, repo.Path); !reach.empty() {
+		if reach := resolveReach(ctx, qr.config(), qr.q, wo, repo.Path); !reach.empty() {
 			spec.SystemPrompt = applyReach(spec.SystemPrompt, reach)
 			qr.logf("run %s: repositories in reach: %s", wo.RunID, reach.summary())
 		}
@@ -1228,7 +1228,7 @@ func workOrderArkTasks(wo *elk.WorkOrder) []arkTask {
 // resolve the remote default branch, the right answer almost everywhere.
 func (qr *queueRunner) baseRefFor(repo RepoResolution) string {
 	if repo.Name != "" {
-		if ref, ok := qr.r.opts.Config.BaseRefs[repo.Name]; ok && ref != "" {
+		if ref, ok := qr.config().BaseRefs[repo.Name]; ok && ref != "" {
 			return ref
 		}
 	}
@@ -2389,7 +2389,7 @@ func (qr *queueRunner) wranglerOnlyNote(cycle bool, missing []string) string {
 // not read as the fix: a withheld name stays withheld whatever else is listed.
 func (qr *queueRunner) withheldNote(missing []string) string {
 	withheld := map[string]bool{}
-	for _, n := range append(append([]string(nil), qr.r.opts.Config.WithholdCapabilities...), qr.q.WithholdCapabilities...) {
+	for _, n := range append(append([]string(nil), qr.config().WithholdCapabilities...), qr.q.WithholdCapabilities...) {
 		withheld[canonicalCapability(n)] = true
 	}
 	var names []string

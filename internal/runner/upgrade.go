@@ -176,8 +176,15 @@ func (r *Runner) checkConfigChange() {
 		return
 	}
 	r.upgradeMu.Lock()
-	if !r.cfgHashSet || h == r.cfgHash {
+	same := r.cfgHashSet && h == r.cfgHash
+	if !r.cfgHashSet || same {
 		r.upgradeMu.Unlock()
+		// A queue enrolled a moment ago can fail to start because the token
+		// is written after the file. The hash already matches, so the retry
+		// is here, not on the next edit.
+		if same {
+			r.startMissingQueues()
+		}
 		return
 	}
 	cur := r.cfgReport

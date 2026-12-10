@@ -197,6 +197,8 @@ func (qr *queueRunner) forkRun() *queueRunner {
 		owner:     root,
 		subOwner:  root,
 		parallel:  1,
+		bound:     qr.bound,
+		boundSet:  qr.boundSet,
 	}
 }
 

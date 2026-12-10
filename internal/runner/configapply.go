@@ -183,6 +183,9 @@ func (r *Runner) applyConfigEdit() {
 		if !ok {
 			p.remove = true
 		}
+		// The checker only records the edit. The serve loop installs it, at
+		// the top of its next poll, after it has finished the heartbeat.
+		// Writing qr.q or qr.elk from here races that loop.
 		qr.pendingMu.Lock()
 		qr.pending = p
 		qr.pendingMu.Unlock()
@@ -191,19 +194,16 @@ func (r *Runner) applyConfigEdit() {
 			r.logf("config: waiting for run %s on %s", strings.Join(ids, ", "), key)
 			continue
 		}
-		r.logf("config: %s has no run in flight; applying now", key)
-		if exit, err := qr.applyConfigChange(); err != nil {
-			r.logf("config: %s not applied yet: %v", key, err)
-		} else if exit {
-			qr.removed.Store(true)
-		}
+		r.logf("config: %s has no run in flight; it takes the new settings on its next poll", key)
 	}
 	r.adoptConfigIfSettled()
 }
 
-// reconcileIdleTo drops a pending edit the file no longer carries, and puts
-// back a queue that already installed settings the file has reverted, when
-// that queue holds no run.
+// reconcileIdleTo drops a pending edit the file no longer carries, and asks
+// a queue that already installed settings the file has left to take the file
+// back. A queue with a run in flight is paused until that run ends; the
+// serve loop installs the file. This is also how a revert is not dropped
+// when the process config was never moved forward.
 func (r *Runner) reconcileIdleTo(next config.Config) {
 	r.qrsMu.Lock()
 	runners := append([]*queueRunner(nil), r.qrs...)
@@ -214,31 +214,31 @@ func (r *Runner) reconcileIdleTo(next config.Config) {
 		}
 		key := qr.workspace + "/" + qr.q.Name
 		nq, ok := next.QueueIn(qr.workspace, qr.q.Name)
-		qr.pendingMu.Lock()
-		p := qr.pending
-		qr.pendingMu.Unlock()
-		serving := queueFingerprint(qr.config(), qr.q)
-		fileFP := ""
-		if ok {
-			fileFP = queueFingerprint(next, nq)
-		}
-		if p != nil && ok && fileFP == serving {
-			qr.pendingMu.Lock()
-			qr.pending = nil
-			qr.pendingMu.Unlock()
-			qr.claimsPaused.Store(false)
-			r.logf("config: %s kept its settings; the file no longer changes them", key)
+		if !ok {
 			continue
 		}
-		if ok && fileFP != serving && len(qr.inFlightRunIDs()) == 0 {
+		serving := queueFingerprint(qr.config(), qr.q)
+		fileFP := queueFingerprint(next, nq)
+		if fileFP == serving {
 			qr.pendingMu.Lock()
-			qr.pending = &queuePending{cfg: next, q: nq}
+			had := qr.pending != nil
+			qr.pending = nil
 			qr.pendingMu.Unlock()
-			qr.claimsPaused.Store(true)
-			if _, err := qr.applyConfigChange(); err != nil {
-				r.logf("config: %s not put back yet: %v", key, err)
+			if had || qr.claimsPaused.Load() {
+				qr.claimsPaused.Store(false)
+				r.logf("config: %s kept its settings; the file no longer changes them", key)
 			}
+			continue
 		}
+		qr.pendingMu.Lock()
+		qr.pending = &queuePending{cfg: next, q: nq}
+		qr.pendingMu.Unlock()
+		qr.claimsPaused.Store(true)
+		if ids := qr.inFlightRunIDs(); len(ids) > 0 {
+			r.logf("config: waiting for run %s on %s", strings.Join(ids, ", "), key)
+			continue
+		}
+		r.logf("config: %s has no run in flight; it takes the new settings on its next poll", key)
 	}
 	r.qrsMu.Lock()
 	still := false
@@ -300,6 +300,26 @@ func (r *Runner) queueRunningLocked(key string) bool {
 	return false
 }
 
+// startMissingQueues starts any queue the adopted config lists that has no
+// loop yet. It does nothing while an edit is still waiting: that queue
+// starts from the new file when the edit settles (adoptConfigIfSettled).
+func (r *Runner) startMissingQueues() {
+	if r.serveCtx == nil || r.host == nil || r.opts.Store == nil {
+		return
+	}
+	r.qrsMu.Lock()
+	defer r.qrsMu.Unlock()
+	if r.pendingCfg != nil {
+		return
+	}
+	for _, q := range r.opts.Config.Queues {
+		if r.queueRunningLocked(queueKey(r.opts.Config, q)) {
+			continue
+		}
+		r.startQueueLocked(r.serveCtx, q)
+	}
+}
+
 // startQueueLocked serves a queue added while the daemon is already up.
 // The caller holds qrsMu. The new loop ends with the same context as the
 // others; it does not restart the process.
@@ -310,18 +330,36 @@ func (r *Runner) startQueueLocked(ctx context.Context, q config.Queue) {
 	}
 	qr, err := r.newQueueRunner(q)
 	if err != nil {
-		r.logf("config: %s was added but did not start: %v", q.Name, err)
-		// The token may arrive a moment later (enrol writes the file first).
-		// Forgetting the hash makes the next check try this queue again.
+		// enrol writes the file before the token. The next check tries this
+		// queue again (startMissingQueues) without forgetting the hash:
+		// clearing the hash makes checkConfigChange return before it retries.
+		key := queueKey(r.opts.Config, q)
+		line := err.Error()
 		r.upgradeMu.Lock()
-		r.cfgHashSet = false
+		if r.startNoted == nil {
+			r.startNoted = map[string]string{}
+		}
+		fresh := r.startNoted[key] != line
+		if fresh {
+			r.startNoted[key] = line
+		}
 		r.upgradeMu.Unlock()
+		if fresh {
+			r.logf("config: %s was added but did not start: %v", q.Name, err)
+		}
 		return
 	}
+	r.upgradeMu.Lock()
+	delete(r.startNoted, queueKey(r.opts.Config, q))
+	r.upgradeMu.Unlock()
 	r.qrs = append(r.qrs, qr)
 	r.extraWG.Add(1)
 	go func() {
 		defer r.extraWG.Done()
+		if r.serveAdded != nil {
+			r.serveAdded(qr, ctx)
+			return
+		}
 		_ = qr.serve(ctx)
 	}()
 }

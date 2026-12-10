@@ -388,10 +388,16 @@ type Runner struct {
 	cfgRefused    [sha256.Size]byte
 	cfgRefusedSet bool
 	cfgReport     ConfigReport
+	// startNoted is the last start error logged per queue, so a token that
+	// has not arrived yet is not reported on every check. Guarded by upgradeMu.
+	startNoted map[string]string
 	// serveCtx is the context Run's queues serve on, so a queue added by a
 	// config edit can join them. Nil before Run, and in a test that never
-	// starts the loop. extraWG waits for those added queues.
+	// starts the loop. extraWG waits for those added queues. serveAdded,
+	// when set, runs instead of serve: tests use it so a started queue does
+	// not open a heartbeat.
 	serveCtx   context.Context
+	serveAdded func(*queueRunner, context.Context)
 	extraWG    sync.WaitGroup
 	pendingCfg *config.Config
 	// pendingKeys is the queues the latest edit touched, workspace/name.
@@ -1254,7 +1260,7 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 		// another agent and say why, once in the log and on every beat
 		// (repo_access.go, ark:rein#172).
 		if wantClaim && !qr.r.opts.Hosted {
-			block := repoAccessBlock(qr.r.opts.Config, qr.q)
+			block := repoAccessBlock(qr.config(), qr.q)
 			if block != "" {
 				wantClaim = false
 				qr.setWaiting(block)
@@ -1301,14 +1307,22 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 			qr.setWaiting("not claiming: a newer Rein is installed, and this one restarts into it " +
 				"once the runs it holds are finished")
 		}
-		if wantClaim && !qr.r.isDraining() && !qr.claimsPaused.Load() && !qr.removed.Load() {
-			lastClaim = time.Now()
-			var clear string
+		if wantClaim && !qr.r.isDraining() && !qr.removed.Load() {
+			// Mark the claim before the pause is read again. A config edit
+			// that lands in this gap then sees a claim in progress and does
+			// not treat the queue as idle, and a pause that landed first
+			// stops the claim.
 			qr.claiming.Store(true)
-			claimed, clear, err = qr.claimAndDrive(ctx)
-			qr.claiming.Store(false)
-			if ctx.Err() == nil {
-				qr.noteClaimOutcome(claimed, clear, err, depth, known)
+			if qr.claimsPaused.Load() {
+				qr.claiming.Store(false)
+			} else {
+				lastClaim = time.Now()
+				var clear string
+				claimed, clear, err = qr.claimAndDrive(ctx)
+				qr.claiming.Store(false)
+				if ctx.Err() == nil {
+					qr.noteClaimOutcome(claimed, clear, err, depth, known)
+				}
 			}
 		}
 		if qr.r.opts.Once {

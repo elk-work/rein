@@ -35,7 +35,7 @@ func (qr *queueRunner) passEnv(withMCP bool) []string {
 		seen[name] = true
 		out = append(out, name)
 	}
-	for _, n := range qr.r.opts.Config.InheritEnv {
+	for _, n := range qr.config().InheritEnv {
 		add(n)
 	}
 	for _, n := range qr.q.InheritEnv {

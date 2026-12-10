@@ -114,8 +114,8 @@ func ApplyElkSettings(cfg config.Config, workspace, queue string, s elk.WorkerSe
 // already serve, a [repos] entry for it is used when there is one (its key, or
 // a checkout whose origin it is); otherwise clone fetches it and it is declared
 // as owner/name. A clone that fails skips that repository alone; clone
-// reports it. Every queue keeps what it served, so a running service will
-// restart into the result.
+// reports it. Every queue keeps what it served. A running service applies
+// the written file to the touched queue between tasks and does not restart.
 func AddElkRepos(cfg config.Config, workspace, queue string, wanted []string, clone func(name string) (string, error)) (config.Config, bool, error) {
 	q, ok := cfg.QueueIn(workspace, queue)
 	if !ok {
@@ -195,9 +195,9 @@ func settingsSignature(s elk.WorkerSettings) string {
 }
 
 // applySettings writes Elk's settings for this queue into config.toml. The
-// file change is what takes effect: under the service, checkConfigChange
-// drains the runner and the service manager restarts it on the new file
-// between tasks, exactly as for an enrolment (ark:rein#66).
+// file change is what takes effect: the running service applies it to the
+// touched queue between tasks and does not restart the process
+// (ark:rein#233). A binary upgrade still restarts the process.
 //
 // Repositories chosen in the app are added after the other settings, and a
 // missing one is cloned into ~/Developer here, which holds up this beat.
