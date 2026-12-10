@@ -555,7 +555,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		}
 		rec.Model, rec.PlanModel = model, planModel
 	} else {
-		repo, err := buildRepo(qr.r.opts.Config, qr.q, wo.Build.Repository)
+		repo, err := buildRepo(qr.config(), qr.q, wo.Build.Repository)
 		if err == nil {
 			wt, err = qr.r.opts.Worktrees.Create(ctx, worktree.Request{Repo: repo.Path, RunID: runID,
 				BaseRef: qr.baseRefFor(repo), Branch: wo.Build.Branch, BuildID: wo.Build.ID})

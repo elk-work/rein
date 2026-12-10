@@ -126,6 +126,8 @@ func (qr *queueRunner) forkReview(runID string) *queueRunner {
 		subOwner:      root,
 		owner:         root,
 		parallel:      1,
+		bound:         qr.bound,
+		boundSet:      qr.boundSet,
 	}
 	child.redact.Store(qr.redact.Load())
 	// A run with Elk's review was submitted, so Elk has long since started it.

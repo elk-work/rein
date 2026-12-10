@@ -13,8 +13,8 @@ import (
 )
 
 // ark:rein#160: a worker's repositories change after enrol without enrolling
-// again. These write config.toml only; the running service restarts on the
-// file change and its next heartbeat declares the new list.
+// again. These write config.toml only. A running service applies the edit
+// to this queue between tasks; its next heartbeat declares the new list.
 
 func saveConfig(t *testing.T, cfg config.Config) string {
 	t.Helper()
@@ -173,10 +173,10 @@ func TestReposRemoveTakesARepositoryOffTheQueue(t *testing.T) {
 	if strings.Join(q.Repos, ",") != "elk-work/elk" || q.Repo != "elk-work/elk" {
 		t.Errorf("queue repos = %v, repo = %q", q.Repos, q.Repo)
 	}
-	// A running service will not restart into a config that takes a
-	// repository away, so the person is told to restart it.
-	if !strings.Contains(out, "rein service stop") {
-		t.Errorf("remove did not say the service needs a restart:\n%s", out)
+	// The running service drops it once this queue's own run finishes.
+	// Other workspaces are not restarted.
+	if !strings.Contains(out, "once this queue's current run finishes") || !strings.Contains(out, "Other workspaces keep running") {
+		t.Errorf("remove did not say when the running service drops it:\n%s", out)
 	}
 	// Its last repository stays: a queue with none strands every run.
 	if _, errb, code := run(t, "repos", "remove", "elk-work/elk"); code == 0 || !strings.Contains(errb, "last repository") {

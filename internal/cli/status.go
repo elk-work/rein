@@ -103,12 +103,13 @@ func runStatus(cmd *cobra.Command, path string, online bool) error {
 	}
 
 	fmt.Fprintln(out)
+	names := queueDisplayNames(ctx, cmd.Root().Version, cfg, store)
 	qw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(qw, "QUEUE\tAGENT\tWORKSPACE\tLAND\tPARALLEL\tTOKEN\tADAPTER\tSUBSCRIPTION")
 	for _, q := range cfg.Queues {
 		ws := cfg.WorkspaceFor(q)
 		fmt.Fprintf(qw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
-			cfg.QueueLabel(q), q.AgentKind, orDash(ws), q.LandOrDefault(), q.ParallelOrDefault(), tokenState(store, ws, q.Name),
+			queueTitle(cfg, q, names), q.AgentKind, orDash(ws), q.LandOrDefault(), q.ParallelOrDefault(), tokenState(store, ws, q.Name),
 			preflightState(ctx, q.AgentKind, q.Auth), subscriptionState(dir, runner.SubscriptionKey(cfg.QueueLabel(q), q.Auth)))
 	}
 	if err := qw.Flush(); err != nil {
@@ -391,6 +392,60 @@ func preflightState(ctx context.Context, kind, auth string) string {
 		return "not ready: " + firstLine(err.Error())
 	}
 	return "ready"
+}
+
+// displayNameTimeout bounds the list_executors call that puts a display
+// name beside an address. Status still prints when Elk does not answer.
+const displayNameTimeout = 2 * time.Second
+
+// queueDisplayNames is Elk's name for each address, keyed workspace/queue.
+// A missing token, a missing tool or a failed call leaves the map empty
+// for that workspace: the table then shows the address alone.
+func queueDisplayNames(ctx context.Context, version string, cfg config.Config, store keyring.Store) map[string]string {
+	names := map[string]string{}
+	if cfg.Elk.MCPURL == "" {
+		return names
+	}
+	ctx, cancel := context.WithTimeout(ctx, displayNameTimeout)
+	defer cancel()
+	seen := map[string]bool{}
+	for _, q := range cfg.Queues {
+		ws := cfg.WorkspaceFor(q)
+		if ws == "" || seen[ws] {
+			continue
+		}
+		token, err := store.Get(ws, q.Name)
+		if err != nil {
+			continue
+		}
+		client, err := elk.New(cfg.Elk.MCPURL, token, elk.WithVersion(version))
+		if err != nil {
+			continue
+		}
+		listings, err := client.ExecutorListings(ctx, ws)
+		if err != nil {
+			continue
+		}
+		seen[ws] = true
+		for _, n := range listings {
+			if n.Display == "" || strings.EqualFold(n.Display, n.Queue) {
+				continue
+			}
+			names[ws+"/"+n.Queue] = n.Display
+		}
+	}
+	return names
+}
+
+// queueTitle is the address, or "Desk (address)" when Elk has a different
+// name for it. The address stays visible: that is what a command names.
+func queueTitle(cfg config.Config, q config.Queue, names map[string]string) string {
+	label := cfg.QueueLabel(q)
+	display := names[cfg.WorkspaceFor(q)+"/"+q.Name]
+	if display == "" {
+		return label
+	}
+	return display + " (" + label + ")"
 }
 
 // printOnline asks Elk what it can see. It uses the first queue that has a

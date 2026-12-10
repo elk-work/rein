@@ -379,10 +379,29 @@ type Runner struct {
 	// and why (upgrade.go). Guarded by upgradeMu.
 	refusal *upgradeRefusal
 	// cfgHash and cfgReport are config.toml's content and this build's reading
-	// of the config it started with, for checkConfigChange. Guarded by upgradeMu.
-	cfgHash    [sha256.Size]byte
-	cfgHashSet bool
-	cfgReport  ConfigReport
+	// of the config it last accepted, for checkConfigChange. A file this
+	// process refused is remembered in cfgRefused so the refusal is logged
+	// once, and is not stored in cfgHash: the same bytes are checked again.
+	// Guarded by upgradeMu.
+	cfgHash       [sha256.Size]byte
+	cfgHashSet    bool
+	cfgRefused    [sha256.Size]byte
+	cfgRefusedSet bool
+	cfgReport     ConfigReport
+	// startNoted is the last start error logged per queue, so a token that
+	// has not arrived yet is not reported on every check. Guarded by upgradeMu.
+	startNoted map[string]string
+	// serveCtx is the context Run's queues serve on, so a queue added by a
+	// config edit can join them. Nil before Run, and in a test that never
+	// starts the loop. extraWG waits for those added queues. serveAdded,
+	// when set, runs instead of serve: tests use it so a started queue does
+	// not open a heartbeat.
+	serveCtx   context.Context
+	serveAdded func(*queueRunner, context.Context)
+	extraWG    sync.WaitGroup
+	pendingCfg *config.Config
+	// pendingKeys is the queues the latest edit touched, workspace/name.
+	pendingKeys []string
 
 	// reapedUnmarked holds the runs whose worktree reapOwed removed but whose
 	// reap mark it could not clear yet (reapowed.go). One goroutine owns it.
@@ -684,6 +703,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.yield != nil && !r.opts.DryRun {
 		go r.yield.run(inner)
 	}
+	r.qrsMu.Lock()
+	r.serveCtx = ctx
+	r.qrsMu.Unlock()
+
 	var wg sync.WaitGroup
 	errs := make([]error, len(r.queues))
 	for i, q := range r.queues {
@@ -727,6 +750,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	wg.Wait()
+	r.extraWG.Wait()
 	if r.isDraining() {
 		return ErrRestartForUpgrade
 	}
@@ -734,7 +758,11 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) newQueueRunner(q config.Queue) (*queueRunner, error) {
-	ws := r.opts.Config.WorkspaceFor(q)
+	return r.newQueueRunnerFrom(r.opts.Config, q)
+}
+
+func (r *Runner) newQueueRunnerFrom(cfg config.Config, q config.Queue) (*queueRunner, error) {
+	ws := cfg.WorkspaceFor(q)
 	if ws == "" {
 		return nil, errors.New("no workspace — set `workspace` in the config or re-enrol")
 	}
@@ -748,7 +776,7 @@ func (r *Runner) newQueueRunner(q config.Queue) (*queueRunner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("no stored token: %w — run `rein enrol`", err)
 	}
-	client, err := r.opts.NewClient(r.opts.Config.Elk.MCPURL, token)
+	client, err := r.opts.NewClient(cfg.Elk.MCPURL, token)
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +784,7 @@ func (r *Runner) newQueueRunner(q config.Queue) (*queueRunner, error) {
 	if !mode.Valid() {
 		return nil, fmt.Errorf("permission_mode %q is not one of read_only, ask, accept_edits, full", mode)
 	}
-	host := r.host.ForQueue(r.opts.Config, q)
+	host := r.host.ForQueue(cfg, q)
 	// The Wrangler's routing capability is reserved for the opt-in, even if
 	// the environment lists it. On the wire it is still `pm` — Elk's
 	// api_set_pm_executor checks that name and declared_capabilities persists
@@ -770,8 +798,8 @@ func (r *Runner) newQueueRunner(q config.Queue) (*queueRunner, error) {
 	// can take it (ark:rein#112).
 	var mcp mcpAllowList
 	if a, ok := adapter.Lookup(q.AgentKind); ok {
-		mcp = resolveMCP(r.opts.Config, q, a)
-		mcp.addRunConnector(r.opts.Config.Elk.MCPURL, a)
+		mcp = resolveMCP(cfg, q, a)
+		mcp.addRunConnector(cfg.Elk.MCPURL, a)
 		if q.IsWrangler() && !mcp.connector {
 			// No run connector here, so a Wrangler queue's `mcp:elk` is its
 			// owner's connector and a cycle's alone (config.Validate keeps
@@ -801,7 +829,7 @@ func (r *Runner) newQueueRunner(q config.Queue) (*queueRunner, error) {
 		host = host.scopedTo(q)
 	}
 	qr := &queueRunner{r: r, q: q, workspace: ws, elk: client, elkToken: token, mode: mode, host: host, mcp: mcp,
-		parallel: r.parallelFor(q), driveEnded: make(chan struct{}, 1)}
+		parallel: r.parallelFor(q), driveEnded: make(chan struct{}, 1), bound: cfg, boundSet: true}
 	if len(qr.mcp.declared) > 0 {
 		qr.host = qr.host.withExtra("config.toml mcp_servers, this queue", qr.mcp.declared...)
 	}
@@ -1003,6 +1031,35 @@ type queueRunner struct {
 	driving    []drivenRun
 	drives     sync.WaitGroup
 	driveEnded chan struct{}
+
+	// claimsPaused is set the moment a config edit replaces this queue's
+	// settings, so the loop claims nothing more on the old ones. pending is
+	// what it takes once its own run has finished. removed asks the loop to
+	// return. applying keeps two goroutines from installing the same edit.
+	claimsPaused atomic.Bool
+	applying     atomic.Bool
+	removed      atomic.Bool
+	// claiming is set from the pause check until claimAndDrive returns, so a
+	// config edit does not swap this queue's settings under a claim that has
+	// no run id yet.
+	claiming  atomic.Bool
+	pendingMu sync.Mutex
+	pending   *queuePending
+	// bound is the config this queue resolves repositories and the run
+	// connector against. It changes only when this queue takes an edit, so
+	// another queue's in-flight run does not delay it and a revert does not
+	// mix fields from two files.
+	bound    config.Config
+	boundSet bool
+}
+
+// config is the snapshot this queue is serving. Before the first edit it is
+// the config the process started with.
+func (qr *queueRunner) config() config.Config {
+	if qr.boundSet {
+		return qr.bound
+	}
+	return qr.r.opts.Config
 }
 
 // logf writes one line to the daemon's log, through the current run's
@@ -1025,6 +1082,14 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 	}
 	qr.logf("serving %s in %q, permission mode %s, landing policy %s",
 		qr.q.AgentKind, qr.workspace, qr.mode, qr.q.LandOrDefault())
+	if listings, err := qr.elk.ExecutorListings(ctx, qr.workspace); err == nil {
+		for _, n := range listings {
+			if strings.EqualFold(n.Queue, qr.q.Name) && n.Display != "" && !strings.EqualFold(n.Display, qr.q.Name) {
+				qr.logf("known to Elk as %s (%s)", n.Display, qr.q.Name)
+				break
+			}
+		}
+	}
 	qr.logModelChoice(true)
 	qr.logf("host capabilities: %s", strings.Join(qr.host.Describe(), ", "))
 	if !qr.q.Scoped() && !qr.r.opts.Hosted {
@@ -1099,6 +1164,12 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 		case <-qr.r.upgradeDone:
 			return nil
 		default:
+		}
+		if exit, err := qr.applyConfigChange(); err != nil {
+			qr.logf("config: not applied yet: %v", err)
+		} else if exit || qr.removed.Load() {
+			qr.logf("this queue was taken out of the config; stopping")
+			return nil
 		}
 		if !qr.r.opts.Hosted {
 			qr.refreshHeadroom(ctx)
@@ -1189,7 +1260,7 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 		// another agent and say why, once in the log and on every beat
 		// (repo_access.go, ark:rein#172).
 		if wantClaim && !qr.r.opts.Hosted {
-			block := repoAccessBlock(qr.r.opts.Config, qr.q)
+			block := repoAccessBlock(qr.config(), qr.q)
 			if block != "" {
 				wantClaim = false
 				qr.setWaiting(block)
@@ -1227,16 +1298,31 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 			claimed bool
 			err     error
 		)
+		if wantClaim && qr.removed.Load() {
+			qr.setWaiting("not claiming: this queue was taken out of the config")
+		} else if wantClaim && qr.claimsPaused.Load() {
+			qr.setWaiting("not claiming: this queue's settings changed, and it waits until its current run finishes")
+		}
 		if wantClaim && qr.r.isDraining() && (!known || depth > 0) {
 			qr.setWaiting("not claiming: a newer Rein is installed, and this one restarts into it " +
 				"once the runs it holds are finished")
 		}
-		if wantClaim && !qr.r.isDraining() {
-			lastClaim = time.Now()
-			var clear string
-			claimed, clear, err = qr.claimAndDrive(ctx)
-			if ctx.Err() == nil {
-				qr.noteClaimOutcome(claimed, clear, err, depth, known)
+		if wantClaim && !qr.r.isDraining() && !qr.removed.Load() {
+			// Mark the claim before the pause is read again. A config edit
+			// that lands in this gap then sees a claim in progress and does
+			// not treat the queue as idle, and a pause that landed first
+			// stops the claim.
+			qr.claiming.Store(true)
+			if qr.claimsPaused.Load() {
+				qr.claiming.Store(false)
+			} else {
+				lastClaim = time.Now()
+				var clear string
+				claimed, clear, err = qr.claimAndDrive(ctx)
+				qr.claiming.Store(false)
+				if ctx.Err() == nil {
+					qr.noteClaimOutcome(claimed, clear, err, depth, known)
+				}
 			}
 		}
 		if qr.r.opts.Once {
