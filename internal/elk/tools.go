@@ -1001,6 +1001,10 @@ type Inbox struct {
 // InboxBuild is a build's settings the builder can change mid-build.
 type InboxBuild struct {
 	PlanModel, DoModel, Autonomy string
+	// Moved: the build went on with another of the builder's agents (Elk
+	// 0979, a switch between the Claude subscription and a key model). The
+	// run that ends keeps its folder: the next run, on this Mac, works in it.
+	Moved bool
 }
 
 // InboxGoal is a build's goal as the builder last set it.
@@ -1065,6 +1069,7 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 			PlanModel string `json:"plan_model"`
 			DoModel   string `json:"do_model"`
 			Autonomy  string `json:"autonomy"`
+			Moved     bool   `json:"moved"`
 		} `json:"build"`
 	}
 	in := &Inbox{Cursor: cursor}
@@ -1086,7 +1091,8 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 		in.Goal = &InboxGoal{Rev: g.Rev, Text: strings.TrimSpace(g.Text)}
 	}
 	in.Build = InboxBuild{PlanModel: strings.TrimSpace(body.Build.PlanModel),
-		DoModel: strings.TrimSpace(body.Build.DoModel), Autonomy: strings.TrimSpace(body.Build.Autonomy)}
+		DoModel: strings.TrimSpace(body.Build.DoModel), Autonomy: strings.TrimSpace(body.Build.Autonomy),
+		Moved: body.Build.Moved}
 	return in, nil
 }
 
