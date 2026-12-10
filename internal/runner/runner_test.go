@@ -95,6 +95,10 @@ func (f *fakeWorktrees) lastRequest() worktree.Request {
 	return f.requests[len(f.requests)-1]
 }
 
+func (f *fakeWorktrees) Salvage(context.Context, *worktree.Worktree, string) (string, error) {
+	return "", nil
+}
+
 func (f *fakeWorktrees) Reap(_ context.Context, wt *worktree.Worktree) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

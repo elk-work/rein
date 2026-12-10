@@ -48,9 +48,17 @@ func (r *Runner) reapOwed(ctx context.Context) int {
 			continue
 		}
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		err := r.opts.Worktrees.Reap(rctx, &worktree.Worktree{
-			Dir: m.Worktree, Repo: m.Repo, Branch: m.Branch, RunID: m.RunID,
-		})
+		wt := &worktree.Worktree{Dir: m.Worktree, Repo: m.Repo, Branch: m.Branch, RunID: m.RunID}
+		note, err := r.salvage(rctx, wt)
+		if note != "" {
+			r.logf("%s", note)
+			if logErr := r.opts.Logs.AppendNote(m.RunID, note); logErr != nil {
+				r.logf("run %s: could not log salvage: %v", m.RunID, logErr)
+			}
+		}
+		if err == nil {
+			err = r.opts.Worktrees.Reap(rctx, wt)
+		}
 		cancel()
 		switch {
 		case err == nil:
