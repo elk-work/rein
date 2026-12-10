@@ -361,15 +361,20 @@ the thread open across turns** (`live.go`, verified against codex-cli 0.175.0):
   interrupted and the session ends timed out.
 
 **A live Codex build asks as an OpenCode build does.** The thread runs with
-`danger-full-access` and approvalPolicy `untrusted`, so Codex sends every
-command and patch it does not already trust as an approval, and the live ask
-policy (`internal/adapter/askpolicy`) answers it (`liveAsk`, verified against
-codex-cli 0.175.0 with `TestIntegrationLiveAsks`):
+`danger-full-access`, approvalPolicy `untrusted` and `approvalsReviewer: user`
+(on `thread/start`, `thread/resume` and every `turn/start`; 0.175.0 otherwise
+routes eligible accounts' approvals to `auto_review`, a model of its own), so
+Codex sends every command and patch it does not already trust to Rein, and
+the live ask policy (`internal/adapter/askpolicy`) answers it (`liveAsk`,
+verified against codex-cli 0.175.0 with `TestIntegrationLiveAsks`):
 
 - `item/commandExecution/requestApproval`: Codex shows every command as
   `/bin/zsh -lc '<script>'`. The script is unwrapped (`shellScript`) when it
   is exactly one quoted word with no expansion, and the policy reads it; a
-  line it cannot unwrap asks as unknown.
+  line it cannot unwrap asks as unknown. An approval that is not for running
+  a command (`kind` other than `command`: terminal input, a checkpoint for a
+  person) asks as unknown, and one for network access
+  (`networkApprovalContext`) as network, never judged by the command's text.
 - `item/fileChange/requestApproval` names only the item, so the changes come
   from that item's `item/started`: a write outside the worktree or into its
   `.git` is outside, removing or moving a file tracked at the base is a
@@ -384,21 +389,40 @@ codex-cli 0.175.0 with `TestIntegrationLiveAsks`):
 What the policy frees is approved at once. Everything else is a
 `permission_request` the build loop shows and answers through `Respond`, and
 the answer is Codex's decision (`accept` / `decline`). A turn that ends with an
-ask open withdraws it. A thread that comes back on any other approval policy
-is refused, so a build never runs unasked.
+ask open withdraws it, and a request that arrives after the session ended is
+declined. A thread that comes back on any other approval policy or reviewer
+is refused, so a build never runs unasked. The worktree's `.codex/` (project
+config, rules, hooks) is guarded like `.claude/settings*`: a write there asks,
+and the sandbox refuses it.
 
 On autonomy auto on a Mac (`RunSpec.Sandbox`) the app server also runs under
 Rein's write sandbox (`sandbox.go`, `internal/adapter/sandbox`), and its asks
 are marked unattended unless they push or upload, as OpenCode's are: writes go
 only to the worktree, its git storage, the temp folders, Rein's package
 caches, the run's private home (made under `$REIN_HOME/codex/homes` there,
-since the sandbox closes the temp folder's `rein-*` entries) and Rein's Codex
-history (`$REIN_HOME/codex/sessions`). Codex's own Seatbelt sandbox is off
+since the sandbox closes the temp folder's `rein-*` entries) less what Codex
+reads to decide what runs (`config.toml`, `rules/`, `hooks.json`,
+`AGENTS.md`, `AGENTS.override.md`, `skills/`), the build's own history and
+the login. **A build's history is its own**: a live session links
+`$REIN_HOME/codex/builds/<hash of the worktree path>/sessions` rather than the
+shared `$REIN_HOME/codex/sessions`, so a sandboxed build cannot touch another
+build's rollouts, and a resume (a restart, a model switch, a new run on the
+same folder) finds its thread there. Codex's own Seatbelt sandbox is off
 under `danger-full-access`, so the two never nest. A live session whose
 sandbox does not start is refused; a one-turn run reports it through
-`Sandboxed` and starts as before. A login Codex rotates mid-session replaces
-the `auth.json` link inside the private home (Isolation, above), which the
-sandbox allows; the person's own `~/.codex` stays closed.
+`Sandboxed` and starts as before.
+
+**The login under the sandbox.** How 0.175.0 writes a refreshed login could
+not be settled from the binary: its strings show an "auth storage commit
+lock" and "auth file has no parent", which fits a write beside the auth file,
+but not whether it follows the private home's link first, and no refresh was
+forced on a real login. So the sandbox allows writing the real `auth.json`
+(as `auth.json*`, which covers a lock or temporary file named after it; the
+agent can already read the file). A refresh through the link, in place or
+by a rename inside the private home, then succeeds; the second leaves the
+newer login in the private home, which the rotated-login rule (Isolation,
+above) keeps. One that renames a randomly named file inside the real
+`~/.codex` would still be refused: the known limit.
 
 `Send` answers the oldest pending tool question first. Each string is preserved
 as one answer, keyed by the question ID; the JSON-RPC reply is sent only after

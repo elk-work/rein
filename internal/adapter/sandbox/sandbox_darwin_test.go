@@ -99,6 +99,7 @@ func TestProfileWrites(t *testing.T) {
 		{"echo x > " + filepath.Join(home, probe), false},
 		{"echo x > /usr/local/" + probe, false},
 		{"echo '{}' > .claude/settings.local.json", false},
+		{"mkdir -p .codex && echo x > .codex/config.toml", false},
 		{"echo x > .git", false},
 		{"echo x > " + filepath.Join(main, ".git", "hooks", "pre-commit"), false},
 		{"echo x >> " + filepath.Join(main, ".git", "config"), false},

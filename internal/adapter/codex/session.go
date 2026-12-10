@@ -78,8 +78,12 @@ type session struct {
 	// answeredAt is when the person last answered an ask: the idle guard
 	// counts from it too. Not lastEmit, whose lock a blocked emit holds.
 	answeredAt time.Time
-	result     adapter.Result
-	err        error
+	// turnSeen: the read loop has seen this session's own turn/started for
+	// the running turn. Set and read only there, so it orders against the
+	// token readings (onUsage).
+	turnSeen bool
+	result   adapter.Result
+	err      error
 
 	// rateLimit is the subscription window as the last
 	// `account/rateLimits/updated` described it, for [session.Telemetry].
@@ -175,6 +179,7 @@ func (s *session) handshake(ctx context.Context) error {
 			Model:                 s.spec.Model,
 			DeveloperInstructions: s.spec.SystemPrompt,
 			Config:                s.threadConfig(),
+			ApprovalsReviewer:     s.reviewer(),
 		}, &thr)
 		if err != nil {
 			var rpcErr *rpcError
@@ -192,16 +197,19 @@ func (s *session) handshake(ctx context.Context) error {
 			Model:                 s.spec.Model,
 			DeveloperInstructions: s.spec.SystemPrompt,
 			Config:                s.threadConfig(),
+			ApprovalsReviewer:     s.reviewer(),
 		}, &thr)
 		if err != nil {
 			return s.startupError("thread/start", err)
 		}
 	}
 
-	if s.spec.Live && thr.ApprovalPolicy != "" && thr.ApprovalPolicy != string(s.approval) {
-		// A build that cannot ask must not run (live.go).
+	if s.spec.Live && (thr.ApprovalPolicy != string(s.approval) || thr.ApprovalsReviewer != "user") {
+		// A build that cannot ask the person must not run (live.go).
 		return &adapter.Refusal{Err: adapter.ErrNotSupported,
-			Line: "Codex would not ask before what leaves the build's folder (approval policy " + thr.ApprovalPolicy + "), so the build did not start."}
+			Line: "Codex would not ask you before what leaves the build's folder (approval policy " +
+				orString(thr.ApprovalPolicy, "unknown") + ", reviewer " + orString(thr.ApprovalsReviewer, "unknown") +
+				"), so the build did not start."}
 	}
 	s.mu.Lock()
 	s.threadID = thr.Thread.ID
@@ -516,6 +524,9 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 			s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "subagent turn started", Raw: params})
 			return
 		}
+		s.mu.Lock()
+		s.turnSeen = true
+		s.mu.Unlock()
 		s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "turn started", Raw: params})
 
 	case notifyTurnCompleted:
@@ -711,7 +722,7 @@ func (s *session) onUsage(threadID string, u threadTokenUsage, raw json.RawMessa
 	if !seen && s.spec.Live && s.spec.ResumeID != "" &&
 		(threadID == "" || s.threadID == "" || threadID == s.threadID) {
 		prev = u.Total
-		if s.inTurn {
+		if s.turnSeen {
 			prev = tokenUsageBreakdown{
 				InputTokens:           u.Total.InputTokens - u.Last.InputTokens,
 				OutputTokens:          u.Total.OutputTokens - u.Last.OutputTokens,
@@ -740,6 +751,13 @@ func (s *session) onUsage(threadID string, u threadTokenUsage, raw json.RawMessa
 // onRequest implements [handler]. Every server request gets an answer, even
 // the ones this adapter refuses: an unanswered request wedges the turn.
 func (s *session) onRequest(id json.RawMessage, method string, params json.RawMessage) {
+	select {
+	case <-s.done:
+		// Nobody is left to answer: nothing is approved after the end.
+		s.declineRequest(id, method, codeRequestFailed, "rein: the session has ended")
+		return
+	default:
+	}
 	if s.spec.Live && (method == reqCommandApproval || method == reqFileChangeApproval || method == reqPermissionsApproval ||
 		method == reqMCPElicitation && liveElicitation(params)) {
 		s.liveAsk(id, method, params)

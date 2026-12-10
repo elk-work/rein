@@ -32,6 +32,8 @@ func (a *Adapter) LiveSessions() bool { return true }
 
 // startTurn starts a turn on the session's thread with the spec's model and
 // effort, which is also how a build's model change reaches a resumed thread.
+// The caller has marked the session in a turn (sendLive, handshake). A stop
+// that landed before the turn had an id interrupts it as soon as it has one.
 func (s *session) startTurn(ctx context.Context, text string) error {
 	s.mu.Lock()
 	threadID := s.threadID
@@ -41,12 +43,15 @@ func (s *session) startTurn(ctx context.Context, text string) error {
 	s.lastEmit = time.Now() // the idle guard measures the turn from here
 	s.emitMu.Unlock()
 
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
 	var res turnStartResponse
 	err := s.conn.call(ctx, methodTurnStart, turnStartParams{
-		ThreadID: threadID,
-		Input:    textInput(text),
-		Model:    s.spec.Model,
-		Effort:   s.spec.Effort,
+		ThreadID:          threadID,
+		Input:             textInput(text),
+		Model:             s.spec.Model,
+		Effort:            s.spec.Effort,
+		ApprovalsReviewer: s.reviewer(),
 	}, &res)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -56,57 +61,117 @@ func (s *session) startTurn(ctx context.Context, text string) error {
 	}
 	if s.inTurn { // a very short turn can complete before its answer arrives
 		s.turnID = res.Turn.ID
+		if s.stopping {
+			go s.interrupt(threadID, res.Turn.ID)
+		}
 	}
 	return nil
+}
+
+// callTimeout bounds a call a live session makes on its worker: a turn/start
+// or a steer the app server never answers must not hold the next message.
+const callTimeout = 30 * time.Second
+
+// reviewer is who Codex routes approvals to: the person, through Rein, in a
+// live session. Codex 0.175.0 defaults eligible accounts to `auto_review`, a
+// model of its own deciding them.
+func (s *session) reviewer() string {
+	if s.spec.Live {
+		return "user"
+	}
+	return ""
 }
 
 // The build loop that calls Send and StopTurn is also the one reading the
 // session's events, and the app server's answer to a call arrives on the
 // read loop, which waits while it hands an event over. So a live session
-// never makes those calls on the caller's goroutine: they queue, in order,
-// for one worker (work), and Send and StopTurn return at once. A turn that
+// never makes those calls on the caller's goroutine. A message queues, in
+// order, for one worker (work); a stop never queues behind one. A turn that
 // cannot start ends at once as failed, in Codex's words.
 
 // sendLive queues a message: the next turn, or a steer of the running one.
+// With no turn running the session counts as in one from here, so a stop
+// that comes before the worker starts the turn stops it.
 func (s *session) sendLive(input string) error {
+	s.mu.Lock()
+	fresh := !s.inTurn
+	if fresh {
+		s.inTurn, s.turnID = true, ""
+	}
+	s.mu.Unlock()
 	return s.enqueue(func() {
 		s.mu.Lock()
-		threadID, turnID, inTurn := s.threadID, s.turnID, s.inTurn
+		threadID, turnID, stopped := s.threadID, s.turnID, s.stopping
 		s.mu.Unlock()
-		if inTurn {
-			err := s.conn.call(context.Background(), methodTurnSteer, turnSteerParams{
+		if s.isInterrupted() {
+			s.finish(adapter.StatusInterrupted, "", nil) // ended before its turn began
+			return
+		}
+		if fresh && stopped {
+			// Stopped before it began: a turn that never ran ends stopped,
+			// and the message goes with it, as with any stopped turn.
+			s.endUnstarted(adapter.TurnEnd{Stopped: true})
+			return
+		}
+		if !fresh {
+			ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+			err := s.conn.call(ctx, methodTurnSteer, turnSteerParams{
 				ThreadID: threadID, ExpectedTurnID: turnID, Input: textInput(input),
 			}, nil)
-			// A steer that lost a race with the turn's end, or landed on a
-			// stopped turn, starts the next turn once that one has ended.
-			if err == nil || !s.waitTurnEnd(2*time.Minute) {
+			cancel()
+			if err == nil {
 				return
 			}
+			// The steer lost a race with the turn's end, or landed on a
+			// stopped turn: the message starts the next turn once that one
+			// has ended. Never dropped; the idle guard bounds the wait.
+			if !s.waitTurnEnd() {
+				return // the session ended
+			}
+			s.mu.Lock()
+			s.inTurn, s.turnID = true, ""
+			s.mu.Unlock()
 		}
 		if err := s.startTurn(context.Background(), input); err != nil {
-			te := adapter.TurnEnd{Failed: true, Text: "Codex did not start the turn: " + err.Error()}
-			s.emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: te.Text, TurnEnd: &te})
+			s.endUnstarted(adapter.TurnEnd{Failed: true, Text: "Codex did not start the turn: " + err.Error()})
 		}
 	})
 }
 
+// endUnstarted ends a turn that never got an id.
+func (s *session) endUnstarted(te adapter.TurnEnd) {
+	s.mu.Lock()
+	s.inTurn, s.stopping, s.turnID = false, false, ""
+	s.mu.Unlock()
+	s.emit(adapter.Event{Kind: adapter.EventTurnEnd, Text: te.Text, TurnEnd: &te})
+}
+
 // StopTurn implements [adapter.TurnStopper]: turn/interrupt, which ends the
 // running turn as interrupted and leaves the thread and the process open.
-// Queued behind any message sent before it, so it stops that message's turn.
+// A turn not yet started is stopped when it would start (sendLive,
+// startTurn).
 func (s *session) StopTurn(ctx context.Context) error {
-	return s.enqueue(func() {
-		s.mu.Lock()
-		if !s.inTurn || s.turnID == "" {
-			s.mu.Unlock()
-			return
-		}
-		s.stopping = true
-		threadID, turnID := s.threadID, s.turnID
-		s.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = s.conn.call(ctx, methodTurnInterrupt, turnInterruptParams{ThreadID: threadID, TurnID: turnID}, nil)
-	})
+	select {
+	case <-s.done:
+		return adapter.ErrSessionClosed
+	default:
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.inTurn {
+		return nil
+	}
+	s.stopping = true
+	if s.turnID != "" {
+		go s.interrupt(s.threadID, s.turnID)
+	}
+	return nil
+}
+
+func (s *session) interrupt(threadID, turnID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	_ = s.conn.call(ctx, methodTurnInterrupt, turnInterruptParams{ThreadID: threadID, TurnID: turnID}, nil)
 }
 
 // enqueue hands one call to the session's worker.
@@ -134,19 +199,16 @@ func (s *session) enqueue(f func()) error {
 	}
 }
 
-// waitTurnEnd waits up to d for the running turn to end.
+// waitTurnEnd waits for the running turn to end; false when the session
+// ended first.
 // ponytail: polls every 50ms; a turn-end channel if this ever shows in a profile.
-func (s *session) waitTurnEnd(d time.Duration) bool {
-	deadline := time.Now().Add(d)
+func (s *session) waitTurnEnd() bool {
 	for {
 		s.mu.Lock()
 		inTurn := s.inTurn
 		s.mu.Unlock()
 		if !inTurn {
 			return true
-		}
-		if time.Now().After(deadline) {
-			return false
 		}
 		select {
 		case <-s.done:
@@ -194,7 +256,7 @@ func (s *session) endLiveTurn(t turn) {
 	for id := range s.pending {
 		withdrawn = append(withdrawn, id)
 	}
-	s.inTurn, s.stopping, s.turnID = false, false, ""
+	s.inTurn, s.stopping, s.turnID, s.turnSeen = false, false, "", false
 	s.finalText, s.lastText = "", ""
 	s.questions, s.pending, s.changes = nil, map[string]pendingApproval{}, nil
 	interrupted := s.interrupted
@@ -255,7 +317,18 @@ func (s *session) liveAsk(id json.RawMessage, method string, params json.RawMess
 		_ = json.Unmarshal(params, &p)
 		tool, summary, input = "shell", p.Command, jsonObject("command", p.Command, "cwd", p.Cwd)
 		kind, leaves = askpolicy.Unknown, true // a command Codex does not show might do anything
-		if cmd := shellScript(p.Command); cmd != "" {
+		network := len(p.NetworkApprovalContext) > 0 && string(p.NetworkApprovalContext) != "null"
+		switch {
+		case network:
+			// Network access for a command: never judged by its text.
+			kind = askpolicy.Network
+			summary = approvalSummary("reach the network for "+orString(p.Command, "a command"), p.Reason)
+		case p.Kind != "" && p.Kind != "command":
+			// Input to a running terminal, or a checkpoint Codex wants a
+			// person for: the command's text says nothing about it.
+			summary = approvalSummary(p.Kind+": "+p.Command, p.Reason)
+		case p.Command != "":
+			cmd := shellScript(p.Command)
 			kind = askpolicy.ShellAsk(wt, tracked, p.Cwd, cmd)
 			unattended = askpolicy.ShellUnattended(wt, p.Cwd, cmd)
 			leaves = askpolicy.ShellLeaves(wt, p.Cwd, cmd)
@@ -446,4 +519,10 @@ func evalOr(p string) string {
 		return r
 	}
 	return p
+}
+
+func (s *session) isInterrupted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.interrupted
 }

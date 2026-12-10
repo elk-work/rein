@@ -130,6 +130,8 @@ func TestClassify(t *testing.T) {
 	asks("outside")("Write", fileInput(wt+"/../a"))
 	asks("outside")("Write", fileInput(wt+"/.claude/settings.json"))
 	asks("outside")("Edit", fileInput(".claude/settings.local.json"))
+	asks("outside")("Write", fileInput(".codex/config.toml"))
+	asks("outside")("Write", fileInput(wt+"/.Codex/rules/default.rules"))
 	for _, c := range []string{"rm /Users/x/other/a", "cd .. && rm a.txt", `cd "../.." && rm -rf x`,
 		"mv README.md /tmp/x", "cp README.md /Users/someone/.zshrc", "mkdir /tmp/x", "echo x > /etc/y",
 		"echo x > ../escape.txt", "cd src && echo x > ../../escape.txt", "npm test 2> /tmp/err.txt",

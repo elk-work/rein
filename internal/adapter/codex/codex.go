@@ -18,6 +18,8 @@ package codex
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -315,19 +317,29 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 	// the key it logs in with must never be written through a link into the
 	// person's real ~/.codex/auth.json, where it would replace their ChatGPT
 	// login (apikey.go).
+	base, err := historyDir()
+	if err != nil {
+		return nil, err
+	}
+	history := base
+	if spec.Live {
+		// A build keeps its own history, by its folder, which outlives its
+		// runs and a Rein restart: the only thread it resumes is its own,
+		// and a sandboxed build may write only that (sandbox.go).
+		sum := sha256.Sum256([]byte(filepath.Clean(spec.WorktreeDir)))
+		history = filepath.Join(base, "builds", hex.EncodeToString(sum[:8]))
+	}
 	// A sandboxed build's home is made in Rein's own Codex folder, which the
 	// sandbox lets the app server write; the system temporary folder's
 	// rein-* entries are closed to it (sandbox.Profile).
 	parent := ""
 	if spec.Sandbox {
-		if h, err := historyDir(); err == nil {
-			parent = filepath.Join(h, "homes")
-			if err := os.MkdirAll(parent, 0o700); err != nil {
-				return nil, fmt.Errorf("codex: creating %s: %w", parent, err)
-			}
+		parent = filepath.Join(base, "homes")
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return nil, fmt.Errorf("codex: creating %s: %w", parent, err)
 		}
 	}
-	home, err := newHome(parent, spec.RunID, true, spec.APIKeyAuth())
+	home, err := newHome(parent, spec.RunID, history, spec.APIKeyAuth())
 	if err != nil {
 		return nil, err
 	}

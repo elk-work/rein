@@ -126,6 +126,7 @@ type threadStartParams struct {
 	Model                 string          `json:"model,omitempty"`
 	DeveloperInstructions string          `json:"developerInstructions,omitempty"`
 	Config                map[string]any  `json:"config,omitempty"`
+	ApprovalsReviewer     string          `json:"approvalsReviewer,omitempty"`
 	Ephemeral             *bool           `json:"ephemeral,omitempty"`
 	Personality           json.RawMessage `json:"personality,omitempty"`
 }
@@ -140,6 +141,7 @@ type threadResumeParams struct {
 	Model                 string         `json:"model,omitempty"`
 	DeveloperInstructions string         `json:"developerInstructions,omitempty"`
 	Config                map[string]any `json:"config,omitempty"`
+	ApprovalsReviewer     string         `json:"approvalsReviewer,omitempty"`
 }
 
 // threadResponse is what both thread/start and thread/resume return. Only the
@@ -151,6 +153,9 @@ type threadResponse struct {
 	ModelProvider  string `json:"modelProvider"`
 	Cwd            string `json:"cwd"`
 	ApprovalPolicy string `json:"approvalPolicy"`
+	// ApprovalsReviewer is who Codex routes approvals to: "user", or
+	// "auto_review" (a model of Codex's own), schema `ApprovalsReviewer`.
+	ApprovalsReviewer string `json:"approvalsReviewer"`
 }
 
 // thread is the vendor session. `ID` is what [adapter.RunSpec.ResumeID] takes
@@ -241,8 +246,9 @@ type turnStartParams struct {
 	Model    string      `json:"model,omitempty"`
 	// Effort is schema `ReasoningEffort`: "override the reasoning effort for
 	// this turn and subsequent turns". Empty leaves the model's default.
-	Effort string `json:"effort,omitempty"`
-	Cwd    string `json:"cwd,omitempty"`
+	Effort            string `json:"effort,omitempty"`
+	Cwd               string `json:"cwd,omitempty"`
+	ApprovalsReviewer string `json:"approvalsReviewer,omitempty"`
 }
 
 // accountReadParams — schema `GetAccountParams`. No refresh: the check reads
@@ -427,6 +433,12 @@ type commandApprovalParams struct {
 	Command  string `json:"command"`
 	Cwd      string `json:"cwd"`
 	Reason   string `json:"reason"`
+	// Kind is "command", "writeStdin" (input to a running terminal) or
+	// "humanCommand"; absent from older servers, meaning command.
+	Kind string `json:"kind"`
+	// NetworkApprovalContext is set when the approval is for network
+	// access rather than for running the command.
+	NetworkApprovalContext json.RawMessage `json:"networkApprovalContext"`
 }
 
 type fileChangeApprovalParams struct {

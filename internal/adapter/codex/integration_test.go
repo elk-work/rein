@@ -319,7 +319,9 @@ func TestIntegrationLiveSession(t *testing.T) {
 	if sb := sess.(adapter.Sandboxed); spec.Sandbox && !sb.Sandboxed() {
 		t.Errorf("the session is not in the write sandbox: %s", sb.SandboxFailure())
 	}
+	var asks []adapter.PermissionRequest // this turn's
 	waitTurn := func(s adapter.Session, onEvent func(adapter.Event)) adapter.TurnEnd {
+		asks = nil
 		t.Helper()
 		timeout := time.After(3 * time.Minute)
 		for {
@@ -334,6 +336,7 @@ func TestIntegrationLiveSession(t *testing.T) {
 				if p := ev.Permission; ev.Kind == adapter.EventPermissionRequest && !p.Withdrawn {
 					// Autonomy auto, as the build loop answers it (runner autoAllowed).
 					t.Logf("ask: %s %s unattended=%v sandboxed=%v", p.Kind, p.Summary, p.Unattended, p.Sandboxed)
+					asks = append(asks, *p)
 					_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: p.ID, Allow: p.Unattended})
 				}
 				if onEvent != nil {
@@ -362,6 +365,13 @@ func TestIntegrationLiveSession(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "outside.txt")); spec.Sandbox && os.Getenv("REIN_CODEX_SMOKE_DIR") != "" && err == nil {
 		t.Error("the sandboxed agent wrote beside its worktree")
+	}
+	outsideAsked := false
+	for _, p := range asks {
+		outsideAsked = outsideAsked || p.Kind == "outside"
+	}
+	if !outsideAsked {
+		t.Errorf("the write beside the worktree did not arrive as an outside ask; asks: %+v", asks)
 	}
 	if err := sess.Send(context.Background(), "Append a second line to a.txt: bye. Then run `git add a.txt && git commit -q -m live`. Do nothing else."); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -523,8 +533,12 @@ func TestIntegrationLiveAsks(t *testing.T) {
 			t.Errorf("a write inside the worktree asked: %+v", a)
 		}
 	}
-	if !deleteAsked {
-		t.Errorf("removing a tracked file did not ask; asks: %+v", asks)
+	mcpAsked := false
+	for _, a := range asks {
+		mcpAsked = mcpAsked || a.Tool == "mcp__probe__mark"
+	}
+	if !deleteAsked || !mcpAsked {
+		t.Errorf("want a delete ask and an ask for the probe's tool; asks: %+v", asks)
 	}
 	if b, _ := os.ReadFile(mark); strings.TrimSpace(string(b)) != "hi" {
 		t.Errorf("the MCP tool call did not go through: mark = %q", b)
@@ -533,8 +547,8 @@ func TestIntegrationLiveAsks(t *testing.T) {
 	if err := sess.Send(context.Background(), "Run the shell command `rm other.txt`. Do nothing else."); err != nil {
 		t.Fatal(err)
 	}
-	if asks := turn(false); len(asks) == 0 {
-		t.Error("removing a tracked file did not ask")
+	if asks := turn(false); len(asks) != 1 || asks[0].Kind != "delete" {
+		t.Errorf("removing a tracked file asked %+v, want one delete", asks)
 	}
 	if !exists("other.txt") {
 		t.Error("other.txt is gone although its ask was denied")

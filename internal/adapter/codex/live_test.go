@@ -361,6 +361,7 @@ func TestLiveResumeBaselineWhenTheTurnStartsFirst(t *testing.T) {
 	script := resumePrefix(t, "gpt-6-luna")
 	script = append(script,
 		replyStep(t, methodTurnStart, map[string]any{"turn": turnObj("turn-r", "inProgress")}),
+		notifyStep(t, notifyTurnStarted, map[string]any{"threadId": pongThread, "turn": turnObj("turn-r", "inProgress")}),
 		notifyStep(t, notifyThreadTokenUsage, map[string]any{"threadId": pongThread, "turnId": "turn-r",
 			"tokenUsage": map[string]any{
 				"total": map[string]any{"inputTokens": 50100, "outputTokens": 11},
@@ -573,5 +574,98 @@ func TestShellScriptReadsCodexsWrappedCommand(t *testing.T) {
 		if got := shellScript(line); got != want {
 			t.Errorf("shellScript(%q) = %q, want %q", line, got, want)
 		}
+	}
+}
+
+// Codex 0.175.0 routes approvals to its own reviewer model unless told the
+// person decides: a build says so on the thread and every turn, and does not
+// start on a thread whose reviewer is anyone else.
+func TestLiveApprovalsGoToThePerson(t *testing.T) {
+	a, ref := scriptedAdapter(t, append(livePong(t), laterTurn(t, "turn-2", "second", turnCompleted, 30000)...))
+	sess, err := a.Start(context.Background(), liveSpec())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ch := pump(sess)
+	until(t, ch, adapter.EventTurnEnd)
+	_ = sess.Send(context.Background(), "again")
+	until(t, ch, adapter.EventTurnEnd)
+	var start threadStartParams
+	m, _ := ref.clientCall(t, methodThreadStart)
+	_ = json.Unmarshal(m.Params, &start)
+	if start.ApprovalsReviewer != "user" || start.ApprovalPolicy != approvalUntrusted {
+		t.Errorf("thread/start = %+v, want reviewer user, policy untrusted", start)
+	}
+	for _, m := range ref.get(t).clientCalls(methodTurnStart) {
+		var p turnStartParams
+		_ = json.Unmarshal(m.Params, &p)
+		if p.ApprovalsReviewer != "user" {
+			t.Errorf("turn/start = %+v, want reviewer user", p)
+		}
+	}
+	_ = sess.Interrupt(context.Background())
+
+	script := livePong(t)
+	for i, op := range script {
+		if op.kind == opReply && op.method == methodThreadStart {
+			var res map[string]any
+			_ = json.Unmarshal(op.result, &res)
+			res["approvalsReviewer"] = "auto_review"
+			script[i].result, _ = json.Marshal(res)
+		}
+	}
+	a, _ = scriptedAdapter(t, script)
+	var refusal *adapter.Refusal
+	if _, err := a.Start(context.Background(), liveSpec()); !errors.As(err, &refusal) {
+		t.Fatalf("Start on an auto_review thread = %v, want a refusal", err)
+	}
+}
+
+// A network approval, input to a running terminal and a checkpoint for a
+// person ask whatever the command's text, which the policy would free.
+func TestLiveApprovalsThatAreNotACommandAsk(t *testing.T) {
+	wt := t.TempDir()
+	req := func(id int, extra map[string]any) opStep {
+		p := map[string]any{"threadId": pongThread, "turnId": "turn-a", "itemId": fmt.Sprint("call_", id),
+			"startedAtMs": 0, "command": "/bin/zsh -lc 'ls'", "cwd": wt}
+		for k, v := range extra {
+			p[k] = v
+		}
+		return requestStep(t, id, reqCommandApproval, p)
+	}
+	asks, answers := askSession(t, wt, nil, func(adapter.PermissionRequest) bool { return false },
+		req(1, map[string]any{"networkApprovalContext": map[string]any{"host": "example.com", "protocol": "https"}}),
+		req(2, map[string]any{"kind": "writeStdin"}),
+		req(3, map[string]any{"kind": "humanCommand"}))
+	if len(asks) != 3 || asks[0].Kind != "network" || asks[1].Kind != "unknown" || asks[2].Kind != "unknown" {
+		t.Fatalf("asks = %+v, want network, unknown, unknown", asks)
+	}
+	for _, a := range asks {
+		if a.Unattended {
+			t.Errorf("ask %+v is unattended", a)
+		}
+	}
+	if len(answers) != 3 || decisionOf(t, answers[0]) != "decline" {
+		t.Errorf("answers = %v", answers)
+	}
+}
+
+// A stop that comes right after a message, before or after its turn has
+// started, stops that turn.
+func TestLiveStopRightAfterSend(t *testing.T) {
+	script := append(livePong(t), laterTurn(t, "turn-2", "partial", turnInterrupt, 30000)...)
+	a, _ := scriptedAdapter(t, script)
+	sess, err := a.Start(context.Background(), liveSpec())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ch := pump(sess)
+	until(t, ch, adapter.EventTurnEnd)
+	_ = sess.Send(context.Background(), "a long job")
+	if err := sess.(adapter.TurnStopper).StopTurn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ev, _ := until(t, ch, adapter.EventTurnEnd); !ev.TurnEnd.Stopped {
+		t.Errorf("turn end = %+v, want Stopped", ev.TurnEnd)
 	}
 }
