@@ -529,6 +529,42 @@ func TestATaskNamingNoRepositoryRunsInAnEmptyFolderOnAWorkerWithNoCode(t *testin
 	}
 }
 
+// ark:rein#226: a second workspace's queue that declares no repository has
+// no code, even when the machine keeps a default_repo for another workspace.
+// Scope makes that default stop applying, so Elk's setup test must run in an
+// empty folder rather than end stuck.
+func TestAScopedQueueWithNoRepositoryIgnoresTheMachineDefault(t *testing.T) {
+	h := newHarness(t)
+	home := filepath.Dir(h.cfg.Repos["scout"])
+	h.cfg.DefaultRepo = filepath.Join(home, "elk")
+	// The machine's own workspace keeps a repository, which scopes the
+	// config. The second workspace's queue declares none.
+	h.cfg.Queues[0].Repos = []string{"scout"}
+	const other, otherQueue = "NTRN", "worker"
+	h.cfg.Queues = append(h.cfg.Queues, config.Queue{
+		Name: otherQueue, AgentKind: kind, Workspace: other,
+	})
+	if err := h.store.Set(other, otherQueue, token); err != nil {
+		t.Fatal(err)
+	}
+	h.elk.Text("claim_run", strings.Replace(order("run-1"), "repo: scout\n", "", 1))
+
+	if err := h.run(runner.Options{Queues: []string{other + "/" + otherQueue}}); err != nil {
+		t.Fatalf("%v\nlog:\n%s", err, h.log)
+	}
+	sub := h.submitted()
+	if sub.Arg("status") == "stuck" {
+		t.Fatalf("a scoped queue with no repository ended the setup test stuck:\n%s", sub.Arg("deliverable"))
+	}
+	if created, _ := h.wts.counts(); created != 0 {
+		t.Error("a worktree was cut from default_repo for a queue that cannot use it")
+	}
+	specs := h.agent.Specs()
+	if len(specs) != 1 || !strings.Contains(specs[0].SystemPrompt, "No repository") {
+		t.Fatalf("the agent did not run in an empty folder: %+v", specs)
+	}
+}
+
 // The same task on a worker that HAS code is still ambiguous: stuck, as before.
 func TestATaskNamingNoRepositoryIsStillStuckWhereTheWorkerHasCode(t *testing.T) {
 	h := newHarness(t)
