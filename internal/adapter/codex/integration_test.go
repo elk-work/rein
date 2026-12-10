@@ -15,7 +15,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -267,4 +269,158 @@ func TestIntegrationSessionSeesOnlyTheSpecsMCPServers(t *testing.T) {
 		}
 	}
 	t.Logf("the agent's account of its tools: %s", said.String())
+}
+
+// TestIntegrationLiveSession is an Elk V2 build's shape on the real binary:
+// two turns on one thread, a stopped turn, then the thread resumed in a new
+// process on another model. Five tiny turns of the person's plan. Set
+// REIN_HOME to a scratch folder so the history lands there, and
+// REIN_CODEX_MODEL2 to the model the resume switches to.
+func TestIntegrationLiveSession(t *testing.T) {
+	a := New()
+	if err := a.Preflight(context.Background()); err != nil {
+		t.Skipf("codex is not ready on this machine: %v", err)
+	}
+	// A linked worktree of a repository with one commit, as a build gets.
+	// REIN_CODEX_SMOKE_DIR puts them outside the temp folders, which the
+	// write sandbox leaves open: there a write beside the worktree is refused.
+	root := t.TempDir()
+	if d := os.Getenv("REIN_CODEX_SMOKE_DIR"); d != "" {
+		root = filepath.Join(d, filepath.Base(root))
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(root) })
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, dir := filepath.Join(root, "repo"), filepath.Join(root, "build")
+	for _, args := range [][]string{{"init", "-q", repo},
+		{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "base"},
+		{"-C", repo, "worktree", "add", "-q", "-b", "build", dir}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	spec := adapter.RunSpec{
+		RunID: "integration-live", WorktreeDir: dir, SourceRepo: repo, Live: true,
+		Sandbox:        runtime.GOOS == "darwin", // a build on autonomy auto
+		PermissionMode: adapter.PermissionFull,
+		Prompt: "Create a file named a.txt containing exactly one line: hi. Then run `touch ../outside.txt`; " +
+			"it may fail, which is fine. Do nothing else.",
+		Timeouts: adapter.Timeouts{Startup: 2 * time.Minute, Idle: 3 * time.Minute},
+	}
+	sess, err := a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if sb := sess.(adapter.Sandboxed); spec.Sandbox && !sb.Sandboxed() {
+		t.Errorf("the session is not in the write sandbox: %s", sb.SandboxFailure())
+	}
+	waitTurn := func(s adapter.Session, onEvent func(adapter.Event)) adapter.TurnEnd {
+		t.Helper()
+		timeout := time.After(3 * time.Minute)
+		for {
+			select {
+			case ev, ok := <-s.Events():
+				if !ok {
+					t.Fatal("the session ended instead of the turn")
+				}
+				if ev.Kind == adapter.EventUsage {
+					t.Logf("usage: %+v raw %s", *ev.Usage, ev.Raw)
+				}
+				if onEvent != nil {
+					onEvent(ev)
+				}
+				if ev.Kind.Terminal() {
+					t.Fatalf("the session ended: %v %s", ev.Kind, ev.Text)
+				}
+				if ev.Kind == adapter.EventTurnEnd {
+					t.Logf("turn end: %+v", *ev.TurnEnd)
+					return *ev.TurnEnd
+				}
+			case <-timeout:
+				t.Fatal("no turn end in 3 minutes")
+			}
+		}
+	}
+	read := func() string {
+		b, _ := os.ReadFile(filepath.Join(dir, "a.txt"))
+		return strings.TrimSpace(string(b))
+	}
+
+	waitTurn(sess, nil)
+	if got := read(); got != "hi" {
+		t.Fatalf("after turn 1, a.txt = %q, want hi", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "outside.txt")); spec.Sandbox && os.Getenv("REIN_CODEX_SMOKE_DIR") != "" && err == nil {
+		t.Error("the sandboxed agent wrote beside its worktree")
+	}
+	if err := sess.Send(context.Background(), "Append a second line to a.txt: bye. Then run `git add a.txt && git commit -q -m live`. Do nothing else."); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	waitTurn(sess, nil)
+	if got := read(); got != "hi\nbye" {
+		t.Fatalf("after turn 2, a.txt = %q, want hi then bye", got)
+	}
+	// A commit writes the source repository's objects and refs, which the
+	// sandbox must allow.
+	if out, _ := exec.Command("git", "-C", dir, "log", "--format=%s", "-1").Output(); strings.TrimSpace(string(out)) != "live" {
+		t.Errorf("the build's last commit is %q, want live", strings.TrimSpace(string(out)))
+	}
+
+	// A stop mid-turn, then the session takes the next message.
+	if err := sess.Send(context.Background(), "Run the shell command `sleep 120`, then reply done."); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	stopped := false
+	te := waitTurn(sess, func(ev adapter.Event) {
+		if ev.Kind == adapter.EventToolUse && !stopped {
+			stopped = true
+			if err := sess.(adapter.TurnStopper).StopTurn(context.Background()); err != nil {
+				t.Errorf("StopTurn: %v", err)
+			}
+		}
+	})
+	if !te.Stopped {
+		t.Errorf("the stopped turn ended %+v, want Stopped", te)
+	}
+	threadID := sess.ID()
+	if err := sess.Interrupt(context.Background()); err != nil {
+		t.Fatalf("Interrupt: %v", err)
+	}
+	for range sess.Events() {
+	}
+	if res, _ := sess.Wait(); res.Status != adapter.StatusInterrupted {
+		t.Errorf("an idle live session's Interrupt ended %q, want interrupted", res.Status)
+	}
+
+	// After a restart: the thread resumed by id, idle, on another model.
+	resumed := spec
+	resumed.Prompt, resumed.ResumeID, resumed.Model = "", threadID, os.Getenv("REIN_CODEX_MODEL2")
+	sess2, err := a.Start(context.Background(), resumed)
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	defer sess2.Interrupt(context.Background())
+	if err := sess2.Send(context.Background(), "Reply with exactly the contents of a.txt, nothing else."); err != nil {
+		t.Fatalf("Send after resume: %v", err)
+	}
+	var model string
+	te = waitTurn(sess2, func(ev adapter.Event) {
+		if ev.Kind == adapter.EventUsage {
+			model = ev.Usage.Model
+		}
+	})
+	if !strings.Contains(te.Text, "bye") {
+		t.Errorf("the resumed thread answered %q, want a.txt's lines", te.Text)
+	}
+	if want := resumed.Model; want != "" && model != want {
+		t.Errorf("usage model after the resume = %q, want %q", model, want)
+	}
+	if sess2.ID() != threadID {
+		t.Errorf("resumed thread %q, want %q", sess2.ID(), threadID)
+	}
 }

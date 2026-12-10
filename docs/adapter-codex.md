@@ -325,12 +325,56 @@ among the full windows. The schema says a client "must not infer recovery from
 percentages or reset times", so the run loop re-reads before it claims again
 after a hold rather than trusting the clock.
 
-## One turn per session
+## One turn per session, or live
 
 Rein's unit of work is an Elk run: one packet in, one deliverable out. Codex
 threads outlive turns, so the thread id is what `Result.SessionID` reports and
 what a later `ResumeID` takes — but the session this adapter hands back ends
 when its turn does. A follow-up is a new session against the same thread.
+
+**A live session (`RunSpec.Live`, an Elk V2 build) keeps the app server and
+the thread open across turns** (`live.go`, verified against codex-cli 0.175.0):
+
+- Each turn is a `turn/start` on the same thread, with the spec's `model` and
+  `effort`. Its own `turn/completed` is a `turn_end`, never `done`. `Send`
+  between turns starts the next turn; during one it steers it.
+- `StopTurn` is `turn/interrupt {threadId, turnId}`: the turn completes as
+  `interrupted`, the `turn_end` says Stopped, and the thread waits for the next
+  message. `Interrupt` ends the session; between turns it ends it at once.
+- `Send` and `StopTurn` never wait on the app server's answer. The build loop
+  that calls them also reads the events, and an answer arrives on the read
+  loop, which waits while it hands an event over. They queue for one worker
+  instead, in order, and a turn that cannot start ends at once as failed.
+- A resume (`thread/resume` on the stored thread id) with no prompt comes back
+  idle. A build switching models resumes the thread with the new `model`, and
+  every later `turn/start` carries it. `thread/resume` of a thread Codex no
+  longer has answers `-32600 no rollout found for thread id …`, which is
+  `ErrSessionNotFound`, so the build starts a fresh session on its branch.
+- A resumed thread's first token total, before any new turn, is taken as the
+  baseline, not as spend: its earlier turns were reported by earlier sessions.
+- A turn that fails on `usageLimitExceeded` ends with the window's reset when
+  the last rate-limit reading gave one; `rateLimitExceeded` and
+  `serverOverloaded` end rate limited; anything else ends failed, in Codex's
+  words.
+- The idle guard (`Timeouts.Idle`) is the adapter's in a live session: a turn
+  with no event for that long, while no question waits on the person, is
+  interrupted and the session ends timed out.
+
+**A live Codex build never asks.** It runs as a one-turn `full` run does,
+`danger-full-access` with approvalPolicy `never`, so it raises no approval
+for an install, a push or a delete, on either autonomy. Unlike Grok, which
+always runs in its own sandbox, a Codex build on autonomy ask, or off a Mac,
+runs with nothing containing it. On autonomy auto on a Mac (`RunSpec.Sandbox`)
+the app server runs under Rein's write sandbox (`sandbox.go`, `internal/adapter/sandbox`):
+writes go only to the worktree, its git storage, the temp folders, Rein's
+package caches, the run's private home (made under `$REIN_HOME/codex/homes`
+there, since the sandbox closes the temp folder's `rein-*` entries) and Rein's
+Codex history (`$REIN_HOME/codex/sessions`). Codex's own Seatbelt sandbox is off under `danger-full-access`,
+so the two never nest. A live session whose sandbox does not start is
+refused, since nothing would ask in its place; a one-turn run reports it
+through `Sandboxed` and starts as before. A login Codex rotates mid-session
+replaces the `auth.json` link inside the private home (Isolation, above),
+which the sandbox allows; the person's own `~/.codex` stays closed.
 
 `Send` answers the oldest pending tool question first. Each string is preserved
 as one answer, keyed by the question ID; the JSON-RPC reply is sent only after
@@ -373,9 +417,9 @@ loop writes the same text to `rein.log` and the run's event log. Before
 `ark:rein#38` it said `initialize: context deadline exceeded` to Elk and nothing
 at all locally.
 `Timeouts.Total` is enforced: the adapter interrupts the turn and reports
-`timed_out`. `Timeouts.Idle` is **not** the adapter's to enforce — the contract
-defines it as the run loop's watchdog input, and the `idle` event above is what
-feeds it.
+`timed_out`. On a one-turn run `Timeouts.Idle` is **not** the adapter's to
+enforce — the contract defines it as the run loop's watchdog input, and the
+`idle` event above is what feeds it. A live session enforces it itself (above).
 
 ## Tests
 

@@ -219,6 +219,10 @@ const (
 type turnError struct {
 	Message           string `json:"message"`
 	AdditionalDetails string `json:"additionalDetails"`
+	// CodexErrorInfo is schema `CodexErrorInfo`: a string such as
+	// "usageLimitExceeded", or an object for the HTTP failures. Only the
+	// strings are read (live.go).
+	CodexErrorInfo json.RawMessage `json:"codexErrorInfo"`
 }
 
 type turn struct {

@@ -108,13 +108,14 @@ func realCodexHome() (string, error) {
 // newPrivateHome builds one. It fails rather than falling back to the real
 // home: a session that cannot be isolated must not start, because the failure
 // mode is a run acting as the developer.
-func newPrivateHome(runID string) (*privateHome, error) { return newHome(runID, true) }
+func newPrivateHome(runID string) (*privateHome, error) { return newHome("", runID, true) }
 
 // newHome builds a private home, with Rein's Codex history linked in when
 // withHistory is set. A session needs it — for its transcript and for resume.
 // A headroom read (headroom.go) does not, and without it Codex has nothing to
-// index before it answers initialize.
-func newHome(runID string, withHistory bool, api ...bool) (*privateHome, error) {
+// index before it answers initialize. parent is the folder it is made in;
+// "" is the system's temporary folder.
+func newHome(parent, runID string, withHistory bool, api ...bool) (*privateHome, error) {
 	hosted := len(api) > 0 && api[0]
 	real := ""
 	var err error
@@ -141,7 +142,7 @@ func newHome(runID string, withHistory bool, api ...bool) (*privateHome, error) 
 		links["sessions"] = filepath.Join(history, "sessions")
 	}
 
-	dir, err := os.MkdirTemp("", "rein-codex-home-"+sanitizeRunID(runID))
+	dir, err := os.MkdirTemp(parent, "rein-codex-home-"+sanitizeRunID(runID))
 	if err != nil {
 		return nil, fmt.Errorf("codex: creating a private CODEX_HOME: %w", err)
 	}

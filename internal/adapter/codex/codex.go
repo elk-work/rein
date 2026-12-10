@@ -18,16 +18,19 @@ package codex
 import (
 	"bufio"
 	"context"
-
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/sandbox"
 )
 
 // Kind is the agent kind this adapter registers under; it is the value of
@@ -286,6 +289,11 @@ type process struct {
 
 	// exitCode is valid after wait returns.
 	exitCode func() int
+
+	// sandboxed: it runs under Rein's write sandbox (sandbox.go); sandboxWhy
+	// is why not, when RunSpec.Sandbox asked and it does not.
+	sandboxed  bool
+	sandboxWhy string
 }
 
 func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*process, error) {
@@ -301,7 +309,19 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 	// the key it logs in with must never be written through a link into the
 	// person's real ~/.codex/auth.json, where it would replace their ChatGPT
 	// login (apikey.go).
-	home, err := newHome(spec.RunID, true, spec.APIKeyAuth())
+	// A sandboxed build's home is made in Rein's own Codex folder, which the
+	// sandbox lets the app server write; the system temporary folder's
+	// rein-* entries are closed to it (sandbox.Profile).
+	parent := ""
+	if spec.Sandbox {
+		if h, err := historyDir(); err == nil {
+			parent = filepath.Join(h, "homes")
+			if err := os.MkdirAll(parent, 0o700); err != nil {
+				return nil, fmt.Errorf("codex: creating %s: %w", parent, err)
+			}
+		}
+	}
+	home, err := newHome(parent, spec.RunID, true, spec.APIKeyAuth())
 	if err != nil {
 		return nil, err
 	}
@@ -312,12 +332,35 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 	if spec.APIKeyAuth() {
 		args = append(args, "-c", `cli_auth_credentials_store="ephemeral"`)
 	}
-	cmd := exec.Command(a.binary, args...)
+	argv := append([]string{a.binary}, args...)
+	env := mergeMaps(processEnv(spec), home.env())
+	sandboxed, why := false, ""
+	if spec.Sandbox {
+		w, caches, err := sandboxArgv(ctx, spec, home, argv)
+		switch {
+		case errors.Is(err, sandbox.ErrSymlinkRoot):
+			// No profile can hold a linked root, and the build does not run
+			// unsandboxed in its place.
+			home.remove()
+			return nil, fmt.Errorf("codex: %w", err)
+		case err != nil && spec.Live:
+			// A live build never asks (live.go), so without the sandbox
+			// nothing would stand between it and this Mac.
+			home.remove()
+			return nil, &adapter.Refusal{Err: adapter.ErrNotSupported,
+				Line: "Codex could not start in the write sandbox on this Mac, so the build did not start: " + err.Error()}
+		case err != nil:
+			why = err.Error()
+		default:
+			argv, env, sandboxed = w, mergeMaps(caches, env), true
+		}
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.WorktreeDir
 	// The private home is laid over the queue's own variables, never under:
 	// a mapped CODEX_HOME would put the run back in the real home, with the
 	// developer's config.toml and, on a key run, beside their auth.json.
-	cmd.Env = mergeEnv(spec.InheritedEnv(), mergeMaps(processEnv(spec), home.env()))
+	cmd.Env = mergeEnv(spec.InheritedEnv(), env)
 
 	stdin, stdout, stderr, err := pipes(cmd)
 	if err != nil {
@@ -340,6 +383,8 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 		stdout:     stdout,
 		home:       home,
 		stderrTail: t,
+		sandboxed:  sandboxed,
+		sandboxWhy: why,
 		wait: func() error {
 			once.Do(func() { waitErr = cmd.Wait(); close(done) })
 			<-done

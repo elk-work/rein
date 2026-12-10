@@ -154,7 +154,7 @@ func TestLocalKeyHomeLeavesTheRealLoginAlone(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(real, "auth.json"), login, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h, err := newHome("local-key", false, localKeySpec().APIKeyAuth())
+	h, err := newHome("", "local-key", false, localKeySpec().APIKeyAuth())
 	if err != nil {
 		t.Fatal(err)
 	}
