@@ -159,12 +159,14 @@ func (r *Runner) baselineConfig() {
 // Enrolling a queue therefore no longer costs whatever is running, and
 // neither does naming one.
 //
-// The upgrade's config-check refusal applies too. A file this build cannot
-// load, or one that would drop every queue, take a repository from a queue or
-// leave one with no default where it has one now, is not restarted into: the
-// daemon keeps serving on the config it has, logs why once, and looks again
-// when the file changes again. Unreadable or missing config.toml leaves the
-// daemon running. self_restart = false opts out, as it does for a binary.
+// A file this build cannot load, or one that would drop every queue or leave
+// a queue with no repository and no default (a Wrangler cycle included), is
+// not applied: the daemon keeps serving on the config it has and logs why
+// once. The same bytes are checked again, so a later build of this process
+// that can apply them still does. Taking one repository off a queue that
+// keeps another is applied, not refused. Unreadable or missing config.toml
+// leaves the daemon running. self_restart = false opts out, as it does for
+// a binary.
 func (r *Runner) checkConfigChange() {
 	if r.opts.ConfigPath == "" || !r.canSelfRestart() {
 		return
@@ -178,22 +180,40 @@ func (r *Runner) checkConfigChange() {
 		r.upgradeMu.Unlock()
 		return
 	}
-	r.cfgHash = h
 	cur := r.cfgReport
 	r.upgradeMu.Unlock()
 
 	next := CheckConfigFile(r.opts.ConfigPath, r.opts.Version)
 	if next.Error != "" {
-		r.logf("config: cannot load the changed config.toml: %s", next.Error)
+		r.noteConfigRefusal(h, "config: cannot load the changed config.toml: "+next.Error)
 		return
 	}
-	if stranded := StrandedBy(withoutRemoved(cur, next), next); len(stranded) > 0 {
-		r.logf("config: NOT applying the changed config.toml; staying on the one loaded at start. Under it: %s. "+
-			"Fix config.toml (`rein config check` shows how it is read) and this runner tries again on its next check.",
-			strings.Join(stranded, "; "))
+	// StrandedBy refuses any repository a queue can no longer name. That is
+	// right for a binary upgrade. A hot edit is the operator removing one on
+	// purpose, and is refused only when the queue would be left with nothing.
+	if stranded := hotApplyRefused(withoutRemoved(cur, next), next); len(stranded) > 0 {
+		r.noteConfigRefusal(h, "config: NOT applying the changed config.toml; staying on the one it is serving. Under it: "+
+			strings.Join(stranded, "; ")+". Fix config.toml (`rein config check` shows how it is read) and this runner tries again on its next check.")
 		return
 	}
+	r.upgradeMu.Lock()
+	r.cfgHash, r.cfgHashSet = h, true
+	r.cfgReport = next
+	r.cfgRefusedSet = false
+	r.upgradeMu.Unlock()
 	r.applyConfigEdit()
+}
+
+// noteConfigRefusal logs a refused file once per content. The hash is not
+// stored as accepted, so the next check reads the file again.
+func (r *Runner) noteConfigRefusal(h [sha256.Size]byte, line string) {
+	r.upgradeMu.Lock()
+	defer r.upgradeMu.Unlock()
+	if r.cfgRefusedSet && r.cfgRefused == h {
+		return
+	}
+	r.cfgRefused, r.cfgRefusedSet = h, true
+	r.logf("%s", line)
 }
 
 // withoutRemoved drops from cur the queues a loadable next no longer lists in

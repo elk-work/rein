@@ -14,8 +14,9 @@ import (
 
 // newReposCommand changes a queue's repositories after enrol (ark:rein#160).
 // It writes config.toml the way `rein enrol --repo` does, every other queue
-// kept on what it serves. A running service restarts on an added repository
-// between tasks, and its next heartbeat declares the new list to Elk.
+// kept on what it serves. A running service applies an added repository to
+// that queue between tasks, without restarting, and its next heartbeat
+// declares the new list to Elk.
 func newReposCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "repos",

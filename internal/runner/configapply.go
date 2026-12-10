@@ -71,7 +71,56 @@ func queueFingerprint(cfg config.Config, q config.Queue) string {
 		fmt.Fprintf(&b, "default=%s\n", cfg.DefaultRepo)
 	}
 	fmt.Fprintf(&b, "elk=%s\nwork=%s\n", cfg.Elk.MCPURL, cfg.WorkDir)
+	fmt.Fprintf(&b, "withhold=%s\ncaps=%s\n", strings.Join(cfg.WithholdCapabilities, ","), strings.Join(cfg.Capabilities, ","))
+	mcpNames := make([]string, 0, len(cfg.MCPServers))
+	for name := range cfg.MCPServers {
+		mcpNames = append(mcpNames, name)
+	}
+	sort.Strings(mcpNames)
+	for _, name := range mcpNames {
+		fmt.Fprintf(&b, "mcp %s=%#v\n", name, cfg.MCPServers[name])
+	}
 	return b.String()
+}
+
+// hotApplyRefused is the refusal for a config edit this process applies
+// itself. Losing one repository while another remains is the operator's
+// request, not a strand. A queue left with no repository and no default, a
+// file that would serve nothing, or a new Wrangler problem, is refused.
+// Binary upgrades keep StrandedBy, which still refuses any lost repository.
+func hotApplyRefused(cur, next ConfigReport) []string {
+	if next.Error != "" {
+		return []string{"it cannot load config.toml"}
+	}
+	if len(next.Queues) == 0 && len(cur.Queues) > 0 {
+		return []string{"it would serve no queue"}
+	}
+	type key struct{ ws, name string }
+	after := make(map[key]QueueReport, len(next.Queues))
+	for _, q := range next.Queues {
+		after[key{q.Workspace, q.Name}] = q
+	}
+	var out []string
+	for _, q := range cur.Queues {
+		n, ok := after[key{q.Workspace, q.Name}]
+		if !ok {
+			out = append(out, q.Queue+" would not be served")
+			continue
+		}
+		if len(n.Repositories) == 0 && n.Default == "" && (len(q.Repositories) > 0 || q.Default != "") {
+			out = append(out, q.Queue+" would have no repository and no default")
+		}
+		had := map[string]bool{}
+		for _, p := range q.Problems {
+			had[p] = true
+		}
+		for _, p := range n.Problems {
+			if !had[p] && strings.Contains(p, "Wrangler") {
+				out = append(out, q.Queue+": "+p)
+			}
+		}
+	}
+	return out
 }
 
 // usesMachineDefault reports whether a run that names no repository is cut
@@ -99,7 +148,16 @@ func (r *Runner) applyConfigEdit() {
 	}
 	keys := queuesTouched(r.opts.Config, next)
 	if len(keys) == 0 {
-		r.opts.Config = next
+		// A comment, or a file put back while an edit was still waiting.
+		// Drop a pending edit the file no longer carries, and put back a
+		// queue that already installed settings the file has reverted.
+		r.reconcileIdleTo(next)
+		r.qrsMu.Lock()
+		waiting := r.pendingCfg != nil
+		r.qrsMu.Unlock()
+		if !waiting {
+			r.opts.Config = next
+		}
 		r.logf("config: config.toml changed; no queue's settings changed")
 		return
 	}
@@ -141,6 +199,59 @@ func (r *Runner) applyConfigEdit() {
 		}
 	}
 	r.adoptConfigIfSettled()
+}
+
+// reconcileIdleTo drops a pending edit the file no longer carries, and puts
+// back a queue that already installed settings the file has reverted, when
+// that queue holds no run.
+func (r *Runner) reconcileIdleTo(next config.Config) {
+	r.qrsMu.Lock()
+	runners := append([]*queueRunner(nil), r.qrs...)
+	r.qrsMu.Unlock()
+	for _, qr := range runners {
+		if qr.removed.Load() {
+			continue
+		}
+		key := qr.workspace + "/" + qr.q.Name
+		nq, ok := next.QueueIn(qr.workspace, qr.q.Name)
+		qr.pendingMu.Lock()
+		p := qr.pending
+		qr.pendingMu.Unlock()
+		serving := queueFingerprint(qr.config(), qr.q)
+		fileFP := ""
+		if ok {
+			fileFP = queueFingerprint(next, nq)
+		}
+		if p != nil && ok && fileFP == serving {
+			qr.pendingMu.Lock()
+			qr.pending = nil
+			qr.pendingMu.Unlock()
+			qr.claimsPaused.Store(false)
+			r.logf("config: %s kept its settings; the file no longer changes them", key)
+			continue
+		}
+		if ok && fileFP != serving && len(qr.inFlightRunIDs()) == 0 {
+			qr.pendingMu.Lock()
+			qr.pending = &queuePending{cfg: next, q: nq}
+			qr.pendingMu.Unlock()
+			qr.claimsPaused.Store(true)
+			if _, err := qr.applyConfigChange(); err != nil {
+				r.logf("config: %s not put back yet: %v", key, err)
+			}
+		}
+	}
+	r.qrsMu.Lock()
+	still := false
+	for _, qr := range r.qrs {
+		if !qr.removed.Load() && qr.claimsPaused.Load() {
+			still = true
+		}
+	}
+	if !still {
+		r.pendingCfg = nil
+		r.pendingKeys = nil
+	}
+	r.qrsMu.Unlock()
 }
 
 // adoptConfigIfSettled installs the pending file once every touched queue
@@ -200,6 +311,11 @@ func (r *Runner) startQueueLocked(ctx context.Context, q config.Queue) {
 	qr, err := r.newQueueRunner(q)
 	if err != nil {
 		r.logf("config: %s was added but did not start: %v", q.Name, err)
+		// The token may arrive a moment later (enrol writes the file first).
+		// Forgetting the hash makes the next check try this queue again.
+		r.upgradeMu.Lock()
+		r.cfgHashSet = false
+		r.upgradeMu.Unlock()
 		return
 	}
 	r.qrs = append(r.qrs, qr)
@@ -253,6 +369,10 @@ func (qr *queueRunner) applyConfigChange() (bool, error) {
 	qr.mcp = fresh.mcp
 	qr.parallel = fresh.parallel
 	qr.workspace = fresh.workspace
+	qr.elk = fresh.elk
+	qr.elkToken = fresh.elkToken
+	qr.bound = p.cfg
+	qr.boundSet = true
 	qr.claimsPaused.Store(false)
 	qr.r.adoptConfigIfSettled()
 	return false, nil
@@ -276,6 +396,9 @@ func (qr *queueRunner) inFlightRunIDs() []string {
 		}
 		seen[id] = true
 		ids = append(ids, id)
+	}
+	if qr.claiming.Load() {
+		add("claim-in-progress")
 	}
 	qr.telMu.Lock()
 	add(qr.tel.runID)

@@ -103,6 +103,43 @@ func TestQueueRenameMovesTheAddressAndTheToken(t *testing.T) {
 	}
 }
 
+func TestQueueRenameRefusesAnAddressAnotherQueueHolds(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv(config.EnvHome, home)
+	cfg := config.Config{
+		Workspace: "Scout",
+		Elk:       config.Elk{MCPURL: "https://example.test/unused"},
+		Queues: []config.Queue{
+			{Name: "mac-claude", AgentKind: "claude"},
+			{Name: "mac-codex", AgentKind: "codex"},
+		},
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	store := keyring.NewFileStore(filepath.Join(home, keyring.FileName))
+	if err := store.Set("Scout", "mac-claude", "token-claude"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("Scout", "mac-codex", "token-codex"); err != nil {
+		t.Fatal(err)
+	}
+	_, errb, code := run(t, "queue", "rename", "--queue", "Scout/mac-claude", "mac-codex")
+	if code == 0 || !strings.Contains(errb, "already another queue") {
+		t.Fatalf("exit %d stderr %q", code, errb)
+	}
+	if got, err := store.Get("Scout", "mac-codex"); err != nil || got != "token-codex" {
+		t.Fatalf("codex token = %q err %v", got, err)
+	}
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.Queue("mac-claude"); !ok {
+		t.Fatal("the address changed though the name was taken")
+	}
+}
+
 func TestQueueRenameOfTheSameAddressChangesNothing(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv(config.EnvHome, home)

@@ -59,6 +59,46 @@ func TestQueuesTouchedIgnoresACommentAndAScopedDefault(t *testing.T) {
 	}
 }
 
+func TestHotApplyAllowsRemovingOneRepository(t *testing.T) {
+	cur := ConfigReport{Queues: []QueueReport{{
+		Queue: "Scout/mac-claude", Workspace: "Scout", Name: "mac-claude",
+		Repositories: []string{"scout", "other"}, Default: "/dev/scout",
+	}}}
+	next := ConfigReport{Queues: []QueueReport{{
+		Queue: "Scout/mac-claude", Workspace: "Scout", Name: "mac-claude",
+		Repositories: []string{"scout"}, Default: "/dev/scout",
+	}}}
+	if got := hotApplyRefused(cur, next); len(got) != 0 {
+		t.Fatalf("removing one of two repositories was refused: %v", got)
+	}
+	stranded := ConfigReport{Queues: []QueueReport{{
+		Queue: "Scout/mac-claude", Workspace: "Scout", Name: "mac-claude",
+		Repositories: []string{},
+	}}}
+	if got := hotApplyRefused(cur, stranded); len(got) == 0 {
+		t.Fatal("a queue left with no repository and no default was applied")
+	}
+}
+
+func TestFingerprintSeesAnMCPServerBody(t *testing.T) {
+	const base = "" +
+		"workspace = \"Scout\"\n" +
+		"\n" +
+		"[[queues]]\n" +
+		"name = \"mac-claude\"\n" +
+		"agent_kind = \"claude\"\n" +
+		"mcp_servers = [\"docs\"]\n" +
+		"\n" +
+		"[mcp_servers.docs]\n" +
+		"url = \"https://docs.example/mcp\"\n"
+	cur := loadCfg(t, base)
+	next := loadCfg(t, strings.Replace(base, "https://docs.example/mcp", "https://docs.example/v2", 1))
+	q, _ := cur.Queue("mac-claude")
+	if queueFingerprint(cur, q) == queueFingerprint(next, q) {
+		t.Fatal("an MCP server URL change looked like a comment")
+	}
+}
+
 func loadCfg(t *testing.T, body string) config.Config {
 	t.Helper()
 	path := t.TempDir() + "/config.toml"

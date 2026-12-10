@@ -91,6 +91,9 @@ func renameQueue(cmd *cobra.Command, raw string) error {
 		fmt.Fprintf(cmd.OutOrStdout(), "queue %s is already that address; nothing changed\n", cfg.QueueLabel(q))
 		return nil
 	}
+	if _, taken := cfg.QueueIn(ws, next); taken {
+		return fmt.Errorf("address %s/%s is already another queue on this Mac. Nothing was changed", ws, next)
+	}
 	dir, err := reinHome()
 	if err != nil {
 		return err
@@ -99,28 +102,33 @@ func renameQueue(cmd *cobra.Command, raw string) error {
 	if err != nil {
 		return err
 	}
-	token, err := store.Get(ws, q.Name)
-	if err != nil {
-		// A previous attempt may have moved the token and then failed to
-		// save. The new account is the one to keep using.
-		token, err = store.Get(ws, next)
-		if err != nil {
-			return fmt.Errorf("queue %s has no token stored, so its address cannot be moved; enrol it again", cfg.QueueLabel(q))
-		}
+	token, oldErr := store.Get(ws, q.Name)
+	held, heldErr := store.Get(ws, next)
+	switch {
+	case oldErr != nil && heldErr != nil:
+		return fmt.Errorf("queue %s has no token stored, so its address cannot be moved; enrol it again", cfg.QueueLabel(q))
+	case oldErr != nil:
+		token = held
+	case heldErr == nil && held != token:
+		return fmt.Errorf("address %s/%s already stores a different token. Nothing was changed", ws, next)
 	}
+	alreadyHeld := heldErr == nil && held == token
 	client, err := elk.New(mcpURL(cfg), token, elk.WithVersion(cmd.Root().Version))
 	if err != nil {
 		return err
 	}
-	if err := client.RenameQueue(cmdContext(cmd), ws, q.Name, next); err != nil {
+	elkErr := client.RenameQueue(cmdContext(cmd), ws, q.Name, next)
+	if elkErr != nil && !alreadyHeld {
 		var unknown *elk.UnknownToolError
-		if errors.As(err, &unknown) {
+		if errors.As(elkErr, &unknown) {
 			return fmt.Errorf("Elk cannot move an address yet. Nothing on this Mac was changed")
 		}
-		return fmt.Errorf("Elk did not move the address, so nothing on this Mac was changed: %w", err)
+		return fmt.Errorf("Elk did not move the address, so nothing on this Mac was changed: %w", elkErr)
 	}
-	if err := store.Set(ws, next, token); err != nil {
-		return fmt.Errorf("Elk has the new address, but the token could not be stored under it: %w", err)
+	if !alreadyHeld {
+		if err := store.Set(ws, next, token); err != nil {
+			return fmt.Errorf("Elk has the new address, but the token could not be stored under it: %w", err)
+		}
 	}
 	old := q.Name
 	q.Name = next

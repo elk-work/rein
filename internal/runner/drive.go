@@ -351,15 +351,16 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 
 	var repo RepoResolution
 	var wt *worktree.Worktree
+	cfg := qr.config()
 	if qr.r.opts.Hosted {
-		repo, err = ResolveHostedRepo(qr.r.opts.Config, qr.q, wo.Text)
+		repo, err = ResolveHostedRepo(cfg, qr.q, wo.Text)
 	} else {
-		repo, err = ResolveRepo(qr.r.opts.Config, qr.q, wo.Text)
+		repo, err = ResolveRepo(cfg, qr.q, wo.Text)
 	}
 	if err != nil {
 		var unresolved *UnresolvedRepoError
 		if !qr.r.opts.Hosted && errors.As(err, &unresolved) && unresolved.Name == "" &&
-			QueueHasNoCode(qr.r.opts.Config, qr.q) {
+			QueueHasNoCode(cfg, qr.q) {
 			return qr.driveWithoutRepo(ctx, a, spec, wo, cycle, host, advisory, clean, st)
 		}
 		qr.setPreflightState("Rein could not tell which repository this run is in")
@@ -369,7 +370,7 @@ func (qr *queueRunner) drive(ctx context.Context, wo *elk.WorkOrder, ack *elk.To
 	if qr.r.opts.Hosted {
 		clone := qr.r.opts.HostedClone
 		if clone == nil {
-			root := qr.r.opts.Config.WorkDir
+			root := cfg.WorkDir
 			if root == "" {
 				home, e := config.Dir()
 				if e != nil {

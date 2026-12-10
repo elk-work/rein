@@ -49,7 +49,7 @@ func (qr *queueRunner) declineUnreadable(wo *elk.WorkOrder) bool {
 	if qr.r.opts.Hosted {
 		return false
 	}
-	repo, err := ResolveRepo(qr.r.opts.Config, qr.q, wo.Text)
+	repo, err := ResolveRepo(qr.config(), qr.q, wo.Text)
 	if err != nil {
 		return false
 	}

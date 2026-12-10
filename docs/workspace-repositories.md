@@ -112,8 +112,9 @@ A repository chosen for a worker in the Elk app arrives on the heartbeat reply
 (`settings.repos`, owner/name) and Rein adds it the same way: a `[repos]` entry
 already on the machine is used (its key, or a checkout whose origin is that
 repository), otherwise it is cloned into `~/Developer/name`. Every queue,
-this one included, keeps what it serves, so the service restarts into it
-between tasks. Elk's list only adds: a repository missing from it is never
+this one included, keeps what it serves, and the service applies the new
+list to the touched queue between tasks. It does not restart the process.
+Elk's list only adds: a repository missing from it is never
 removed. A clone that fails is logged with the queue and skipped until the
 list changes or Rein restarts.
 

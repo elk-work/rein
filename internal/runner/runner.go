@@ -377,10 +377,15 @@ type Runner struct {
 	// and why (upgrade.go). Guarded by upgradeMu.
 	refusal *upgradeRefusal
 	// cfgHash and cfgReport are config.toml's content and this build's reading
-	// of the config it started with, for checkConfigChange. Guarded by upgradeMu.
-	cfgHash    [sha256.Size]byte
-	cfgHashSet bool
-	cfgReport  ConfigReport
+	// of the config it last accepted, for checkConfigChange. A file this
+	// process refused is remembered in cfgRefused so the refusal is logged
+	// once, and is not stored in cfgHash: the same bytes are checked again.
+	// Guarded by upgradeMu.
+	cfgHash       [sha256.Size]byte
+	cfgHashSet    bool
+	cfgRefused    [sha256.Size]byte
+	cfgRefusedSet bool
+	cfgReport     ConfigReport
 	// serveCtx is the context Run's queues serve on, so a queue added by a
 	// config edit can join them. Nil before Run, and in a test that never
 	// starts the loop. extraWG waits for those added queues.
@@ -816,7 +821,7 @@ func (r *Runner) newQueueRunnerFrom(cfg config.Config, q config.Queue) (*queueRu
 		host = host.scopedTo(q)
 	}
 	qr := &queueRunner{r: r, q: q, workspace: ws, elk: client, elkToken: token, mode: mode, host: host, mcp: mcp,
-		parallel: r.parallelFor(q), driveEnded: make(chan struct{}, 1)}
+		parallel: r.parallelFor(q), driveEnded: make(chan struct{}, 1), bound: cfg, boundSet: true}
 	if len(qr.mcp.declared) > 0 {
 		qr.host = qr.host.withExtra("config.toml mcp_servers, this queue", qr.mcp.declared...)
 	}
@@ -1026,8 +1031,27 @@ type queueRunner struct {
 	claimsPaused atomic.Bool
 	applying     atomic.Bool
 	removed      atomic.Bool
-	pendingMu    sync.Mutex
-	pending      *queuePending
+	// claiming is set from the pause check until claimAndDrive returns, so a
+	// config edit does not swap this queue's settings under a claim that has
+	// no run id yet.
+	claiming  atomic.Bool
+	pendingMu sync.Mutex
+	pending   *queuePending
+	// bound is the config this queue resolves repositories and the run
+	// connector against. It changes only when this queue takes an edit, so
+	// another queue's in-flight run does not delay it and a revert does not
+	// mix fields from two files.
+	bound    config.Config
+	boundSet bool
+}
+
+// config is the snapshot this queue is serving. Before the first edit it is
+// the config the process started with.
+func (qr *queueRunner) config() config.Config {
+	if qr.boundSet {
+		return qr.bound
+	}
+	return qr.r.opts.Config
 }
 
 // logf writes one line to the daemon's log, through the current run's
@@ -1278,7 +1302,9 @@ func (qr *queueRunner) serve(ctx context.Context) error {
 		if wantClaim && !qr.r.isDraining() && !qr.claimsPaused.Load() && !qr.removed.Load() {
 			lastClaim = time.Now()
 			var clear string
+			qr.claiming.Store(true)
 			claimed, clear, err = qr.claimAndDrive(ctx)
+			qr.claiming.Store(false)
 			if ctx.Err() == nil {
 				qr.noteClaimOutcome(claimed, clear, err, depth, known)
 			}

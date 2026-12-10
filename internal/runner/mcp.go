@@ -128,7 +128,7 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 	if allowed != nil {
 		denied = nil
 	}
-	p, err := startElkProxy(qr.r.opts.Config.Elk.MCPURL, qr.elkToken, denied, allowed, stampRunID)
+	p, err := startElkProxy(qr.config().Elk.MCPURL, qr.elkToken, denied, allowed, stampRunID)
 	if err != nil {
 		return nil, err
 	}
