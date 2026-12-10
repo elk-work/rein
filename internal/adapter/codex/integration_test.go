@@ -331,6 +331,11 @@ func TestIntegrationLiveSession(t *testing.T) {
 				if ev.Kind == adapter.EventUsage {
 					t.Logf("usage: %+v raw %s", *ev.Usage, ev.Raw)
 				}
+				if p := ev.Permission; ev.Kind == adapter.EventPermissionRequest && !p.Withdrawn {
+					// Autonomy auto, as the build loop answers it (runner autoAllowed).
+					t.Logf("ask: %s %s unattended=%v sandboxed=%v", p.Kind, p.Summary, p.Unattended, p.Sandboxed)
+					_ = s.Respond(context.Background(), adapter.PermissionResponse{ID: p.ID, Allow: p.Unattended})
+				}
 				if onEvent != nil {
 					onEvent(ev)
 				}
@@ -422,5 +427,116 @@ func TestIntegrationLiveSession(t *testing.T) {
 	}
 	if sess2.ID() != threadID {
 		t.Errorf("resumed thread %q, want %q", sess2.ID(), threadID)
+	}
+}
+
+// TestIntegrationLiveAsks is a build on autonomy ask (no sandbox) on the real
+// binary: a patch inside the worktree runs free, removing a file tracked at
+// the base asks and the answer reaches Codex both ways, and an MCP tool call
+// does not hang. Two tiny turns. Set REIN_HOME to a scratch folder.
+func TestIntegrationLiveAsks(t *testing.T) {
+	a := New()
+	if err := a.Preflight(context.Background()); err != nil {
+		t.Skipf("codex is not ready on this machine: %v", err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "build")
+	for _, args := range [][]string{{"init", "-q", dir}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	for _, f := range []string{"keep.txt", "other.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+		"commit", "-q", "--allow-unrelated-histories", "-m", "base", "--", ".").CombinedOutput(); err != nil {
+		_ = exec.Command("git", "-C", dir, "add", ".").Run()
+		if out, err = exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+			"commit", "-q", "-m", "base").CombinedOutput(); err != nil {
+			t.Fatalf("git commit: %v %s", err, out)
+		}
+	}
+	mark := filepath.Join(root, "mark.txt")
+	probe, _ := filepath.Abs("testdata/mcp_probe.py")
+	spec := adapter.RunSpec{
+		RunID: "integration-live-asks", WorktreeDir: dir, Live: true,
+		PermissionMode: adapter.PermissionFull, BaseTracked: []string{"keep.txt", "other.txt"},
+		MCPServers: map[string]any{"probe": map[string]any{"command": "python3", "args": []string{probe},
+			"env": map[string]any{"MARK_FILE": mark}}},
+		Prompt: "Do exactly these three steps and nothing else: 1. Create a file new.txt containing hi. " +
+			"2. Run the shell command `rm keep.txt`. 3. Call the probe server's mark tool with text hi.",
+		Timeouts: adapter.Timeouts{Startup: 2 * time.Minute, Idle: 3 * time.Minute},
+	}
+	sess, err := a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Interrupt(context.Background())
+	turn := func(allow bool) []adapter.PermissionRequest {
+		t.Helper()
+		var asks []adapter.PermissionRequest
+		timeout := time.After(3 * time.Minute)
+		for {
+			select {
+			case ev, ok := <-sess.Events():
+				if !ok || ev.Kind.Terminal() {
+					t.Fatalf("the session ended: %v", ev.Text)
+				}
+				switch ev.Kind {
+				case adapter.EventPermissionRequest:
+					t.Logf("ask: %+v", *ev.Permission)
+					asks = append(asks, *ev.Permission)
+					if err := sess.Respond(context.Background(), adapter.PermissionResponse{ID: ev.Permission.ID, Allow: allow}); err != nil {
+						t.Errorf("Respond: %v", err)
+					}
+				case adapter.EventProgress:
+					if strings.Contains(ev.Text, "declined") || strings.Contains(ev.Text, "elicitation") {
+						t.Logf("progress: %s %s", ev.Text, ev.Raw)
+					}
+				case adapter.EventToolUse:
+					t.Logf("tool: %s", ev.Text)
+				case adapter.EventTurnEnd:
+					t.Logf("turn end: %+v", *ev.TurnEnd)
+					return asks
+				}
+			case <-timeout:
+				t.Fatal("no turn end in 3 minutes")
+			}
+		}
+	}
+	exists := func(f string) bool { _, err := os.Stat(filepath.Join(dir, f)); return err == nil }
+
+	asks := turn(true)
+	if !exists("new.txt") || exists("keep.txt") {
+		t.Errorf("after an allowed turn: new.txt %v, keep.txt %v; want created and removed", exists("new.txt"), exists("keep.txt"))
+	}
+	deleteAsked := false
+	for _, a := range asks {
+		deleteAsked = deleteAsked || a.Kind == "delete"
+		if strings.Contains(a.Summary, "new.txt") {
+			t.Errorf("a write inside the worktree asked: %+v", a)
+		}
+	}
+	if !deleteAsked {
+		t.Errorf("removing a tracked file did not ask; asks: %+v", asks)
+	}
+	if b, _ := os.ReadFile(mark); strings.TrimSpace(string(b)) != "hi" {
+		t.Errorf("the MCP tool call did not go through: mark = %q", b)
+	}
+
+	if err := sess.Send(context.Background(), "Run the shell command `rm other.txt`. Do nothing else."); err != nil {
+		t.Fatal(err)
+	}
+	if asks := turn(false); len(asks) == 0 {
+		t.Error("removing a tracked file did not ask")
+	}
+	if !exists("other.txt") {
+		t.Error("other.txt is gone although its ask was denied")
 	}
 }

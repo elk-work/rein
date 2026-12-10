@@ -360,21 +360,45 @@ the thread open across turns** (`live.go`, verified against codex-cli 0.175.0):
   with no event for that long, while no question waits on the person, is
   interrupted and the session ends timed out.
 
-**A live Codex build never asks.** It runs as a one-turn `full` run does,
-`danger-full-access` with approvalPolicy `never`, so it raises no approval
-for an install, a push or a delete, on either autonomy. Unlike Grok, which
-always runs in its own sandbox, a Codex build on autonomy ask, or off a Mac,
-runs with nothing containing it. On autonomy auto on a Mac (`RunSpec.Sandbox`)
-the app server runs under Rein's write sandbox (`sandbox.go`, `internal/adapter/sandbox`):
-writes go only to the worktree, its git storage, the temp folders, Rein's
-package caches, the run's private home (made under `$REIN_HOME/codex/homes`
-there, since the sandbox closes the temp folder's `rein-*` entries) and Rein's
-Codex history (`$REIN_HOME/codex/sessions`). Codex's own Seatbelt sandbox is off under `danger-full-access`,
-so the two never nest. A live session whose sandbox does not start is
-refused, since nothing would ask in its place; a one-turn run reports it
-through `Sandboxed` and starts as before. A login Codex rotates mid-session
-replaces the `auth.json` link inside the private home (Isolation, above),
-which the sandbox allows; the person's own `~/.codex` stays closed.
+**A live Codex build asks as an OpenCode build does.** The thread runs with
+`danger-full-access` and approvalPolicy `untrusted`, so Codex sends every
+command and patch it does not already trust as an approval, and the live ask
+policy (`internal/adapter/askpolicy`) answers it (`liveAsk`, verified against
+codex-cli 0.175.0 with `TestIntegrationLiveAsks`):
+
+- `item/commandExecution/requestApproval`: Codex shows every command as
+  `/bin/zsh -lc '<script>'`. The script is unwrapped (`shellScript`) when it
+  is exactly one quoted word with no expansion, and the policy reads it; a
+  line it cannot unwrap asks as unknown.
+- `item/fileChange/requestApproval` names only the item, so the changes come
+  from that item's `item/started`: a write outside the worktree or into its
+  `.git` is outside, removing or moving a file tracked at the base is a
+  delete, a patch whose changes were not seen is unknown.
+- An MCP tool call arrives as `mcpServer/elicitation/request` with
+  `_meta.codex_approval_kind: "mcp_tool_call"`. The build's own Elk tools run
+  free; any other tool asks as unknown. Accepting is `{action: accept,
+  content: {}}`, refusing `{action: decline}`. Any other elicitation is still
+  declined.
+- `item/permissions/requestApproval` asks as outside.
+
+What the policy frees is approved at once. Everything else is a
+`permission_request` the build loop shows and answers through `Respond`, and
+the answer is Codex's decision (`accept` / `decline`). A turn that ends with an
+ask open withdraws it. A thread that comes back on any other approval policy
+is refused, so a build never runs unasked.
+
+On autonomy auto on a Mac (`RunSpec.Sandbox`) the app server also runs under
+Rein's write sandbox (`sandbox.go`, `internal/adapter/sandbox`), and its asks
+are marked unattended unless they push or upload, as OpenCode's are: writes go
+only to the worktree, its git storage, the temp folders, Rein's package
+caches, the run's private home (made under `$REIN_HOME/codex/homes` there,
+since the sandbox closes the temp folder's `rein-*` entries) and Rein's Codex
+history (`$REIN_HOME/codex/sessions`). Codex's own Seatbelt sandbox is off
+under `danger-full-access`, so the two never nest. A live session whose
+sandbox does not start is refused; a one-turn run reports it through
+`Sandboxed` and starts as before. A login Codex rotates mid-session replaces
+the `auth.json` link inside the private home (Isolation, above), which the
+sandbox allows; the person's own `~/.codex` stays closed.
 
 `Send` answers the oldest pending tool question first. Each string is preserved
 as one answer, keyed by the question ID; the JSON-RPC reply is sent only after

@@ -191,6 +191,12 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 	if err != nil {
 		return nil, err
 	}
+	if spec.Live && spec.PermissionMode == adapter.PermissionFull {
+		// A build asks through the live ask policy (live.go): Codex raises
+		// every command and patch it does not already trust, and the policy
+		// answers what it frees.
+		approval = approvalUntrusted
+	}
 	// OPENAI_API_KEY or CODEX_API_KEY in the session's environment moves it
 	// onto metered billing; the account check after initialize is the
 	// backstop for everything else (planauth.go).
@@ -344,8 +350,8 @@ func (a *Adapter) spawnProcess(ctx context.Context, spec adapter.RunSpec) (*proc
 			home.remove()
 			return nil, fmt.Errorf("codex: %w", err)
 		case err != nil && spec.Live:
-			// A live build never asks (live.go), so without the sandbox
-			// nothing would stand between it and this Mac.
+			// Autonomy auto frees what the sandbox holds (live.go): a build
+			// that asked for it does not run without it.
 			home.remove()
 			return nil, &adapter.Refusal{Err: adapter.ErrNotSupported,
 				Line: "Codex could not start in the write sandbox on this Mac, so the build did not start: " + err.Error()}

@@ -72,8 +72,14 @@ type session struct {
 	stopping bool
 	work     chan func()
 	workOnce sync.Once
-	result   adapter.Result
-	err      error
+	// changes are the file changes Codex announced, by item id, for the
+	// approval that names only the item (live.go).
+	changes map[string]json.RawMessage
+	// answeredAt is when the person last answered an ask: the idle guard
+	// counts from it too. Not lastEmit, whose lock a blocked emit holds.
+	answeredAt time.Time
+	result     adapter.Result
+	err        error
 
 	// rateLimit is the subscription window as the last
 	// `account/rateLimits/updated` described it, for [session.Telemetry].
@@ -192,6 +198,11 @@ func (s *session) handshake(ctx context.Context) error {
 		}
 	}
 
+	if s.spec.Live && thr.ApprovalPolicy != "" && thr.ApprovalPolicy != string(s.approval) {
+		// A build that cannot ask must not run (live.go).
+		return &adapter.Refusal{Err: adapter.ErrNotSupported,
+			Line: "Codex would not ask before what leaves the build's folder (approval policy " + thr.ApprovalPolicy + "), so the build did not start."}
+	}
 	s.mu.Lock()
 	s.threadID = thr.Thread.ID
 	s.model = thr.Model
@@ -621,6 +632,12 @@ func (s *session) onItemStarted(item threadItem, raw json.RawMessage) {
 		s.emit(adapter.Event{Kind: adapter.EventToolUse, Text: item.Command, Raw: raw,
 			Tool: &adapter.ToolUse{ID: item.ID, Name: "shell", Input: jsonObject("command", item.Command, "cwd", item.Cwd)}})
 	case itemFileChange:
+		s.mu.Lock()
+		if s.changes == nil {
+			s.changes = map[string]json.RawMessage{}
+		}
+		s.changes[item.ID] = item.Changes
+		s.mu.Unlock()
 		s.emit(adapter.Event{Kind: adapter.EventToolUse, Text: "applying a patch", Raw: raw,
 			Tool: &adapter.ToolUse{ID: item.ID, Name: "apply_patch", Input: item.Changes}})
 	case itemMCPToolCall:
@@ -723,6 +740,11 @@ func (s *session) onUsage(threadID string, u threadTokenUsage, raw json.RawMessa
 // onRequest implements [handler]. Every server request gets an answer, even
 // the ones this adapter refuses: an unanswered request wedges the turn.
 func (s *session) onRequest(id json.RawMessage, method string, params json.RawMessage) {
+	if s.spec.Live && (method == reqCommandApproval || method == reqFileChangeApproval || method == reqPermissionsApproval ||
+		method == reqMCPElicitation && liveElicitation(params)) {
+		s.liveAsk(id, method, params)
+		return
+	}
 	switch method {
 	case reqCommandApproval:
 		var p commandApprovalParams
@@ -818,6 +840,12 @@ func (s *session) approvalRequested(id json.RawMessage, method string, profile j
 // answerApproval writes the vendor-shaped answer for one approval method.
 func (s *session) answerApproval(id json.RawMessage, method string, profile json.RawMessage, allow bool) {
 	switch method {
+	case reqMCPElicitation: // an MCP tool call's approval (live.go)
+		if allow {
+			_ = s.conn.reply(id, map[string]any{"action": "accept", "content": map[string]any{}})
+			return
+		}
+		_ = s.conn.reply(id, map[string]any{"action": "decline"})
 	case reqPermissionsApproval:
 		// The response grants a profile; there is no "decline" in the shape.
 		// Allowing echoes the requested profile back — request and grant are
@@ -921,6 +949,9 @@ func (s *session) Respond(ctx context.Context, resp adapter.PermissionResponse) 
 		return fmt.Errorf("codex: no permission request %q is waiting", resp.ID)
 	}
 	s.answerApproval(p.id, p.method, p.profile, resp.Allow)
+	s.mu.Lock()
+	s.answeredAt = time.Now() // the idle guard starts over after the wait
+	s.mu.Unlock()
 	if !resp.Allow && resp.Reason != "" {
 		// The decision shapes carry no reason field, so the only way the agent
 		// learns why is to be told. An agent that does not know why retries the

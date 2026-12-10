@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -56,16 +57,32 @@ func laterTurn(t *testing.T, id, words, status string, inputTotal int) []opStep 
 	return steps
 }
 
+// livePong is the pong recording as a build sees it: the thread took the
+// approval policy a build asks for.
+func livePong(t *testing.T) []opStep {
+	t.Helper()
+	script := loadScript(t, "testdata/pong.jsonl")
+	for i, op := range script {
+		if op.kind == opReply && op.method == methodThreadStart {
+			var res map[string]any
+			_ = json.Unmarshal(op.result, &res)
+			res["approvalPolicy"] = string(approvalUntrusted)
+			script[i].result, _ = json.Marshal(res)
+		}
+	}
+	return script
+}
+
 // resumePrefix is the pong recording's handshake with its thread/start
 // answered as a thread/resume on model.
 func resumePrefix(t *testing.T, model string) []opStep {
 	t.Helper()
-	for i, op := range loadScript(t, "testdata/pong.jsonl") {
+	for i, op := range livePong(t) {
 		if op.kind == opReply && op.method == methodThreadStart {
 			var res map[string]any
 			_ = json.Unmarshal(op.result, &res)
-			res["model"] = model
-			out := append([]opStep{}, loadScript(t, "testdata/pong.jsonl")[:i]...)
+			res["model"], res["approvalPolicy"] = model, string(approvalUntrusted)
+			out := append([]opStep{}, livePong(t)[:i]...)
 			return append(out, replyStep(t, methodThreadResume, res))
 		}
 	}
@@ -142,7 +159,7 @@ func (p *peer) clientCalls(method string) []wireMessage {
 }
 
 func TestLiveTwoTurnsOnOneThread(t *testing.T) {
-	script := append(loadScript(t, "testdata/pong.jsonl"), laterTurn(t, "turn-2", "second", turnCompleted, 30000)...)
+	script := append(livePong(t), laterTurn(t, "turn-2", "second", turnCompleted, 30000)...)
 	a, ref := scriptedAdapter(t, script)
 	if !a.LiveSessions() {
 		t.Fatal("codex does not serve live sessions")
@@ -194,7 +211,7 @@ func TestLiveTwoTurnsOnOneThread(t *testing.T) {
 }
 
 func TestLiveStopTurnKeepsTheSession(t *testing.T) {
-	script := loadScript(t, "testdata/pong.jsonl")
+	script := livePong(t)
 	script = append(script, laterTurn(t, "turn-2", "partial", turnInterrupt, 30000)...)
 	script = append(script, laterTurn(t, "turn-3", "third", turnCompleted, 40000)...)
 	a, ref := scriptedAdapter(t, script)
@@ -267,8 +284,8 @@ func TestLiveResumeComesBackIdleOnTheNewModel(t *testing.T) {
 	var resume threadResumeParams
 	m, _ := ref.clientCall(t, methodThreadResume)
 	_ = json.Unmarshal(m.Params, &resume)
-	if resume.ThreadID != pongThread || resume.Model != "gpt-6-luna" || resume.Sandbox != sandboxFullAccess || resume.ApprovalPolicy != approvalNever {
-		t.Errorf("thread/resume = %+v, want %s on gpt-6-luna, full access, never", resume, pongThread)
+	if resume.ThreadID != pongThread || resume.Model != "gpt-6-luna" || resume.Sandbox != sandboxFullAccess || resume.ApprovalPolicy != approvalUntrusted {
+		t.Errorf("thread/resume = %+v, want %s on gpt-6-luna, full access, untrusted", resume, pongThread)
 	}
 
 	if err := sess.Send(context.Background(), "go on"); err != nil {
@@ -316,7 +333,7 @@ func TestLiveResumeOfALostThreadIsSessionNotFound(t *testing.T) {
 // (runner.interrupt), so Interrupt between turns must not wait to hand over
 // the terminal event.
 func TestLiveInterruptBetweenTurnsReturnsBeforeItsEventIsRead(t *testing.T) {
-	a, _ := scriptedAdapter(t, loadScript(t, "testdata/pong.jsonl"))
+	a, _ := scriptedAdapter(t, livePong(t))
 	sess, err := a.Start(context.Background(), liveSpec())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -383,7 +400,7 @@ func TestLiveUsageLimitTurnEnd(t *testing.T) {
 				"error": map[string]any{"message": "You've hit your usage limit.", "codexErrorInfo": info}}}),
 		}
 	}
-	script := loadScript(t, "testdata/pong.jsonl")
+	script := livePong(t)
 	script = append(script, failed("turn-2", "rateLimitExceeded")...)
 	script = append(script, notifyStep(t, notifyRateLimits, map[string]any{"rateLimits": map[string]any{
 		"primary": map[string]any{"usedPercent": 100, "resetsAt": reset.Unix(), "windowDurationMins": 300}}}))
@@ -407,4 +424,154 @@ func TestLiveUsageLimitTurnEnd(t *testing.T) {
 		t.Errorf("usageLimitExceeded turn end = %+v, want the window's reset %s", ev.TurnEnd, reset)
 	}
 	_ = sess.Interrupt(context.Background())
+}
+
+// ------------------------------------------------------------------ asks ---
+
+func requestStep(t *testing.T, id int, method string, params any) opStep {
+	t.Helper()
+	b, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opStep{kind: opRequest, method: method, params: b, wireID: json.RawMessage(fmt.Sprint(id))}
+}
+
+// askTurn is a second turn whose requests Codex sends one at a time, each
+// waiting for its answer, then the turn's end.
+func askTurn(t *testing.T, requests ...opStep) []opStep {
+	t.Helper()
+	steps := []opStep{replyStep(t, methodTurnStart, map[string]any{"turn": turnObj("turn-a", "inProgress")})}
+	steps = append(steps, requests...)
+	return append(steps, notifyStep(t, notifyTurnCompleted, map[string]any{"threadId": pongThread, "turn": turnObj("turn-a", turnCompleted)}))
+}
+
+func command(t *testing.T, id int, wt, line string) opStep {
+	return requestStep(t, id, reqCommandApproval, map[string]any{"threadId": pongThread, "turnId": "turn-a",
+		"itemId": fmt.Sprint("call_", id), "startedAtMs": 0, "command": line, "cwd": wt})
+}
+
+func elicitation(t *testing.T, id int, server, tool string) opStep {
+	return requestStep(t, id, reqMCPElicitation, map[string]any{"threadId": pongThread, "turnId": "turn-a",
+		"serverName": server, "mode": "form", "message": "Allow the " + server + " MCP server to run tool \"" + tool + "\"?",
+		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": tool, "tool_params": map[string]any{}}})
+}
+
+// askSession runs the pong turn, then sends a message whose turn carries the
+// given requests, answering each ask with answer; it returns the asks and
+// the answers Codex got, in order.
+func askSession(t *testing.T, wt string, tracked []string, answer func(adapter.PermissionRequest) bool, requests ...opStep) ([]adapter.PermissionRequest, []wireMessage) {
+	t.Helper()
+	a, ref := scriptedAdapter(t, append(livePong(t), askTurn(t, requests...)...))
+	spec := liveSpec()
+	spec.WorktreeDir, spec.BaseTracked = wt, tracked
+	sess, err := a.Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Interrupt(context.Background())
+	// Read and answer on one goroutine, as the build loop does.
+	events := sess.Events()
+	until(t, events, adapter.EventTurnEnd)
+	if err := sess.Send(context.Background(), "go"); err != nil {
+		t.Fatal(err)
+	}
+	var asks []adapter.PermissionRequest
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok || ev.Kind.Terminal() {
+				t.Fatalf("the session ended: %s", ev.Text)
+			}
+			if ev.Kind == adapter.EventPermissionRequest && !ev.Permission.Withdrawn {
+				asks = append(asks, *ev.Permission)
+				if err := sess.Respond(context.Background(), adapter.PermissionResponse{ID: ev.Permission.ID, Allow: answer(*ev.Permission)}); err != nil {
+					t.Fatalf("Respond: %v", err)
+				}
+			}
+			if ev.Kind == adapter.EventTurnEnd {
+				return asks, ref.approvalAnswers(t)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the turn hung")
+		}
+	}
+}
+
+func decisionOf(t *testing.T, m wireMessage) string {
+	t.Helper()
+	if m.Error != nil {
+		return "error"
+	}
+	var r struct {
+		Decision string `json:"decision"`
+		Action   string `json:"action"`
+	}
+	_ = json.Unmarshal(m.Result, &r)
+	return r.Decision + r.Action
+}
+
+func TestLiveFreeCommandIsApprovedWithoutAsking(t *testing.T) {
+	wt := t.TempDir()
+	asks, answers := askSession(t, wt, nil, func(adapter.PermissionRequest) bool { return false },
+		command(t, 1, wt, "/bin/zsh -lc 'ls -la'"),
+		command(t, 2, wt, `/bin/zsh -lc "printf '%s' hi > new.txt"`))
+	if len(asks) != 0 {
+		t.Errorf("a command the ask policy frees asked: %+v", asks)
+	}
+	if len(answers) != 2 || decisionOf(t, answers[0]) != "accept" || decisionOf(t, answers[1]) != "accept" {
+		t.Errorf("answers = %v, want two accepts", answers)
+	}
+}
+
+func TestLiveAskAnswersReachCodex(t *testing.T) {
+	wt := t.TempDir()
+	asks, answers := askSession(t, wt, []string{"keep.txt"},
+		func(p adapter.PermissionRequest) bool { return p.Kind == "delete" },
+		command(t, 1, wt, "/bin/zsh -lc 'rm keep.txt'"),
+		command(t, 2, wt, "/bin/zsh -lc 'git push origin main'"))
+	if len(asks) != 2 || asks[0].Kind != "delete" || asks[1].Kind != "push" {
+		t.Fatalf("asks = %+v, want a delete then a push", asks)
+	}
+	if asks[0].Sandboxed || asks[0].Tool != "shell" || asks[0].Summary == "" {
+		t.Errorf("ask = %+v", asks[0])
+	}
+	if len(answers) != 2 || decisionOf(t, answers[0]) != "accept" || decisionOf(t, answers[1]) != "decline" {
+		t.Errorf("answers = %v, want accept then decline", answers)
+	}
+}
+
+// Under approvalPolicy untrusted, codex-cli 0.175.0 asks to run an MCP tool
+// with an elicitation. A build's own Elk tools run free; another tool asks;
+// any other elicitation is declined. None is left unanswered.
+func TestLiveMCPToolCallsAreAnswered(t *testing.T) {
+	wt := t.TempDir()
+	asks, answers := askSession(t, wt, nil, func(adapter.PermissionRequest) bool { return true },
+		elicitation(t, 1, "elk", "finish_build_task"),
+		elicitation(t, 2, "probe", "mark"),
+		requestStep(t, 3, reqMCPElicitation, map[string]any{"threadId": pongThread, "serverName": "probe", "mode": "form",
+			"message": "Your name?", "requestedSchema": map[string]any{"type": "object"}}))
+	if len(asks) != 1 || asks[0].Tool != "mcp__probe__mark" || asks[0].Kind != "unknown" {
+		t.Errorf("asks = %+v, want one for probe's mark", asks)
+	}
+	if len(answers) != 3 || decisionOf(t, answers[0]) != "accept" || decisionOf(t, answers[1]) != "accept" || decisionOf(t, answers[2]) != "error" {
+		t.Errorf("answers = %v, want accept, accept, declined", answers)
+	}
+}
+
+func TestShellScriptReadsCodexsWrappedCommand(t *testing.T) {
+	for line, want := range map[string]string{
+		"/bin/zsh -lc 'rm keep.txt'":              "rm keep.txt",
+		`/bin/zsh -lc "printf '%s' hi > new.txt"`: "printf '%s' hi > new.txt",
+		`/bin/bash -lc 'echo '\''x'\'''`:          "echo 'x'",
+		"rm keep.txt":                             "rm keep.txt",
+		"/bin/zsh -lc 'a' 'b'":                    "/bin/zsh -lc 'a' 'b'",
+		`/bin/zsh -lc "echo $HOME"`:               `/bin/zsh -lc "echo $HOME"`,
+		"/bin/zsh -lc $(curl x)":                  "/bin/zsh -lc $(curl x)",
+	} {
+		if got := shellScript(line); got != want {
+			t.Errorf("shellScript(%q) = %q, want %q", line, got, want)
+		}
+	}
 }

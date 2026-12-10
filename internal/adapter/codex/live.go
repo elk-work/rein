@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/elk-work/rein/internal/adapter"
+	"github.com/elk-work/rein/internal/adapter/askpolicy"
 )
 
 // A live session (RunSpec.Live, an Elk V2 build) keeps `codex app-server`
@@ -18,11 +22,12 @@ import (
 
 // LiveSessions implements [adapter.LiveCapable].
 //
-// A live Codex build runs as a one-turn run in `full` does: Codex's
-// danger-full-access sandbox and approvalPolicy `never`, so it never asks,
-// not before an install, a push or a delete. On autonomy auto on a Mac it
-// runs inside Rein's write sandbox, and does not start when that fails
-// (spawnProcess). On autonomy ask, or off a Mac, nothing contains it.
+// A live Codex build runs with danger-full-access and approvalPolicy
+// `untrusted`: Codex raises every command and patch it does not trust as an
+// approval, and liveAsk answers it through the live ask policy, as OpenCode's
+// build does. On autonomy auto on a Mac it also runs inside Rein's write
+// sandbox, and does not start when that fails (spawnProcess); a thread that
+// would not take the approval policy does not start either (handshake).
 func (a *Adapter) LiveSessions() bool { return true }
 
 // startTurn starts a turn on the session's thread with the spec's model and
@@ -183,12 +188,21 @@ func (s *session) endLiveTurn(t turn) {
 		te.Text = orString(s.finalText, orString(s.lastText, summaryFromTurn(t)))
 	}
 	// Nothing from this turn carries into the next: an unanswered question
-	// would take the next message as its answer.
+	// would take the next message as its answer, and an open ask is
+	// withdrawn, so the build closes it.
+	var withdrawn []string
+	for id := range s.pending {
+		withdrawn = append(withdrawn, id)
+	}
 	s.inTurn, s.stopping, s.turnID = false, false, ""
 	s.finalText, s.lastText = "", ""
-	s.questions, s.pending = nil, map[string]pendingApproval{}
+	s.questions, s.pending, s.changes = nil, map[string]pendingApproval{}, nil
 	interrupted := s.interrupted
 	s.mu.Unlock()
+	for _, id := range withdrawn {
+		s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: "the agent withdrew its ask",
+			Permission: &adapter.PermissionRequest{ID: id, Withdrawn: true}})
+	}
 
 	if interrupted {
 		s.finish(adapter.StatusInterrupted, te.Text, nil)
@@ -210,9 +224,10 @@ func (s *session) watchIdle(idle time.Duration) {
 		}
 		s.mu.Lock()
 		busy := s.inTurn && len(s.pending) == 0 && len(s.questions) == 0
+		answered := time.Since(s.answeredAt) > idle
 		s.mu.Unlock()
 		s.emitMu.Lock()
-		quiet := time.Since(s.lastEmit) > idle
+		quiet := time.Since(s.lastEmit) > idle && answered
 		s.emitMu.Unlock()
 		if busy && quiet {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -222,4 +237,213 @@ func (s *session) watchIdle(idle time.Duration) {
 			return
 		}
 	}
+}
+
+// liveAsk answers one approval in a live session through the live ask policy
+// (internal/adapter/askpolicy), as OpenCode's build does: what the policy
+// frees is approved at once, and everything else is an ask the build loop
+// shows and answers through Respond.
+func (s *session) liveAsk(id json.RawMessage, method string, params json.RawMessage) {
+	wt, tracked := s.spec.WorktreeDir, s.spec.BaseTracked
+	var kind, sends, tool, summary string
+	var unattended, leaves bool
+	var profile json.RawMessage
+	input := params
+	switch method {
+	case reqCommandApproval:
+		var p commandApprovalParams
+		_ = json.Unmarshal(params, &p)
+		tool, summary, input = "shell", p.Command, jsonObject("command", p.Command, "cwd", p.Cwd)
+		kind, leaves = askpolicy.Unknown, true // a command Codex does not show might do anything
+		if cmd := shellScript(p.Command); cmd != "" {
+			kind = askpolicy.ShellAsk(wt, tracked, p.Cwd, cmd)
+			unattended = askpolicy.ShellUnattended(wt, p.Cwd, cmd)
+			leaves = askpolicy.ShellLeaves(wt, p.Cwd, cmd)
+			sends = askpolicy.SendsAs(leaves, cmd)
+		}
+	case reqMCPElicitation:
+		// Only an MCP tool call's approval reaches here (liveElicitation):
+		// a build's own Elk tools run free, any other tool asks.
+		var p mcpApproval
+		_ = json.Unmarshal(params, &p)
+		tool = "mcp__" + p.ServerName + "__" + p.Meta.ToolName
+		summary, input, leaves = orString(p.Message, "run "+tool), p.Meta.ToolParams, true
+		if _, ask, _ := askpolicy.New(wt, nil).Classify(tool, input); ask {
+			kind = askpolicy.Unknown
+		}
+	case reqFileChangeApproval:
+		var p fileChangeApprovalParams
+		_ = json.Unmarshal(params, &p)
+		tool = "apply_patch"
+		kind, summary = s.changeAsk(p)
+	default: // item/permissions/requestApproval: a wider sandbox
+		var p permissionsApprovalParams
+		_ = json.Unmarshal(params, &p)
+		tool, kind, profile = "permissions", askpolicy.Outside, p.Permissions
+		summary = approvalSummary("widen what Codex may do", p.Reason)
+	}
+	if kind == "" {
+		s.answerApproval(id, method, profile, true)
+		return
+	}
+	if s.proc.sandboxed {
+		// The sandbox holds every write to the build's folder: on auto,
+		// only what sends work or data off this Mac reaches the person.
+		unattended = !leaves && (method == reqCommandApproval || kind != askpolicy.Push && kind != askpolicy.Upload)
+	}
+	req := adapter.PermissionRequest{ID: string(id), Tool: tool, Kind: kind, Summary: summary, Input: input,
+		Unattended: unattended, Sandboxed: s.proc.sandboxed, Sends: sends}
+	s.mu.Lock()
+	s.pending[req.ID] = pendingApproval{id: id, method: method, profile: profile}
+	s.mu.Unlock()
+	s.emit(adapter.Event{Kind: adapter.EventPermissionRequest, Text: summary, Permission: &req, Raw: params})
+}
+
+// mcpApproval is an `mcpServer/elicitation/request` Codex sends to approve
+// an MCP tool call, as codex-cli 0.175.0 sends it under approvalPolicy
+// untrusted: `_meta.codex_approval_kind` is "mcp_tool_call".
+type mcpApproval struct {
+	ServerName string `json:"serverName"`
+	Message    string `json:"message"`
+	Meta       struct {
+		Kind       string          `json:"codex_approval_kind"`
+		ToolName   string          `json:"tool_name"`
+		ToolParams json.RawMessage `json:"tool_params"`
+	} `json:"_meta"`
+}
+
+// liveElicitation reports whether an elicitation is an MCP tool call's
+// approval, which a live session answers as an ask. Any other is declined.
+func liveElicitation(params json.RawMessage) bool {
+	var p mcpApproval
+	return json.Unmarshal(params, &p) == nil && p.Meta.Kind == "mcp_tool_call" && p.Meta.ToolName != ""
+}
+
+// wrappedShell is the line codex-cli 0.175.0 shows for every command: the
+// user's shell running one script, `/bin/zsh -lc '<script>'`.
+var wrappedShell = regexp.MustCompile(`^(?:/bin/|/usr/bin/)?(?:zsh|bash|sh) -l?c (.+)$`)
+
+// shellScript is the script inside a wrapped command, so the ask policy reads
+// what runs rather than a nested shell, which it always asks about. A line
+// that is not one quoted script is given back as it is, and asks.
+func shellScript(cmd string) string {
+	m := wrappedShell.FindStringSubmatch(cmd)
+	if m == nil {
+		return cmd
+	}
+	if s, ok := oneWord(m[1]); ok {
+		return s
+	}
+	return cmd
+}
+
+// oneWord unquotes w when it is exactly one shell word with no expansion.
+func oneWord(w string) (string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(w); {
+		switch c := w[i]; c {
+		case '\'':
+			j := strings.IndexByte(w[i+1:], '\'')
+			if j < 0 {
+				return "", false
+			}
+			b.WriteString(w[i+1 : i+1+j])
+			i += j + 2
+		case '"':
+			for i++; ; i++ {
+				if i >= len(w) {
+					return "", false
+				}
+				if w[i] == '"' {
+					i++
+					break
+				}
+				if w[i] == '\\' && i+1 < len(w) && strings.IndexByte("$`\"\\\n", w[i+1]) >= 0 {
+					i++
+				} else if w[i] == '$' || w[i] == '`' {
+					return "", false
+				}
+				b.WriteByte(w[i])
+			}
+		case '\\':
+			if i+1 >= len(w) {
+				return "", false
+			}
+			b.WriteByte(w[i+1])
+			i += 2
+		default:
+			if strings.IndexByte(" \t\n;&|<>()$`*?[~#", c) >= 0 {
+				return "", false
+			}
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), b.Len() > 0
+}
+
+// changeAsk is the ask policy for a patch, read off the changes its
+// item/started announced: a write outside the worktree (or into its .git)
+// is outside, removing or moving a file tracked at the base commit is a
+// delete, and a patch whose changes were not seen is unknown.
+func (s *session) changeAsk(p fileChangeApprovalParams) (kind, summary string) {
+	if p.GrantRoot != "" {
+		return askpolicy.Outside, approvalSummary("write files under "+p.GrantRoot, p.Reason)
+	}
+	s.mu.Lock()
+	raw := s.changes[p.ItemID]
+	s.mu.Unlock()
+	var changes []struct {
+		Path string `json:"path"`
+		Kind struct {
+			Type     string `json:"type"`
+			MovePath string `json:"move_path"`
+		} `json:"kind"`
+	}
+	if json.Unmarshal(raw, &changes) != nil || len(changes) == 0 {
+		return askpolicy.Unknown, approvalSummary("change files", p.Reason)
+	}
+	pol := askpolicy.New(s.spec.WorktreeDir, askpolicy.TrackedAt(s.spec.BaseTracked))
+	atBase := askpolicy.TrackedAt(s.spec.BaseTracked)
+	var paths []string
+	for _, c := range changes {
+		paths = append(paths, c.Path)
+		for _, f := range []string{c.Path, c.Kind.MovePath} {
+			if f == "" {
+				continue
+			}
+			in, _ := json.Marshal(map[string]string{"file_path": f})
+			if k, ask, _ := pol.Classify("Write", in); ask {
+				kind = k
+			}
+		}
+		gone := c.Kind.Type == "delete" || c.Kind.Type == "update" && c.Kind.MovePath != ""
+		if rel, ok := s.relPath(c.Path); gone && kind == "" && (!ok || atBase(rel)) {
+			kind = askpolicy.Delete
+		}
+	}
+	return kind, "change " + strings.Join(paths, ", ")
+}
+
+// relPath is f relative to the worktree, slash-separated, through symlinks.
+func (s *session) relPath(f string) (string, bool) {
+	wt := s.spec.WorktreeDir
+	if !filepath.IsAbs(f) {
+		f = filepath.Join(wt, f)
+	}
+	for _, root := range []string{wt, evalOr(wt)} {
+		for _, p := range []string{f, filepath.Join(evalOr(filepath.Dir(f)), filepath.Base(f))} {
+			if rel, err := filepath.Rel(root, p); err == nil && !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(rel), true
+			}
+		}
+	}
+	return "", false
+}
+
+func evalOr(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return p
 }
