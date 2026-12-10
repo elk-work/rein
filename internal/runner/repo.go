@@ -69,13 +69,19 @@ const (
 )
 
 // QueueHasNoCode reports a queue that can reach no repository at all: no
-// queue repo, no default, and no repository declared for it. A run that names
-// no repository on such a queue is not ambiguous — there is nothing to choose
-// between — so it runs in an empty folder rather than ending stuck
-// (ark:rein#103: Elk's setup test task names none, and a business user's first
-// worker often has no code).
+// queue repo, no default that applies to it, and no repository declared for
+// it. A run that names no repository on such a queue is not ambiguous — there
+// is nothing to choose between — so it runs in an empty folder rather than
+// ending stuck (ark:rein#103: Elk's setup test task names none, and a
+// business user's first worker often has no code).
+//
+// default_repo does not apply once the config is scoped
+// (RepositoryScopeRequired). A queue in a second workspace that declares no
+// repository still has no code when the machine keeps a default_repo for
+// another workspace (ark:rein#226). Counting that default as code sent the
+// setup test stuck, because ResolveRepo will not use it.
 func QueueHasNoCode(cfg config.Config, q config.Queue) bool {
-	return q.Repo == "" && cfg.DefaultRepo == "" && len(cfg.RepositoriesFor(q)) == 0
+	return q.Repo == "" && (cfg.DefaultRepo == "" || cfg.RepositoryScopeRequired(q)) && len(cfg.RepositoriesFor(q)) == 0
 }
 
 // RepoResolution is where a run will be cut from.
