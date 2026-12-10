@@ -492,16 +492,20 @@ it), one that does not answer within 15 seconds, or one whose report uses a
 newer schema than the running version reads is restarted into unchecked, and
 the log says so.
 
-A change to `config.toml` takes the same road (`ark:rein#66`). The same 60-second
-check hashes the file; when the content changes the daemon stops claiming, lets
-active runs finish, and exits 75 so the service manager relaunches into the new
-file, so enrolling a queue does not interrupt a live run. The refusal applies
-here too: if this build cannot load the changed file, or the change would drop a
-queue, take a repository from one, or leave one with no default where it has
-one now, the daemon keeps serving on the config it started with, logs
-`config: NOT restarting into the changed config.toml` with each queue affected,
-and checks again when the file changes again. An identical rewrite, or a file
-that cannot be read, restarts nothing.
+A change to `config.toml` is applied to the queues it actually changes
+(`ark:rein#233`). The same 60-second check hashes the file. A comment-only
+rewrite changes nothing. A queue whose settings changed stops claiming at
+once, finishes the run it already holds on the old settings, and then takes
+the new ones. Every other workspace keeps claiming. The process does not
+exit. Enrolling or naming a queue therefore does not interrupt a live run
+on another workspace. A binary upgrade still drains the whole process and
+exits 75. The refusal applies here too: if this build cannot load the
+changed file, or the change would drop every queue, take a repository from
+one in a way that strands it, or rename a workspace out from under its
+queues, the daemon keeps serving on the config it started with, logs
+`config: NOT applying the changed config.toml` with each queue affected,
+and checks again when the file changes again. An identical rewrite, or a
+file that cannot be read, changes nothing.
 
 To opt out, set `self_restart = false` at the top level of `config.toml` and
 restart once to load that setting. Upgrades then require a manual

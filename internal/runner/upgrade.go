@@ -151,10 +151,13 @@ func (r *Runner) baselineConfig() {
 	r.upgradeMu.Unlock()
 }
 
-// checkConfigChange drains and exits 75 when config.toml changed, the same
-// way an installed upgrade does (ark:rein#66): no new claims, in-flight runs
-// finish, the service manager relaunches into the new file. Enrolling a queue
-// therefore no longer costs whatever is running.
+// checkConfigChange applies a loadable config.toml edit to the queues it
+// touches (ark:rein#233). Those queues stop claiming at once and take the
+// new settings when their own run finishes. Every other workspace keeps
+// claiming. A binary upgrade still drains the whole process (drainFor).
+//
+// Enrolling a queue therefore no longer costs whatever is running, and
+// neither does naming one.
 //
 // The upgrade's config-check refusal applies too. A file this build cannot
 // load, or one that would drop every queue, take a repository from a queue or
@@ -182,14 +185,15 @@ func (r *Runner) checkConfigChange() {
 	next := CheckConfigFile(r.opts.ConfigPath, r.opts.Version)
 	if next.Error != "" {
 		r.logf("config: cannot load the changed config.toml: %s", next.Error)
+		return
 	}
 	if stranded := StrandedBy(withoutRemoved(cur, next), next); len(stranded) > 0 {
-		r.logf("config: NOT restarting into the changed config.toml; staying on the one loaded at start. Under it: %s. "+
-			"Fix config.toml (`rein config check` shows how it is read) and this runner restarts on its next check.",
+		r.logf("config: NOT applying the changed config.toml; staying on the one loaded at start. Under it: %s. "+
+			"Fix config.toml (`rein config check` shows how it is read) and this runner tries again on its next check.",
 			strings.Join(stranded, "; "))
 		return
 	}
-	r.drainFor("config: config.toml changed")
+	r.applyConfigEdit()
 }
 
 // withoutRemoved drops from cur the queues a loadable next no longer lists in

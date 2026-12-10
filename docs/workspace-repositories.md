@@ -104,10 +104,9 @@ removing one that another queue in the same workspace still lists, since lists
 in a workspace combine and the queue would still reach it.
 
 A running service picks up an added repository between tasks, and its next
-heartbeat declares it to Elk. A removed one is not picked up: the service
-refuses to restart into a config that takes a repository from a queue (see
-`checkConfigChange`), so it keeps the old list until `rein service stop` and
-`rein service start`. A queue's last repository cannot be removed.
+heartbeat declares it to Elk. A removed one is dropped once that queue's
+current run finishes; other workspaces keep running. The service does not
+restart itself for the edit. A queue's last repository cannot be removed.
 
 A repository chosen for a worker in the Elk app arrives on the heartbeat reply
 (`settings.repos`, owner/name) and Rein adds it the same way: a `[repos]` entry

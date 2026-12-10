@@ -31,6 +31,9 @@ const (
 	ToolListExecutors          = "list_executors"
 	ToolListWorkspaces         = "list_workspaces"
 	ToolListActions            = "list_actions"
+	// ToolRenameQueue moves one queue's address. The display name stays.
+	// The queue's own token may call it; it can rename only that queue.
+	ToolRenameQueue = "rename_queue"
 )
 
 // QueueNameMaxRunes is Elk's cap on a queue name, counted in Unicode scalars
@@ -1754,13 +1757,78 @@ func isNull(v json.RawMessage) bool {
 // Elk's answer cannot drift apart in the one place a human goes to compare
 // them.
 func (c *Client) ListExecutors(ctx context.Context, workspace string) (string, error) {
-	args := map[string]any{}
-	putIf(args, "workspace", workspace)
-	res, err := c.call(ctx, ToolListExecutors, args)
+	res, err := c.listExecutors(ctx, workspace)
 	if err != nil {
 		return "", err
 	}
-	return res.Text, res.Err()
+	if err := res.Err(); err != nil {
+		return "", err
+	}
+	return res.Text, nil
+}
+
+// ExecutorListing is one queue as Elk lists it: the address it claims by,
+// and the name a person sees. Display is empty when Elk did not send one.
+type ExecutorListing struct {
+	Queue   string
+	Display string
+}
+
+// ExecutorListings reads list_executors' structured content, which carries
+// both names. The text Elk formats uses only the address, so a status line
+// that wants the display name has to read this. A deployment that sends no
+// structured content yields a nil list and no error: status still prints
+// the address.
+func (c *Client) ExecutorListings(ctx context.Context, workspace string) ([]ExecutorListing, error) {
+	res, err := c.listExecutors(ctx, workspace)
+	if err != nil {
+		return nil, err
+	}
+	if err := res.Err(); err != nil {
+		return nil, err
+	}
+	if len(res.Structured) == 0 {
+		return nil, nil
+	}
+	var body struct {
+		Executors []struct {
+			QueueName   string `json:"queue_name"`
+			DisplayName string `json:"display_name"`
+		} `json:"executors"`
+	}
+	if err := json.Unmarshal(res.Structured, &body); err != nil {
+		return nil, fmt.Errorf("elk: list_executors: %w", err)
+	}
+	out := make([]ExecutorListing, 0, len(body.Executors))
+	for _, e := range body.Executors {
+		if e.QueueName == "" {
+			continue
+		}
+		out = append(out, ExecutorListing{Queue: e.QueueName, Display: strings.TrimSpace(e.DisplayName)})
+	}
+	return out, nil
+}
+
+func (c *Client) listExecutors(ctx context.Context, workspace string) (*ToolResult, error) {
+	args := map[string]any{}
+	putIf(args, "workspace", workspace)
+	return c.call(ctx, ToolListExecutors, args)
+}
+
+// RenameQueue asks Elk to move the address of the queue this token serves.
+// The name a person sees does not change. A refusal is an error and the
+// caller must not rewrite this machine's config: Elk is the address of record.
+func (c *Client) RenameQueue(ctx context.Context, workspace, from, to string) error {
+	if strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
+		return errors.New("elk: rename_queue needs the current address and the new one")
+	}
+	args := map[string]any{"queue": from, "name": to}
+	putIf(args, "workspace", workspace)
+	res, err := c.call(ctx, ToolRenameQueue, args)
+	if err != nil {
+		return err
+	}
+	return res.Err()
 }
 
 // notLiveActionMarker is how `list_actions` reports an action that is no

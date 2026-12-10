@@ -131,14 +131,13 @@ func newReposRemoveCommand() *cobra.Command {
 
 // changeRepos applies edit to the chosen queue and saves config.toml, every
 // other queue kept on what it serves, as an enrolment does (planEnrolment).
-// What a running service does with each change. An added repository is picked
-// up between tasks. A removed one is not: the service will not restart into a
-// config that takes a repository from a queue (checkConfigChange), so it
-// keeps the old list until it is restarted.
+// What a running service does with each change. It applies the edit to this
+// queue between tasks, once any run that queue already holds has finished.
+// A removal that would strand a queue is refused before the file is written.
+// Other workspaces are not drained.
 const (
 	addNote     = "A running Rein service picks this up between tasks and tells Elk."
-	removalNote = "A running Rein service keeps the old list until it restarts: rein service stop, then rein service start\n" +
-		"(stop interrupts a run in flight; its claim lapses and Elk hands it on)."
+	removalNote = "A running Rein service drops it once this queue's current run finishes. Other workspaces keep running."
 )
 
 func changeRepos(cmd *cobra.Command, edit func(config.Config, config.Queue) (config.Config, config.Queue, error), note string) error {
