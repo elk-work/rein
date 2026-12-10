@@ -2078,3 +2078,37 @@ func TestGoalDuringUpgradeWaitIsStopped(t *testing.T) {
 		t.Errorf("goals set = %d", n)
 	}
 }
+
+// Elk 0979: a build that moved to the builder's other agent on this Mac ends
+// its old run cancelled with build.moved set; the folder stays for the next
+// run, which works in it. A plain cancel (a drop) still removes it.
+func TestAMovedBuildKeepsItsFolder(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	record := filepath.Join(h.state(), "builds", "run-1.json")
+	b.push(map[string]any{"status": "cancelled", "build": map[string]any{"moved": true}})
+	waitFor(t, "the record deleted", func() bool { _, err := os.Stat(record); return os.IsNotExist(err) })
+	h.wts.mu.Lock()
+	removed := len(h.wts.removed)
+	h.wts.mu.Unlock()
+	if removed != 0 {
+		t.Error("a moved build's folder was removed")
+	}
+}
+
+// Elk 0979: a Claude build takes the subscription model its builder picks
+// mid-build at the next turn: the session resumes with the new --model, with
+// no key and no plan model.
+func TestClaudeBuildTakesANewSubscriptionModel(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.push(map[string]any{"build": map[string]any{"do_model": "sonnet"}})
+	s := h.session(1)
+	if sp := s.Spec(); sp.ResumeID == "" || sp.Model != "sonnet" || sp.PlanModel != "" || len(sp.ProviderKeys) != 0 {
+		t.Errorf("resume %q model %q plan %q keys %v", sp.ResumeID, sp.Model, sp.PlanModel, sp.ProviderKeys)
+	}
+}

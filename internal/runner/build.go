@@ -458,6 +458,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// endStatus is the run's status once it is no longer running, "" when
 	// Elk did not say.
 	endStatus := ""
+	// moved: Elk said the build went on with another agent (0979).
+	moved := false
 	// steps is the latest set_build_steps pair not yet sent: it rides the
 	// next report, because Elk records a pair only with a line of the feed.
 	var steps atomic.Pointer[[2]int]
@@ -587,7 +589,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	}
 
 	choice := qr.runModelChoice()
-	if m := wo.Model; m != "" && config.ValidModel(m) {
+	// The claim's model, or after a restart the record's: a Claude build's
+	// subscription model ("sonnet") survives a Rein restart.
+	if m := model; m != "" && config.ValidModel(m) {
 		choice.Model = m
 	}
 	spec := adapter.RunSpec{
@@ -1194,6 +1198,18 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			qr.logf("build %s: not switching to unusable models (%q, plan %q)", runID, do, plan)
 			return
 		}
+		// A Claude build's model is its subscription's ("sonnet"): no key,
+		// no plan model; the session resumes with the new --model.
+		if qr.q.AgentKind != opencodeKind {
+			changed := do != rec.Model
+			rec.Model, rec.PlanModel = do, ""
+			spec.Model = do
+			qr.saveBuild(rec)
+			if changed {
+				restart("switching to " + do)
+			}
+			return
+		}
 		keys, missing := qr.storedProviderKeys(plan, do)
 		if missing != "" {
 			if *m != refusedModels { // said once; tried again at the next word from Elk
@@ -1432,6 +1448,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			if in.Status != "" && in.Status != "running" {
 				qr.logf("build %s: Elk says it is %s; ending the session", runID, in.Status)
 				over, endStatus = true, in.Status
+				moved = in.Build.Moved
 				break
 			}
 			// The open ask's release; one for an ask already closed here
@@ -1489,7 +1506,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					sandboxNow()
 				}
 			}
-			if b := in.Build; qr.q.AgentKind == opencodeKind && b.DoModel != "" {
+			if b := in.Build; b.DoModel != "" && !b.Moved {
 				if plan := orDefault(b.PlanModel, rec.PlanModel); b.DoModel != rec.Model || plan != rec.PlanModel {
 					wantModels = &[2]string{plan, b.DoModel}
 					if !turn {
@@ -1727,6 +1744,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	switch {
 	case endStatus != "cancelled" && endStatus != "done":
 		qr.logf("build %s: the run is %q, not dropped; keeping %s", runID, endStatus, rec.WorktreeDir)
+	case moved:
+		qr.logf("build %s: build %s moved to another agent; keeping %s for it", runID, rec.BuildID, rec.WorktreeDir)
 	case qr.buildHeldElsewhere(rec):
 		qr.logf("build %s: another run holds build %s; keeping %s", runID, rec.BuildID, rec.WorktreeDir)
 	default:
