@@ -273,14 +273,30 @@ real Codex before it ships to every Codex worker.
 | `thread/status/changed` `active` | `progress` | carries flags like `waitingOnApproval` |
 | `error` (`willRetry: false`) | `progress` | |
 | `error` (`willRetry: true`) | `progress` | Codex retries these itself; treating one as terminal ends sessions that were about to succeed |
-| `turn/completed` | `done` | terminal |
+| `turn/completed` | `done` | terminal — **only the session's own thread and turn**, see below |
 | process exit before the turn ends | `error` | terminal, quoting the app server's stderr |
 | anything else | `progress` with `Raw` | never a new kind |
+
+**Only the session's own thread ends it or speaks for it** (`ark:rein#236`).
+A Codex agent can start subagents — a reviewer, say — and each runs on a
+thread of its own whose notifications arrive on the same connection: its
+`turn/completed`, its `thread/status/changed` idle, its agent messages, its
+token totals. The session's own thread is the one `thread/start` or
+`thread/resume` returned, and its turn the one `turn/start` returned. Another
+thread's `turn/completed` and idle status are `progress`, and its agent
+messages are `progress` prefixed `subagent:`, so they never become `text` or
+the run's summary. Its tool calls are still `tool_use`: they are work done in
+the run's worktree. Before this, a reviewer finishing ended the run while the
+main agent was still waiting on it, with the reviewer's last message as the
+deliverable.
 
 **Usage is differenced, not forwarded.** The notification carries a running
 `total` for the thread and a `last` for the most recent model call; Rein's
 usage events are increments and a turn makes several model calls, so neither
-field can be passed through. The adapter subtracts the total it last reported.
+field can be passed through. The adapter subtracts the total it last reported
+**for that thread**: a subagent's thread counts from zero, and one total shared
+across threads turned every switch between them into a large negative
+increment. A subagent's tokens are the run's spend and are counted.
 `Result.Usage` is the accumulated total, and the model name comes from the
 `thread/start` response — the usage payload does not carry one.
 

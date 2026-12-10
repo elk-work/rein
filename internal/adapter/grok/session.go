@@ -123,8 +123,14 @@ func onUpdate(s *acp.Session, u updatePayload, raw json.RawMessage) bool {
 	switch u.SessionUpdate {
 	case updResponseCompleted:
 		// One model call finished. Flush what it said as text, and report its
-		// tokens as an increment.
-		s.Flush(raw)
+		// tokens as an increment. A subagent's call (Grok's spawn_subagent
+		// runs on a session of its own) flushes nothing: its words were never
+		// gathered into this session's message, and flushing here would cut
+		// the main agent's message in two (ark:rein#236). Its tokens are
+		// still the run's spend.
+		if s.OwnUpdate(raw) {
+			s.Flush(raw)
+		}
 		if u.Usage != nil {
 			// Grok's per-response input_tokens excludes the cached read,
 			// where the turn total includes it. Adding it back makes the
@@ -141,6 +147,10 @@ func onUpdate(s *acp.Session, u updatePayload, raw json.RawMessage) bool {
 		s.Emit(adapter.Event{Kind: adapter.EventProgress,
 			Text: "turn completed: " + orString(u.StopReason, "(no stop reason)"), Raw: raw})
 	case updLastTurnSummary:
+		if !s.OwnUpdate(raw) {
+			s.Emit(adapter.Event{Kind: adapter.EventProgress, Text: "subagent: " + u.Summary, Raw: raw})
+			break
+		}
 		s.SetSummary(u.Summary)
 		s.Emit(adapter.Event{Kind: adapter.EventProgress, Text: u.Summary, Raw: raw})
 	case updPendingInteract:

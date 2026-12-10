@@ -373,6 +373,17 @@ command is POSIX shell, so a Windows runner has only the text fallback.
 | anything else | `progress` with `Raw` | never a new kind |
 | the `session/prompt` reply | `done` / `error` | terminal |
 
+**A subagent's words are not the session's** (`ark:rein#236`). Grok's
+`spawn_subagent` runs a subagent on a session of its own, and its updates
+arrive on the same connection under that session's id. Its turn cannot end the
+run, which ends on the reply to the session's own `session/prompt`. But its
+`agent_message_chunk`s used to join the message the main agent was writing,
+and its `response_completed` flushed them as `text` and the summary. Now an
+update naming another session id adds nothing to the session's message, flushes
+nothing, and its `last_turn_summary` is `progress` prefixed `subagent:`. Its
+chunks still count as signs of life, and its `response_completed` usage still
+counts as the run's spend.
+
 ### Usage, and the normalisation that makes it add up
 
 Grok reports tokens in two shapes and they do not agree by accident.

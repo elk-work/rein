@@ -597,9 +597,11 @@ func (s *Session) onUpdate(u update, raw json.RawMessage) bool {
 	case "agent_message_chunk":
 		var c struct{ Text string }
 		_ = json.Unmarshal(u.Content, &c)
-		s.mu.Lock()
-		s.message.WriteString(c.Text)
-		s.mu.Unlock()
+		if s.OwnUpdate(raw) {
+			s.mu.Lock()
+			s.message.WriteString(c.Text)
+			s.mu.Unlock()
+		}
 		s.heartbeat(c.Text)
 	case "agent_thought_chunk":
 		var c struct{ Text string }
@@ -691,6 +693,23 @@ func (s *Session) SetModel(id string) {
 	s.mu.Lock()
 	s.model = id
 	s.mu.Unlock()
+}
+
+// OwnUpdate reports whether a session/update (its params, as received) is
+// about this session. An agent that runs subagents — Grok does — sends their
+// updates on the same connection under their own session ids, and their words
+// are not this session's: a subagent's message must not join the one this
+// session is writing, or become its summary (ark:rein#236). An update with no
+// session id, or one that arrives before this session has an id, is its own.
+func (s *Session) OwnUpdate(params json.RawMessage) bool {
+	var n struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(params, &n) != nil || n.SessionID == "" {
+		return true
+	}
+	id := s.ID()
+	return id == "" || n.SessionID == id
 }
 
 // SetSummary records the agent's own account of the turn, the turn's last
