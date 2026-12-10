@@ -840,6 +840,11 @@ func (qr *queueRunner) reap(wt *worktree.Worktree) {
 	// worktree still has to go.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if _, err := qr.salvage(wt); err != nil {
+		qr.log.Runner(runlog.KindReaped, "worktree %s NOT removed: salvage failed: %v", wt.Dir, err)
+		qr.log.Update(func(m *runlog.Meta) { m.ReapPending = true })
+		return
+	}
 	if qr.r.opts.Hosted {
 		if err := os.RemoveAll(wt.Dir); err != nil {
 			qr.logf("reaping hosted clone: %v", err)
@@ -2113,6 +2118,12 @@ func (qr *queueRunner) submitStuckCode(ctx context.Context, wo *elk.WorkOrder, t
 // deliverable saved; nothing persisted and there is nothing to wait for.
 func (qr *queueRunner) submit(ctx context.Context, wo *elk.WorkOrder, s elk.Submission,
 	pending *elk.Usage) (*elk.SubmitResult, error) {
+
+	if s.Status == elk.StatusStuck {
+		if note := qr.salvageReport(); note != "" {
+			s.Deliverable += "\n\n" + note
+		}
+	}
 
 	// Every deliverable leaves through here, so this is where a scoped run's
 	// values are taken out of whatever the agent wrote (secrets.go) — and out
