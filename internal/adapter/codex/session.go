@@ -52,15 +52,21 @@ type session struct {
 	turnID         string
 	model          string
 	transcriptPath string
-	reportedTotal  tokenUsageBreakdown
-	usage          adapter.Usage
-	finalText      string
-	lastText       string
-	pending        map[string]pendingApproval
-	questions      []*pendingQuestions
-	interrupted    bool
-	result         adapter.Result
-	err            error
+	// reportedTotal is each thread's running token total as last reported,
+	// keyed by thread id. Codex reports a total per thread, and a subagent's
+	// thread counts from zero, so one shared total turned every switch between
+	// threads into a large negative increment (ark:rein#236).
+	reportedTotal map[string]tokenUsageBreakdown
+	usage         adapter.Usage
+	// finalText and lastText are the session's own thread's words only: they
+	// become the run's summary, and a subagent's report is not the run's.
+	finalText   string
+	lastText    string
+	pending     map[string]pendingApproval
+	questions   []*pendingQuestions
+	interrupted bool
+	result      adapter.Result
+	err         error
 
 	// rateLimit is the subscription window as the last
 	// `account/rateLimits/updated` described it, for [session.Telemetry].
@@ -91,6 +97,8 @@ func newSession(a *Adapter, spec adapter.RunSpec, proc *process, sb sandboxMode,
 		events:   make(chan adapter.Event),
 		done:     make(chan struct{}),
 		pending:  map[string]pendingApproval{},
+
+		reportedTotal: map[string]tokenUsageBreakdown{},
 	}
 }
 
@@ -404,14 +412,57 @@ func (s *session) heartbeat(delta string) {
 
 // ------------------------------------------------------- handler plumbing ---
 
+// ownThread reports whether a notification naming threadID is about this
+// session's own thread — the one thread/start or thread/resume gave it.
+//
+// Codex runs a subagent (a reviewer the agent starts, say) on a thread of its
+// own, and that thread's notifications arrive on this same connection: its
+// items, its idle status, its token totals, and its own turn/completed. Before
+// ark:rein#236 every one of them was taken as the session's, so a reviewer
+// finishing ended the run with the reviewer's words as its summary while the
+// main agent was still waiting on it.
+//
+// An empty threadID is the session's own: every v2 notification names its
+// thread, and one that does not cannot be told apart. So is any thread before
+// the session has one — a subagent cannot start before the session's turn
+// does.
+func (s *session) ownThread(threadID string) bool {
+	if threadID == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.threadID == "" || threadID == s.threadID
+}
+
+// ownTurn reports whether a turn/completed is the session's own turn: its own
+// thread, and the turn turn/start returned. The turn id is checked only when
+// both are known, because turn/start's answer and the turn's completion travel
+// separately and a very short turn can complete before the answer is recorded.
+func (s *session) ownTurn(threadID, turnID string) bool {
+	if !s.ownThread(threadID) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return turnID == "" || s.turnID == "" || turnID == s.turnID
+}
+
 // onNotification implements [handler]. It runs on the read goroutine, so it
 // blocks the stream while an event is being delivered — which is the
 // back-pressure the contract asks for.
+//
+// Only the session's own thread and turn can end the session or supply its
+// summary. Other threads — subagents — are relayed as progress (ownThread).
 func (s *session) onNotification(method string, params json.RawMessage) {
 	switch method {
 	case notifyThreadStarted:
 		var n threadStartedNotification
-		if json.Unmarshal(params, &n) == nil {
+		if json.Unmarshal(params, &n) == nil && !s.ownThread(n.Thread.ID) {
+			s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "codex subagent thread started", Raw: params})
+			return
+		}
+		if n.Thread.Path != "" {
 			s.mu.Lock()
 			if s.transcriptPath == "" {
 				s.transcriptPath = n.Thread.Path
@@ -421,12 +472,28 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 		s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "codex thread started", Raw: params})
 
 	case notifyTurnStarted:
+		var n turnNotification
+		if json.Unmarshal(params, &n) == nil && !s.ownThread(n.ThreadID) {
+			s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "subagent turn started", Raw: params})
+			return
+		}
 		s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "turn started", Raw: params})
 
 	case notifyTurnCompleted:
 		var n turnNotification
 		if err := json.Unmarshal(params, &n); err != nil {
 			s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "turn/completed (undecodable)", Raw: params})
+			return
+		}
+		if !s.ownTurn(n.ThreadID, n.Turn.ID) {
+			// A subagent's turn ending is news for the log, not the end of the
+			// run: the main agent's turn is still open, usually waiting on it.
+			who := "subagent"
+			if s.ownThread(n.ThreadID) {
+				who = "another"
+			}
+			s.emit(adapter.Event{Kind: adapter.EventProgress,
+				Text: who + " turn " + orString(n.Turn.Status, "completed"), Raw: params})
 			return
 		}
 		s.finishTurn(n.Turn)
@@ -443,7 +510,7 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 		if json.Unmarshal(params, &n) != nil {
 			return
 		}
-		s.onItemCompleted(n.Item, params)
+		s.onItemCompleted(n.Item, s.ownThread(n.ThreadID), params)
 
 	case notifyAgentMsgDelta:
 		var n agentMessageDeltaNotification
@@ -454,12 +521,18 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 	case notifyThreadTokenUsage:
 		var n threadTokenUsageNotification
 		if json.Unmarshal(params, &n) == nil {
-			s.onUsage(n.TokenUsage, params)
+			s.onUsage(n.ThreadID, n.TokenUsage, params)
 		}
 
 	case notifyThreadStatus:
 		var n threadStatusChangedNotification
 		if json.Unmarshal(params, &n) != nil {
+			return
+		}
+		if !s.ownThread(n.ThreadID) {
+			// A subagent going idle says nothing about whether the agent this
+			// session drives is waiting.
+			s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "subagent thread " + n.Status.Type, Raw: params})
 			return
 		}
 		switch n.Status.Type {
@@ -537,10 +610,17 @@ func (s *session) onItemStarted(item threadItem, raw json.RawMessage) {
 	}
 }
 
-func (s *session) onItemCompleted(item threadItem, raw json.RawMessage) {
+// onItemCompleted maps one finished item. own is whether it is on the
+// session's own thread: a subagent's message is relayed as progress, and never
+// becomes the session's text or its summary.
+func (s *session) onItemCompleted(item threadItem, own bool, raw json.RawMessage) {
 	switch item.Type {
 	case itemAgentMessage:
 		if item.Text == "" {
+			return
+		}
+		if !own {
+			s.emit(adapter.Event{Kind: adapter.EventProgress, Text: "subagent: " + item.Text, Raw: raw})
 			return
 		}
 		s.mu.Lock()
@@ -567,10 +647,13 @@ func (s *session) onItemCompleted(item threadItem, raw json.RawMessage) {
 // reported. Rein's usage events are increments (docs/adapters.md), Codex's
 // notification is cumulative, and `last` is per model call rather than per
 // notification — so neither field can be forwarded as-is.
-func (s *session) onUsage(u threadTokenUsage, raw json.RawMessage) {
+//
+// The total is per thread, so it is differenced per thread. A subagent's
+// tokens are the run's spend too and are counted, against its own total.
+func (s *session) onUsage(threadID string, u threadTokenUsage, raw json.RawMessage) {
 	s.mu.Lock()
-	prev := s.reportedTotal
-	s.reportedTotal = u.Total
+	prev := s.reportedTotal[threadID]
+	s.reportedTotal[threadID] = u.Total
 	inc := adapter.Usage{
 		InputTokens:      u.Total.InputTokens - prev.InputTokens,
 		OutputTokens:     u.Total.OutputTokens - prev.OutputTokens,
