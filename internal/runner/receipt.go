@@ -59,7 +59,19 @@ func editedPath(t *adapter.ToolUse) string {
 	if t == nil || len(t.Input) == 0 {
 		return ""
 	}
-	if n := strings.ToLower(t.Name); !strings.Contains(n, "edit") && !strings.Contains(n, "write") {
+	if n := strings.ToLower(t.Name); !strings.Contains(n, "edit") && !strings.Contains(n, "write") && !strings.Contains(n, "patch") {
+		return ""
+	}
+	// Codex's apply_patch: a list of changes, each with its path; the first names it.
+	var changes []struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(t.Input, &changes) == nil {
+		for _, c := range changes {
+			if p := strings.TrimSpace(c.Path); p != "" {
+				return p
+			}
+		}
 		return ""
 	}
 	var in struct {

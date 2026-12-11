@@ -103,7 +103,8 @@ func askFallback(kind string) string {
 	case "outside":
 		return "Changes something outside this project."
 	case "unknown":
-		return "Elk wants your OK before running this."
+		// Not the second line's sentence (askWhy), or the card says it twice.
+		return "Run a command Elk can't check."
 	}
 	return "Run a command in this project."
 }
