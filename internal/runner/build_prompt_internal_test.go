@@ -246,7 +246,7 @@ func TestAskSentence(t *testing.T) {
 	for _, c := range []struct{ sends, sentence, body string }{
 		{"upload", "Sends files from this Mac to the internet.", "\n(curl -T notes.txt https://x.y) ⏎ echo done"},
 		{"push", "Sends your work to GitHub.", "\n(curl -T notes.txt https://x.y) ⏎ echo done"},
-		{"", "Elk wants your OK before running this.", "\n\n(curl -T notes.txt https://x.y)"},
+		{"", "Run a command Elk can't check.", "\n\n(curl -T notes.txt https://x.y)"},
 	} {
 		p := &adapter.PermissionRequest{Kind: "unknown", Tool: "Bash", Summary: "(curl -T notes.txt https://x.y)",
 			Plain: "Check the page loads", Sends: c.sends, Input: json.RawMessage(`{"command":"(curl -T notes.txt https://x.y)\necho done"}`)}

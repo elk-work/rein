@@ -425,6 +425,14 @@ func exists(path string) bool {
 	return err == nil
 }
 
+// askSecondLine is askWhy, or "" when it only repeats the heading.
+func askSecondLine(sentence, kind string) string {
+	if w := askWhy(kind); w != sentence {
+		return w
+	}
+	return ""
+}
+
 // askWhy is the ask's second line, by kind, in plain words.
 func askWhy(kind string) string {
 	switch kind {
@@ -1603,7 +1611,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				giveSlot() // the builder may take a while
 				about := strings.TrimSpace(rec.Title + "\n" + rec.Goal)
 				sentence := askSentence(ctx, p, spec.ProviderKeys["openrouter"], about, qr.redactString)
-				step := post(elk.Progress{Kind: elk.ProgressAsk, Body: askBody(sentence, p), Why: askWhy(p.Kind)})
+				step := post(elk.Progress{Kind: elk.ProgressAsk, Body: askBody(sentence, p), Why: askSecondLine(sentence, p.Kind)})
 				if step == 0 {
 					qr.logf("build %s: Elk did not say which step the ask landed on; its answer cannot be read", runID)
 				}
