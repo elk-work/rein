@@ -358,7 +358,7 @@ var (
 	connectorURLRE = regexp.MustCompile("durable connector URL: `?(https://[^\\s`]+)")
 	// anyConnectorURLRE is the backstop: any connector URL with a token in it,
 	// wherever the reply put it, is redacted before the text can be printed.
-	anyConnectorURLRE = regexp.MustCompile("https://[^\\s`]*/elk-mcp/[^\\s`]+")
+	anyConnectorURLRE = regexp.MustCompile("https://[^\\s`]*/elk-mcp(?:-v2)?/[^\\s`]+")
 )
 
 // ConnectExecutor binds a queue, and on the claim-code path exchanges the
@@ -428,8 +428,11 @@ func (c *Client) ConnectExecutor(ctx context.Context, req ConnectRequest) (*Conn
 	}
 	if m := connectorURLRE.FindStringSubmatch(res.Text); m != nil {
 		url := strings.TrimRight(m[1], ".")
-		if i := strings.LastIndex(url, "/elk-mcp/"); i >= 0 {
-			out.Token = url[i+len("/elk-mcp/"):]
+		for _, fn := range []string{"/elk-mcp-v2/", "/elk-mcp/"} {
+			if i := strings.LastIndex(url, fn); i >= 0 {
+				out.Token = url[i+len(fn):]
+				break
+			}
 		}
 	}
 	// Never hand a credential back to something that might print it, even

@@ -260,7 +260,7 @@ func TestProxyAllowListRefusesOthers(t *testing.T) {
 // beside the reads, and every call reaches Elk on the queue's own token with
 // the build's run named, which Elk holds to this machine's live claim.
 func TestBuildAllowListIsPinned(t *testing.T) {
-	want := []string{"finish_build_task", "send_to_assistant", "run_checks", "suite_history",
+	want := []string{"finish_build_task", "send_to_assistant", "suite_history",
 		"search_elk", "read_task", "read_capture", "read_wiki", setBuildSteps, askPerson}
 	if !slices.Equal(BuildConnectorTools, want) {
 		t.Fatalf("BuildConnectorTools = %q, want %q", BuildConnectorTools, want)

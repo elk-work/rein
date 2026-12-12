@@ -159,7 +159,9 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 // agent at a cited capture and one task's goal and lineage (scout#4350), and
 // Elk fences them to the queue token's workspace and the camps its person
 // can see. A v1 endpoint lists no read_task, so a session there does without.
-var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant", "run_checks", "suite_history",
+// run_checks is left out: it starts CI, and a sandboxed build on auto would
+// run it unasked (claude asks.go treats only a push or upload as sending).
+var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant", "suite_history",
 	"search_elk", "read_task", "read_capture", "read_wiki", setBuildSteps, askPerson}
 
 // buildConnectorToolsV1 is a build's allow-list on a v1 endpoint (mcp_v1),

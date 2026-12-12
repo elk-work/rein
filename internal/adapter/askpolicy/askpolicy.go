@@ -56,7 +56,7 @@ var freeTools = map[string]bool{
 // is on, asking the person a question and the reads (search_elk, read_task,
 // read_capture, read_wiki, suite_history, and list_actions on a v1 endpoint)
 // leave nothing to ask about.
-// run_checks starts CI, so it asks.
+// run_checks starts CI, so it asks (and is not on a build's allow-list).
 // Every other tool of that server, or of any other, still asks.
 var buildElkTools = map[string]bool{"mcp__elk__finish_build_task": true, "mcp__elk__send_to_assistant": true,
 	"mcp__elk__set_build_steps": true, "mcp__elk__ask_person": true,
