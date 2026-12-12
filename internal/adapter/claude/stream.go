@@ -26,6 +26,11 @@ type streamLine struct {
 	UUID      string          `json:"uuid"`
 	Message   json.RawMessage `json:"message"`
 
+	// ParentToolUseID is set on a line a subagent wrote: it names the Agent
+	// tool call in the main conversation that started the subagent. It is null
+	// on every line of the main conversation.
+	ParentToolUseID string `json:"parent_tool_use_id"`
+
 	// system/init
 	Model             string `json:"model"`
 	PermissionMode    string `json:"permissionMode"`
@@ -572,6 +577,15 @@ func (d *decoder) decodeAssistant(sl streamLine, raw json.RawMessage) []adapter.
 		switch b.Type {
 		case "text":
 			if strings.TrimSpace(b.Text) == "" {
+				continue
+			}
+			if sl.ParentToolUseID != "" {
+				// A subagent's words are relayed as progress, as the Codex
+				// and Grok adapters relay theirs, and never as the session's
+				// own text: the run loop gathers every text event into what
+				// the run reports the agent said (ark:rein#239). Its tool
+				// calls and usage below are the session's work all the same.
+				evs = append(evs, adapter.Event{Kind: adapter.EventProgress, Text: "subagent: " + b.Text, Raw: raw})
 				continue
 			}
 			evs = append(evs, adapter.Event{Kind: adapter.EventText, Text: b.Text, Raw: raw})

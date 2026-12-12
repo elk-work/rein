@@ -553,3 +553,58 @@ func join(ks []adapter.EventKind) string {
 	}
 	return "[" + strings.Join(parts, " ") + "]"
 }
+
+// TestDecodeSubagentTextIsProgress pins ark:rein#239: a subagent's assistant
+// line (`parent_tool_use_id` set) is relayed as progress marked "subagent:",
+// as the Codex and Grok adapters relay theirs, and never as a text event. The
+// run loop gathers every text event into what the run reports the agent said,
+// which is the deliverable when the result line is empty and is quoted in a
+// stuck or stopped body.
+//
+// subagent.jsonl is tools.jsonl with two subagent lines added after the first
+// tool call, one of text and one of a tool call, sharing one message id. They
+// are written to the shape Claude Code gives a subagent's lines, not recorded.
+func TestDecodeSubagentTextIsProgress(t *testing.T) {
+	const words = "I am the subagent and I found the file."
+	got, base := replay(t, "subagent.jsonl"), replay(t, "tools.jsonl")
+
+	count := func(evs []adapter.Event, k adapter.EventKind) (n int) {
+		for _, e := range evs {
+			if e.Kind == k {
+				n++
+			}
+		}
+		return n
+	}
+
+	var relayed int
+	for _, e := range got.events {
+		if e.Kind == adapter.EventText && strings.Contains(e.Text, words) {
+			t.Errorf("the subagent's words came out as the session's own text: %q", e.Text)
+		}
+		if e.Kind == adapter.EventProgress && strings.HasPrefix(e.Text, "subagent: ") {
+			relayed++
+			if e.Text != "subagent: "+words {
+				t.Errorf("subagent progress = %q, want %q", e.Text, "subagent: "+words)
+			}
+			if len(e.Raw) == 0 {
+				t.Error("subagent progress carries no vendor payload")
+			}
+		}
+	}
+	if relayed != 1 {
+		t.Errorf("subagent progress events = %d, want 1", relayed)
+	}
+
+	// The main conversation's own text is untouched.
+	if g, w := count(got.events, adapter.EventText), count(base.events, adapter.EventText); g != w {
+		t.Errorf("text events = %d, want %d (the main conversation's alone)", g, w)
+	}
+	// The subagent's tool call and its usage are still the session's work.
+	if g, w := count(got.events, adapter.EventToolUse), count(base.events, adapter.EventToolUse)+1; g != w {
+		t.Errorf("tool calls = %d, want %d (the subagent's Grep counted)", g, w)
+	}
+	if g, w := count(got.events, adapter.EventUsage), count(base.events, adapter.EventUsage)+1; g != w {
+		t.Errorf("usage events = %d, want %d (the subagent's message recorded once)", g, w)
+	}
+}
