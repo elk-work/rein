@@ -232,6 +232,11 @@ func (p *elkProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	req.Header.Set("Authorization", "Bearer "+p.token)
+	if p.stamp != "" {
+		// V2's door 2: Elk lists only a build's tools and holds every call to
+		// this run's live claim. The session never writes this request.
+		req.Header.Set(BuildRunHeader, p.stamp)
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		http.Error(w, `{"error":"Elk did not answer"}`, http.StatusBadGateway)
@@ -476,6 +481,10 @@ func tasksIn(out []byte) ([]elk.BuildTask, bool) {
 // setBuildSteps is the build's own step counter, served by the proxy and never
 // by Elk, so any agent with an MCP client can say "step N of M" the same way.
 const setBuildSteps = "set_build_steps"
+
+// BuildRunHeader names a build's run on every call its session makes
+// (scout elk-mcp handler.ts BUILD_RUN_HEADER).
+const BuildRunHeader = "Elk-Build-Run"
 
 var setBuildStepsTool = map[string]any{
 	"name": setBuildSteps,

@@ -138,9 +138,12 @@ func New(url, token string, opts ...Option) (*Client, error) {
 	}
 	url = strings.TrimRight(url, "/")
 	if token == "" {
-		if i := strings.LastIndex(url, "/elk-mcp/"); i >= 0 {
-			token = url[i+len("/elk-mcp/"):]
-			url = url[:i] + "/elk-mcp"
+		for _, fn := range []string{"/elk-mcp-v2/", "/elk-mcp/"} {
+			if i := strings.LastIndex(url, fn); i >= 0 {
+				token = url[i+len(fn):]
+				url = url[:i] + strings.TrimSuffix(fn, "/")
+				break
+			}
 		}
 	}
 	if strings.TrimSpace(token) == "" {

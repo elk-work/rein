@@ -21,7 +21,7 @@ import (
 // DefaultMCPURL is Elk's connector endpoint. It is a default rather than a
 // constant because a self-hosted or staging Elk is a different host, and
 // because `--mcp-url` is how the tests point at an httptest server.
-const DefaultMCPURL = "https://api.elk.work/functions/v1/elk-mcp"
+const DefaultMCPURL = config.MCPURLV2
 
 // Environment variables that carry a credential, so it need not appear in
 // argv where `ps` can read it.

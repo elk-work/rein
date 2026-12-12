@@ -293,7 +293,19 @@ type Elk struct {
 	// MCPURL is the Elk MCP endpoint, e.g.
 	// https://<project>.supabase.co/functions/v1/elk-mcp.
 	MCPURL string `toml:"mcp_url"`
+
+	// MCPV1 keeps the v1 endpoint. Without it, the v1 address below is read
+	// as V2's: V2 requires this Rein, and v1 retires once V2 is stable
+	// (scout docs/superpowers/specs/2026-12-11-elk-mcp-v2.md).
+	MCPV1 bool `toml:"mcp_v1"`
 }
+
+// The Elk MCP endpoints: v1, and V2, which a build's session and the runner
+// reach by their own doors (scout spec, "Built in slice 4").
+const (
+	MCPURLV1 = "https://api.elk.work/functions/v1/elk-mcp"
+	MCPURLV2 = "https://api.elk.work/functions/v1/elk-mcp-v2"
+)
 
 // Telemetry is the [Config] block for the fleet reading:
 //
@@ -1187,6 +1199,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.WorkDir == "" {
 		c.WorkDir = d.WorkDir
+	}
+	if c.Elk.MCPURL == MCPURLV1 && !c.Elk.MCPV1 {
+		c.Elk.MCPURL = MCPURLV2
 	}
 }
 
