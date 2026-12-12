@@ -293,7 +293,7 @@ func TestBuildElkToolsRaiseNoAsk(t *testing.T) {
 		{"mcp__elk__read_wiki", `{}`, "", false},
 		{"mcp__elk__suite_history", `{}`, "", false},
 		{"mcp__elk__run_checks", `{}`, "unknown", true},
-		{"mcp__elk__list_actions", `{"action_id":"act-7"}`, "unknown", true},
+		{"mcp__elk__list_actions", `{"action_id":"act-7"}`, "", false},
 		{"mcp__other__read_task", `{}`, "unknown", true},
 		{"mcp__elk__create_action", `{}`, "unknown", true},
 		{"mcp__elk__edit_action", `{}`, "unknown", true},

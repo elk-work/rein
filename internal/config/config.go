@@ -307,6 +307,17 @@ const (
 	MCPURLV2 = "https://api.elk.work/functions/v1/elk-mcp-v2"
 )
 
+// IsMCPV2 reports whether an Elk endpoint is V2's.
+func IsMCPV2(u string) bool { return strings.HasSuffix(strings.TrimRight(u, "/"), "/elk-mcp-v2") }
+
+// MCPV1Of is the v1 endpoint beside a V2 one, and any other endpoint as it is.
+func MCPV1Of(u string) string {
+	if !IsMCPV2(u) {
+		return u
+	}
+	return strings.TrimSuffix(strings.TrimRight(u, "/"), "-v2")
+}
+
 // Telemetry is the [Config] block for the fleet reading:
 //
 //	[telemetry]

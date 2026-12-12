@@ -128,7 +128,16 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 	if allowed != nil {
 		denied = nil
 	}
-	p, err := startElkProxy(qr.config().Elk.MCPURL, qr.elkToken, denied, allowed, stampRunID)
+	upstream := qr.config().Elk.MCPURL
+	switch {
+	case allowed == nil:
+		// A Do run's work order still names v1 tools (list_actions,
+		// edit_action), so its session stays on v1 until v1 retires.
+		upstream = config.MCPV1Of(upstream)
+	case !config.IsMCPV2(upstream):
+		allowed = buildConnectorToolsV1
+	}
+	p, err := startElkProxy(upstream, qr.elkToken, denied, allowed, stampRunID)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +161,11 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 // can see. A v1 endpoint lists no read_task, so a session there does without.
 var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant", "run_checks", "suite_history",
 	"search_elk", "read_task", "read_capture", "read_wiki", setBuildSteps, askPerson}
+
+// buildConnectorToolsV1 is a build's allow-list on a v1 endpoint (mcp_v1),
+// where Elk does not hold calls to the build: the narrower set it had.
+var buildConnectorToolsV1 = []string{"finish_build_task", "send_to_assistant", "read_capture", "list_actions",
+	setBuildSteps, askPerson}
 
 // resolveMCP builds a queue's allow-list. A server is left out, and said so,
 // when the queue's adapter cannot express it (Grok and a stdio server), when
