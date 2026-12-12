@@ -1,0 +1,35 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd" >
+<plist version='1.0'>
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/Users/dev</string>
+		<key>ProgramArguments</key>
+		<string>/not/the/program</string>
+		<key>PATH</key>
+		<string>/Users/dev/.local/bin:/usr/bin:/bin</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>work.elk.rein</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/Elk.app/Contents/Helpers/rein</string>
+		<string>run</string>
+		<string>--service</string>
+		<string>--log-file</string>
+		<string>/Users/dev/.rein/log/rein.log</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>SessionCreate</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/Users/dev/.rein/log/work.elk.rein.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/dev/.rein/log/work.elk.rein.out.log</string>
+</dict>
+</plist>

@@ -291,6 +291,14 @@ func runServiceStatus(cmd *cobra.Command) error {
 			state = "running"
 		}
 		fmt.Fprintf(out, "%s: %s (starts at sign-in, task %s)\n", name, state, service.LogonTaskName)
+		if argv, err := service.LogonTaskCommand(); err == nil {
+			this, _ := service.ThisExecutable()
+			row, notice := serviceCommandReport(argv, nil, "", this)
+			fmt.Fprintf(out, "  command  %s\n", row)
+			if notice != "" {
+				fmt.Fprintf(out, "\n%s\n", notice)
+			}
+		}
 		return nil
 	}
 	m, err := serviceManager(cmd, service.Config{})
@@ -312,7 +320,9 @@ func runServiceStatus(cmd *cobra.Command) error {
 	if p := m.DefinitionPath(); p != "" {
 		fmt.Fprintf(w, "  definition\t%s%s\n", p, existsSuffix(p))
 	}
-	fmt.Fprintf(w, "  command\t%s\n", m.Command())
+	installed, defErr := m.InstalledCommand()
+	row, notice := serviceCommandReport(installed, defErr, m.Command(), m.Executable())
+	fmt.Fprintf(w, "  command\t%s\n", row)
 	for i, p := range m.LogPaths() {
 		label := "logs"
 		if i > 0 {
@@ -325,10 +335,36 @@ func runServiceStatus(cmd *cobra.Command) error {
 	}
 	w.Flush()
 
-	if !st.Installed && !st.Unavailable {
+	if notice != "" {
+		fmt.Fprintf(out, "\n%s\n", notice)
+	}
+	if !st.Installed && !st.Unavailable && notice == "" {
 		fmt.Fprintln(out, "\nnothing installed — `rein service install`.")
 	}
 	return nil
+}
+
+// serviceCommandReport is the `command` row of `rein service status` and the
+// line under the table, if any.
+//
+// The row is the installed definition's own command line (installed, as
+// [service.Manager.InstalledCommand] read it), never the one this binary
+// would install: the two differ whenever another copy of Rein installed the
+// service, and printing ours sent someone to upgrade a copy the service never
+// runs (ark:rein#241). With nothing installed the row is wouldInstall, which
+// is honest then: it is what `rein service install` would write. A definition
+// that is there and cannot be read says so on the row.
+//
+// The notice is [service.UpgradeNotice]: empty when the service runs thisExe.
+func serviceCommandReport(installed []string, defErr error, wouldInstall, thisExe string) (row, notice string) {
+	switch {
+	case defErr == nil && len(installed) > 0:
+		return strings.Join(installed, " "), service.UpgradeNotice(installed[0], thisExe)
+	case defErr == nil || errors.Is(defErr, service.ErrNoDefinition):
+		return wouldInstall, ""
+	default:
+		return fmt.Sprintf("%s  (this copy's; the installed definition could not be read: %v)", wouldInstall, defErr), ""
+	}
 }
 
 // existsSuffix annotates a path with whether it is there, because half of

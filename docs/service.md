@@ -460,7 +460,16 @@ as they are.
 
 ## Upgrading
 
-Replace the binary at the installed path. Released services check that path every
+Replace the binary at the installed path. That is the path on the `command`
+row of `rein service status`, which is read from the installed definition
+(the plist's `ProgramArguments`, the unit's `ExecStart`, the Windows service's
+binary path or the sign-in task's action), not from the copy of Rein you ran
+`status` with. When the two differ, status adds one line saying which copy
+upgrades the service: the Elk app's (update the Elk app) or a standalone one
+(upgrade the copy at the path it names). Upgrading any other copy changes
+nothing the service runs.
+
+Released services check that path every
 60 seconds. When its version changes, every queue stops claiming, heartbeats
 continue, and active runs finish, including their Elk review waits. There is no
 drain timeout. Rein exits with code 75 once idle; the service manager launches
