@@ -239,8 +239,9 @@ func New(cfg Config) (*Manager, error) {
 
 // currentExecutable is the running binary, with symlinks resolved. A service
 // definition that names ~/bin/rein keeps working only for as long as that link
-// points where it did at install time; the real path is the honest answer, and
-// it is the one `rein service status` prints.
+// points where it did at install time; the real path is the honest answer.
+// `rein service status` prints the installed definition's path, not this one
+// (definition.go).
 func currentExecutable() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {

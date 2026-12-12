@@ -1,0 +1,16 @@
+[Unit]
+Description=Claims dispatched Elk runs and drives a coding agent against each one.
+ConditionFileIsExecutable=/home/dev/my\x20tools/rein
+
+[Service]
+StartLimitInterval=5
+StartLimitBurst=10
+# ExecStart=/commented/out/rein run
+ExecStart=/home/dev/my\x20tools/rein "run" "--service" "--log-file" "/home/dev/.rein/log/rein.log"
+Environment="PATH=/home/dev/.local/bin:/usr/bin:/bin"
+Restart=always
+RestartSec=120
+StandardOutput=file:/home/dev/.rein/log/work.elk.rein.out.log
+
+[Install]
+WantedBy=default.target
