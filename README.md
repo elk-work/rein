@@ -327,6 +327,13 @@ Codex, Grok and Gemini queues get no `elk` server until the proxy is verified
 against them; `rein run` says so at start-up. A config server named `elk` gives way to
 it on a Claude queue.
 
+**A build's session gets V2's build door.** Its proxy names the build's run in
+an `Elk-Build-Run` header on every call, so Elk lists only the build's tools
+(`finish_build_task`, `send_to_assistant`, `run_checks`, `suite_history`, and
+the reads `search_elk`, `read_task`, `read_capture`, `read_wiki`) and holds
+each call to this machine's live claim on that run. `ask_person` and
+`set_build_steps` are answered by the proxy itself.
+
 **MCP servers are allow-listed per queue.** Beyond `elk`, a run sees no MCP
 server by default — every adapter cuts it off from the developer's own
 (`ark:rein#21`, `#22`), because an inherited server acts *as somebody else*. A
@@ -913,7 +920,9 @@ work_dir   = "/Users/you/.rein/work"  # per-run git worktrees
 log_keep_runs = 50          # run event logs kept under <home>/log/runs, and check records under <home>/checks
 
 [elk]
-mcp_url = "https://<project>.supabase.co/functions/v1/elk-mcp"
+mcp_url = "https://api.elk.work/functions/v1/elk-mcp-v2"
+# mcp_v1 = true             # stay on v1 (elk-mcp) until it retires; without
+#                           # it, v1's api.elk.work address is read as V2's
 
 [telemetry]                 # the fleet reading; see "Telling Elk what the
 interval = "60s"            # machine looks like" above

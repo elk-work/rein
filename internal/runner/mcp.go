@@ -128,7 +128,16 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 	if allowed != nil {
 		denied = nil
 	}
-	p, err := startElkProxy(qr.config().Elk.MCPURL, qr.elkToken, denied, allowed, stampRunID)
+	upstream := qr.config().Elk.MCPURL
+	switch {
+	case allowed == nil:
+		// A Do run's work order still names v1 tools (list_actions,
+		// edit_action), so its session stays on v1 until v1 retires.
+		upstream = config.MCPV1Of(upstream)
+	case !config.IsMCPV2(upstream):
+		allowed = buildConnectorToolsV1
+	}
+	p, err := startElkProxy(upstream, qr.elkToken, denied, allowed, stampRunID)
 	if err != nil {
 		return nil, err
 	}
@@ -145,10 +154,19 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 }
 
 // BuildConnectorTools are the only Elk tools a build's session reaches.
-// read_capture and list_actions only read: the work order points the agent at
-// a cited capture and at one task's goal and lineage (scout#4350). Elk fences
-// both to the queue token's workspace and the camps its person can see.
-var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant", "read_capture", "list_actions",
+// They are V2's door 2 (scout elk-mcp-v2 server.ts BUILD_ORDER) plus the two
+// the proxy answers itself. The reads only read: the work order points the
+// agent at a cited capture and one task's goal and lineage (scout#4350), and
+// Elk fences them to the queue token's workspace and the camps its person
+// can see. A v1 endpoint lists no read_task, so a session there does without.
+// run_checks is left out: it starts CI, and a sandboxed build on auto would
+// run it unasked (claude asks.go treats only a push or upload as sending).
+var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant", "suite_history",
+	"search_elk", "read_task", "read_capture", "read_wiki", setBuildSteps, askPerson}
+
+// buildConnectorToolsV1 is a build's allow-list on a v1 endpoint (mcp_v1),
+// where Elk does not hold calls to the build: the narrower set it had.
+var buildConnectorToolsV1 = []string{"finish_build_task", "send_to_assistant", "read_capture", "list_actions",
 	setBuildSteps, askPerson}
 
 // resolveMCP builds a queue's allow-list. A server is left out, and said so,

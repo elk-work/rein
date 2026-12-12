@@ -948,3 +948,26 @@ func TestStrideDefaultsToOffAndValid(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// V2 requires this Rein: v1's address reads as V2's unless mcp_v1 keeps it,
+// and any other address is left alone.
+func TestMCPURLMovesToV2(t *testing.T) {
+	for _, c := range []struct{ elk, want string }{
+		{`mcp_url = "` + config.MCPURLV1 + `"`, config.MCPURLV2},
+		{`mcp_url = "` + config.MCPURLV1 + `"` + "\nmcp_v1 = true", config.MCPURLV1},
+		{`mcp_url = "https://example.supabase.co/functions/v1/elk-mcp"`, "https://example.supabase.co/functions/v1/elk-mcp"},
+	} {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		src := "host_id = \"mac\"\nworkspace = \"elk-scout\"\n\n[elk]\n" + c.elk + "\n\n[[queues]]\nname = \"mac-claude\"\nagent_kind = \"claude\"\n"
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.LoadFile(path)
+		if err != nil {
+			t.Fatalf("LoadFile: %v", err)
+		}
+		if cfg.Elk.MCPURL != c.want {
+			t.Errorf("%s: MCPURL = %q, want %q", c.elk, cfg.Elk.MCPURL, c.want)
+		}
+	}
+}

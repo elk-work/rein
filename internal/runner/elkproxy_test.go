@@ -20,8 +20,10 @@ type fakeElk struct {
 	auth    []string
 	methods []string
 	tools   []string
-	status  int
-	bodies  []string
+	// buildRun is each call's BuildRunHeader, as Elk saw it.
+	buildRun []string
+	status   int
+	bodies   []string
 	// listRaw, when set, is the whole tools/list answer, as it is.
 	listRaw string
 	// result, when set, is every tools/call's result.
@@ -40,6 +42,7 @@ func (f *fakeElk) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &m)
 	f.mu.Lock()
 	f.auth = append(f.auth, r.Header.Get("Authorization"))
+	f.buildRun = append(f.buildRun, r.Header.Get(BuildRunHeader))
 	f.methods = append(f.methods, m.Method)
 	f.tools = append(f.tools, m.Params.Name)
 	f.bodies = append(f.bodies, string(body))
@@ -232,6 +235,7 @@ func TestProxyAllowListRefusesOthers(t *testing.T) {
 	if len(up.tools) != 0 {
 		t.Errorf("a refused call reached Elk: %q", up.tools)
 	}
+	up.listRaw = `{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"read_task"},{"name":"list_actions"},{"name":"submit_deliverable"},{"name":"create_action"}]}}`
 	_, body = post(t, p.URL(), `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
 	var out struct {
 		Result struct{ Tools []struct{ Name string } }
@@ -241,8 +245,8 @@ func TestProxyAllowListRefusesOthers(t *testing.T) {
 	for _, tl := range out.Result.Tools {
 		names = append(names, tl.Name)
 	}
-	if strings.Join(names, ",") != "list_actions,"+setBuildSteps+","+askPerson {
-		t.Errorf("listed %q, want list_actions of the fake's four, then Rein's own set_build_steps and ask_person", names)
+	if strings.Join(names, ",") != "read_task,"+setBuildSteps+","+askPerson {
+		t.Errorf("listed %q, want read_task of the four, then Rein's own set_build_steps and ask_person", names)
 	}
 	up.listRaw = `{"jsonrpc":"2.0","id":5,"result":{"tools":[{"name":"finish_build_task"},{"name":"create_action"},{"name":"send_to_assistant"}]}}`
 	_, body = post(t, p.URL(), `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`)
@@ -252,30 +256,35 @@ func TestProxyAllowListRefusesOthers(t *testing.T) {
 	}
 }
 
-// scout#4350: a build's work order sends the agent to read_capture and
-// list_actions. The allow-list is pinned whole, so a write tool cannot slip
-// in beside them, and both reads reach Elk on the queue's own token, which
-// Elk fences to that token's workspace and the camps its person can see.
+// The allow-list is V2's door 2, pinned whole, so a write tool cannot slip in
+// beside the reads, and every call reaches Elk on the queue's own token with
+// the build's run named, which Elk holds to this machine's live claim.
 func TestBuildAllowListIsPinned(t *testing.T) {
-	want := []string{"finish_build_task", "send_to_assistant", "read_capture", "list_actions", setBuildSteps, askPerson}
+	want := []string{"finish_build_task", "send_to_assistant", "suite_history",
+		"search_elk", "read_task", "read_capture", "read_wiki", setBuildSteps, askPerson}
 	if !slices.Equal(BuildConnectorTools, want) {
 		t.Fatalf("BuildConnectorTools = %q, want %q", BuildConnectorTools, want)
 	}
 	up := &fakeElk{}
 	p := buildProxy(t, up)
-	for _, name := range []string{"read_capture", "list_actions"} {
+	for _, name := range []string{"read_capture", "search_elk"} {
 		_, body := post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":{"id":"x"}}}`)
 		if strings.Contains(body, "not available") {
 			t.Errorf("%s refused: %s", name, body)
 		}
 	}
-	for _, name := range []string{"edit_action", "create_action", "capture_to_elk", "move_capture", "delete_capture", "search_elk"} {
+	for _, name := range []string{"edit_action", "create_action", "capture_to_elk", "move_capture", "delete_capture", "list_actions"} {
 		if _, body := post(t, p.URL(), `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`"}}`); !strings.Contains(body, "That tool is not available in a build.") {
 			t.Errorf("%s = %s, want refused", name, body)
 		}
 	}
-	if strings.Join(up.tools, ",") != "read_capture,list_actions" {
+	if strings.Join(up.tools, ",") != "read_capture,search_elk" {
 		t.Errorf("Elk saw %q, want only the two reads", up.tools)
+	}
+	for i, h := range up.buildRun {
+		if h != "run-build-1" {
+			t.Errorf("call %d named build run %q, want the build's own", i, h)
+		}
 	}
 	for i, a := range up.auth {
 		if a != "Bearer queue-secret-token" {

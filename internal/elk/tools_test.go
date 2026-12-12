@@ -331,6 +331,8 @@ func TestConnectExecutorClaimExchangeKeepsTheTokenOutOfTheText(t *testing.T) {
 		// The form Elk writes since scout#2774 (2026-11-04). Unmatched, it
 		// failed every `rein setup` and printed the token.
 		{"backticked", "`https://api.elk.work/functions/v1/elk-mcp/durable-secret-9`"},
+		// Enrolling on V2 hands out V2's address.
+		{"v2", "https://api.elk.work/functions/v1/elk-mcp-v2/durable-secret-9"},
 	} {
 		t.Run(tc.name, func(t *testing.T) { claimExchangeKeepsTheTokenOutOfTheText(t, tc.url) })
 	}

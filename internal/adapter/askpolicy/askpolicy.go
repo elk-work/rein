@@ -53,12 +53,15 @@ var freeTools = map[string]bool{
 // buildElkTools are a build's Elk tools, through its own connector (the
 // server named elk, allow-listed and stamped with the build's run): marking a
 // task finished, handing work to the Assistant, saying which step the build
-// is on, asking the person a question and the two reads (read_capture,
-// list_actions) leave nothing to ask about.
+// is on, asking the person a question and the reads (search_elk, read_task,
+// read_capture, read_wiki, suite_history, and list_actions on a v1 endpoint)
+// leave nothing to ask about.
+// run_checks starts CI, so it asks (and is not on a build's allow-list).
 // Every other tool of that server, or of any other, still asks.
 var buildElkTools = map[string]bool{"mcp__elk__finish_build_task": true, "mcp__elk__send_to_assistant": true,
 	"mcp__elk__set_build_steps": true, "mcp__elk__ask_person": true,
-	"mcp__elk__read_capture": true, "mcp__elk__list_actions": true}
+	"mcp__elk__search_elk": true, "mcp__elk__read_task": true, "mcp__elk__read_capture": true,
+	"mcp__elk__read_wiki": true, "mcp__elk__suite_history": true, "mcp__elk__list_actions": true}
 
 // FileTools write the file their input names.
 var FileTools = map[string]string{
