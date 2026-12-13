@@ -161,8 +161,10 @@ func (qr *queueRunner) startRunConnector(spec *adapter.RunSpec, allowed []string
 // can see. A v1 endpoint lists no read_task, so a session there does without.
 // run_checks is left out: it starts CI, and a sandboxed build on auto would
 // run it unasked (claude asks.go treats only a push or upload as sending).
+// save_screenshot (scout#4527) files a picture into the session's own
+// saved pictures; .elk/shots stays the simpler way from a build.
 var BuildConnectorTools = []string{"finish_build_task", "send_to_assistant", "suite_history",
-	"search_elk", "read_task", "read_capture", "read_wiki", setBuildSteps, askPerson}
+	"search_elk", "read_task", "read_capture", "read_wiki", "save_screenshot", setBuildSteps, askPerson}
 
 // buildConnectorToolsV1 is a build's allow-list on a v1 endpoint (mcp_v1),
 // where Elk does not hold calls to the build: the narrower set it had.

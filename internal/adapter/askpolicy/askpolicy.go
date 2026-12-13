@@ -61,7 +61,8 @@ var freeTools = map[string]bool{
 var buildElkTools = map[string]bool{"mcp__elk__finish_build_task": true, "mcp__elk__send_to_assistant": true,
 	"mcp__elk__set_build_steps": true, "mcp__elk__ask_person": true,
 	"mcp__elk__search_elk": true, "mcp__elk__read_task": true, "mcp__elk__read_capture": true,
-	"mcp__elk__read_wiki": true, "mcp__elk__suite_history": true, "mcp__elk__list_actions": true}
+	"mcp__elk__read_wiki": true, "mcp__elk__suite_history": true, "mcp__elk__list_actions": true,
+	"mcp__elk__save_screenshot": true}
 
 // FileTools write the file their input names.
 var FileTools = map[string]string{
