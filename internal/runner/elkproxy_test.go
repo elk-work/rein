@@ -261,7 +261,7 @@ func TestProxyAllowListRefusesOthers(t *testing.T) {
 // the build's run named, which Elk holds to this machine's live claim.
 func TestBuildAllowListIsPinned(t *testing.T) {
 	want := []string{"finish_build_task", "send_to_assistant", "suite_history",
-		"search_elk", "read_task", "read_capture", "read_wiki", setBuildSteps, askPerson}
+		"search_elk", "read_task", "read_capture", "read_wiki", "save_screenshot", setBuildSteps, askPerson}
 	if !slices.Equal(BuildConnectorTools, want) {
 		t.Fatalf("BuildConnectorTools = %q, want %q", BuildConnectorTools, want)
 	}

@@ -406,7 +406,9 @@ func buildSystemPrompt(wt *worktree.Worktree, camp, autonomy string, sandboxed b
 		"and shut it down and delete it when you are done. Never use a simulator you did not create. " +
 		"For Android, start your own emulator and run `adb -s <its serial> exec-out screencap -p > .elk/shots/<name>.png`. " +
 		"Never use a device you did not start. " +
-		"The builder sees each new picture in .elk/shots when your turn ends. Never take a picture of this computer's screen.")
+		"The builder sees each new picture in .elk/shots when your turn ends. Never take a picture of this computer's screen. " +
+		"Before you change how something looks, save a picture of it in .elk/shots, and save another after, " +
+		"so the builder sees before and after (a web page: `chrome --headless --screenshot=.elk/shots/<name>.png <url>`).")
 	if list := taskLines(tasks); list != "" {
 		b.WriteString("\n\n" + list) // with their ids, and finish_build_task; none, and neither is named
 	}
