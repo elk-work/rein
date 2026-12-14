@@ -2,9 +2,12 @@ package runner_test
 
 import (
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/elk-work/rein/internal/adapter"
 	"github.com/elk-work/rein/internal/elk/elktest"
 )
 
@@ -70,5 +73,107 @@ func TestAQueueWhoseRunsHaveAllEndedSaysIdleAndUsesNoSlot(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The gap the first triage named as a possible cause: Elk refuses a progress
+// report because the run is no longer running for a reason other than a
+// cancellation (here it is `done`), while the agent goes on producing output.
+// If Rein only logged that refusal, the session would run on, holding its
+// slot and the queue's `running` reading, until fifteen minutes of silence
+// that a talkative agent never gives.
+//
+// Rein stops instead: every "Not recorded:" is an [elk.NotRunningError],
+// which matches [elk.ErrCancelled] whatever status Elk names, and the watch
+// stops the session on it. This test pins that.
+func TestARunElkSaysIsDoneStopsItsSessionAndGivesBackItsSlot(t *testing.T) {
+	h := newHarness(t)
+	var (
+		mu      sync.Mutex
+		handed  bool
+		refused = -1 // the call index of the refusal
+	)
+	h.elk.Handle("heartbeat_executor", func(map[string]any) elktest.Reply {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 1
+		if handed {
+			n = 0
+		}
+		return elktest.Reply{Text: beat(queue, n)}
+	})
+	h.elk.Handle("claim_run", func(map[string]any) elktest.Reply {
+		mu.Lock()
+		defer mu.Unlock()
+		if handed {
+			return elktest.Reply{Text: cleared(queue)}
+		}
+		handed = true
+		return elktest.Reply{Text: order("run-x")}
+	})
+	h.elk.Handle("report_progress", func(args map[string]any) elktest.Reply {
+		kind, _ := args["kind"].(string)
+		body, _ := args["body"].(string)
+		started := len(h.agent.Sessions()) > 0
+		if started && kind == "tool" && !strings.HasPrefix(body, "Claimed by Rein on queue") {
+			// The agent's first tool report: by now Elk has the run as done.
+			mu.Lock()
+			if refused < 0 {
+				refused = len(h.elk.Calls())
+			}
+			mu.Unlock()
+			return elktest.Reply{Text: "Not recorded: This run is `done`, not running."}
+		}
+		return elktest.Reply{Text: "Progress recorded on `run-x`. Lease refreshed."}
+	})
+	// One tool call, then output for far longer than the test waits.
+	script := []adapter.Event{{Kind: adapter.EventToolUse, Tool: &adapter.ToolUse{Name: "Read"}}}
+	script = append(script, slowScript(3000)...)
+	h.agent.Script = script
+	h.agent.Delay = 5 * time.Millisecond
+
+	beatsAfterRefusal := func() []elktest.Call {
+		mu.Lock()
+		from := refused
+		mu.Unlock()
+		if from < 0 {
+			return nil
+		}
+		var out []elktest.Call
+		for _, c := range h.elk.Calls()[from:] {
+			if c.Tool == "heartbeat_executor" {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	ok, err := h.runLoopUntil(roomyOptions(2), 10*time.Second, func() bool {
+		beats := beatsAfterRefusal()
+		if len(beats) < 3 {
+			return false
+		}
+		state, _ := beatSession(beats[len(beats)-1])
+		return state != "running"
+	})
+	if err != nil {
+		t.Fatalf("%v\nlog:\n%s", err, h.log)
+	}
+	if !ok {
+		t.Fatalf("after Elk said run-x is done, the queue still reported it running while the agent talked on\nlog:\n%s", h.log)
+	}
+	sessions := h.agent.Sessions()
+	if len(sessions) != 1 || sessions[0].Interrupts() == 0 {
+		t.Fatalf("the agent's session was not stopped when Elk said the run is done\nlog:\n%s", h.log)
+	}
+	if n := len(h.elk.CallsTo("submit_deliverable")); n != 0 {
+		t.Errorf("%d submit(s) for a run Elk already has as done", n)
+	}
+	beats := beatsAfterRefusal()
+	last := beats[len(beats)-1]
+	state, runID := beatSession(last)
+	used, _ := slotsUsed(last)
+	if runID != "" || used != 0 {
+		t.Errorf("last beat: session %q on %q with %d slot(s) used; want no run and none used\nlog:\n%s",
+			state, runID, used, h.log)
 	}
 }
