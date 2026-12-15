@@ -731,7 +731,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// for the running turn to end, and a message or a new goal cancels
 		// it in Elk, whose next reply says so.
 		shipWanted bool
-		// lastShipStep is the last ship's line on the build.
+		// lastShipStep is the last pull request line posted on the build.
 		lastShipStep string
 		// wantModels is an opencode build's plan and do model as the builder
 		// last chose them, waiting for the running turn to end; refusedModels
@@ -1163,20 +1163,26 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			qr.logf("build %s: reading its changes for the pull request: %v", runID, err)
 		}
 		title := orDefault(rec.Title, wt.Branch)
+		qr.logf("build %s: shipping %s", runID, wt.Branch)
 		res := shipFunc(ctx, GitHubLanding{}, wt, title, title, rec.ActionID, finishedTasks(rec.Tasks), changes, qr.redactString)
 		u := elk.BuildUpdate{RunID: runID, PRURL: res.PRURL, ShipDone: res.PRURL == ""}
 		if err := qr.elk.UpdateBuild(ctx, u); err != nil {
 			qr.logf("build %s: update_build after the ship: %v", runID, err)
 		}
-		step := res.Problem
 		if res.PRURL != "" {
-			step = "Opened a pull request: " + res.PRURL
-		}
-		if step != lastShipStep {
+			qr.logf("build %s: shipped: %s", runID, res.PRURL)
 			// A ship again (Continue, a restart) says nothing new for the
 			// same pull request.
-			post(elk.Progress{Kind: elk.ProgressStep, Body: step})
-			lastShipStep = step
+			if step := "Opened a pull request: " + res.PRURL; step != lastShipStep {
+				post(elk.Progress{Kind: elk.ProgressStep, Body: step})
+				lastShipStep = step
+			}
+		} else {
+			// Every refused Ship says why: the builder tapped it and Ship
+			// is back, so the same sentence again is the answer to this tap.
+			qr.logf("build %s: not shipped: %s", runID, res.Problem)
+			post(elk.Progress{Kind: elk.ProgressStep, Body: res.Problem})
+			lastShipStep = ""
 		}
 		rec.Shipping = false
 		qr.saveBuild(rec)
