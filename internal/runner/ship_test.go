@@ -207,6 +207,15 @@ func TestShipPushRefusalSentences(t *testing.T) {
 	}
 }
 
+// A repository with no origin (a local test repo) says so, in plain words.
+func TestShipWithoutOriginSaysSo(t *testing.T) {
+	r := newShipRig(t)
+	sh(t, r.repo, "remote", "remove", "origin")
+	if got := r.ship(); got.Problem != "This repository has no remote named origin, so Elk can't push it. Add its GitHub remote, then ship again." {
+		t.Errorf("no origin = %+v", got)
+	}
+}
+
 func TestShipNeverForcePushes(t *testing.T) {
 	r := newShipRig(t)
 	r.ship()

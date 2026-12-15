@@ -1262,16 +1262,21 @@ type fakeShip struct {
 	gate  chan struct{}
 	// head is the sha each ship pushes, "sha-1" unless a test moves it.
 	head string
+	// problem, when set, is every ship's refusal instead of a pull request.
+	problem string
 }
 
 func (f *fakeShip) install(t *testing.T) {
 	t.Cleanup(runner.SetShip(func(branch, title, actionID string) (string, string, string) {
 		f.mu.Lock()
 		f.calls = append(f.calls, branch+" "+actionID)
-		gate, head := f.gate, orSHA(f.head)
+		gate, head, problem := f.gate, orSHA(f.head), f.problem
 		f.mu.Unlock()
 		if gate != nil {
 			<-gate
+		}
+		if problem != "" {
+			return "", problem, ""
 		}
 		return prURL, "", head
 	}))
@@ -1350,6 +1355,37 @@ func TestMessageBeforeTurnEndDropsShip(t *testing.T) {
 	if n := ship.n(); n != 0 {
 		t.Errorf("shipped %d times after a message cancelled it", n)
 	}
+}
+
+// Every confirmed Ship says how it went, in the build and in the log: a
+// refused ship tapped again posts its problem again (2026-12-14, a repository
+// with no origin: the second tap showed nothing and Ship came straight back).
+func TestEveryShipSaysItsProblem(t *testing.T) {
+	const problem = "This repository has no remote named origin, so Elk can't push it."
+	ship := &fakeShip{problem: problem}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	stop := h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.requestShip()
+	waitFor(t, "the first problem", func() bool { return countOf(h.reports("step"), problem) == 1 })
+	b.requestShip()
+	waitFor(t, "the second problem", func() bool { return countOf(h.reports("step"), problem) == 2 })
+	_ = stop()
+	if n := strings.Count(h.log.String(), problem); n != 2 {
+		t.Errorf("logged the problem %d times, want 2:\n%s", n, h.log)
+	}
+}
+
+func countOf(list []string, s string) int {
+	n := 0
+	for _, v := range list {
+		if v == s {
+			n++
+		}
+	}
+	return n
 }
 
 // Ship holds no slot: an ordinary run is driven and submitted while a ship

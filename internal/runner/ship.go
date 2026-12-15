@@ -141,6 +141,8 @@ func branchPR(ctx context.Context, g GitHubLanding, dir string, env []string, gh
 // pushProblem says why GitHub refused a push, in one sentence.
 func pushProblem(branch, out string, err error, redact func(string) string) string {
 	switch {
+	case containsAny(out, "'origin' does not appear to be a git repository", "No such remote"):
+		return "This repository has no remote named origin, so Elk can't push it. Add its GitHub remote, then ship again."
 	case containsAny(out, "GH006", "protected branch", "Protected branch", "rule violations"):
 		return "GitHub refused the push: " + branch + " is protected by a rule on the repository."
 	case containsAny(out, "non-fast-forward", "fetch first"):
