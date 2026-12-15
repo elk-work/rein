@@ -78,6 +78,10 @@ type Manager struct {
 	// Logf receives one line per external command and per decision.
 	Logf func(format string, args ...any)
 
+	// Groom, when set, clears reaped worktrees' build output after each
+	// removal (groom.go). Nil does nothing.
+	Groom *Groom
+
 	// LiveProcesses lists the processes working inside a directory, as
 	// "<pid> <command>". Nil means lsof. Tests replace it.
 	LiveProcesses func(dir string) ([]string, error)
@@ -577,6 +581,9 @@ func (m *Manager) Remove(ctx context.Context, wt *Worktree) error {
 			return fmt.Errorf("worktree: reap %s: %w", wt.Dir, rmErr)
 		}
 		_ = m.run(ctx, wt.Repo, "worktree", "prune")
+	}
+	if m.Groom != nil {
+		go m.Groom.Sweep(m.Root)
 	}
 	return nil
 }

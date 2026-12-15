@@ -563,6 +563,15 @@ func New(opts Options) (*Runner, error) {
 		logf:    r.logf,
 		retry:   opts.SlotInterval,
 	}
+	if m, ok := opts.Worktrees.(*worktree.Manager); ok && m.Groom != nil {
+		// The switch is read at each sweep, so a config edit takes effect
+		// without a restart; low disk sweeps again for orphans.
+		m.Groom.Enabled = func() bool { return r.opts.Config.GroomOn() }
+		if m.Groom.Logf == nil {
+			m.Groom.Logf = r.logf
+		}
+		r.gate.lowDisk = func() { go m.Groom.Sweep(m.Root) }
+	}
 	if y := opts.Config.YieldToGitHub; y.Enabled() && !opts.Hosted {
 		lookup := opts.PriorityJobs
 		if lookup == nil {
