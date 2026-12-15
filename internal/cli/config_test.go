@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/runner"
 )
 
@@ -86,5 +87,33 @@ workspace = "Signal"
 	out, _, code := run(t, "config", "check", "--json", "--config", filepath.Join(t.TempDir(), "missing.toml"))
 	if code != 1 || !strings.Contains(out, `"error"`) {
 		t.Errorf("a missing config = exit %d\n%s", code, out)
+	}
+}
+
+// TestConfigSet is what the Elk app calls to flip this computer's switches:
+// both are on while config.toml leaves them out, and set writes one.
+func TestConfigSet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("workspace = \"Elk Scout\"\ndefault_repo = \"/dev/elk\"\n[[queues]]\nname = \"mac-claude\"\nagent_kind = \"claude\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.FreshSessionOn() || !cfg.GroomOn() {
+		t.Fatal("both switches should default on")
+	}
+	if _, errOut, code := run(t, "config", "set", "groom_build_output", "false", "--config", path); code != 0 {
+		t.Fatalf("set: exit %d: %s", code, errOut)
+	}
+	if cfg, err = config.LoadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GroomOn() || !cfg.FreshSessionOn() {
+		t.Fatalf("after set: groom %t fresh %t", cfg.GroomOn(), cfg.FreshSessionOn())
+	}
+	if _, _, code := run(t, "config", "set", "workspace", "true", "--config", path); code == 0 {
+		t.Fatal("set accepted a key that is not a switch")
 	}
 }
