@@ -44,7 +44,8 @@ func newConfigSetCommand() *cobra.Command {
 		Short: "Turn a per-machine setting on or off in config.toml",
 		Long: `Write one of this computer's switches into config.toml. Both are on when
 config.toml does not name them. A running Rein service rereads config.toml
-and takes the change for its next turn or cleanup, with no restart.`,
+(unless self_restart = false) and takes the change for its next turn or
+cleanup, with no restart.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			field, ok := machineSwitches[args[0]]

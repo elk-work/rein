@@ -522,6 +522,29 @@ restart once to load that setting. Upgrades then require a manual
 but interactive runs, `--once`, `--dry-run`, and `dev` builds never drain.
 
 A daemon predating this feature needs one last manual restart to pick it up.
+
+### This computer's switches
+
+Two top-level keys, both on when `config.toml` leaves them out, are the Elk
+app's Settings › Agents › This computer toggles. Set them with
+`rein config set <key> true|false`; a service that rereads its config (above)
+takes the change with no restart.
+
+- `fresh_session_on_full`: when a build session's context passes 80% of its
+  window at the end of a turn (no ask open, no stop or limit), Rein asks it to
+  write `.elk/handoff.md` in the worktree, then ends that session; the next
+  message starts a new one seeded with the work order and the handoff, and
+  the build's chat says so. Only adapters that report a context reading
+  (Claude today) do this. It is not asked again until a reading drops back
+  under the threshold.
+- `groom_build_output`: after each worktree removal, and whenever free disk
+  falls under one run's share, Rein deletes the build output of run worktrees
+  it has already reaped: Xcode DerivedData whose `info.plist` WorkspacePath
+  is under `work_dir`, and, where the dev-build wrapper is installed, its
+  cache entries for those paths (through `dev-storage retire`). A path counts
+  only when its run directory under `work_dir` no longer exists. Bytes freed
+  go to `~/.rein/state/groom.json` (`last_freed_bytes`, `last_freed_at`,
+  `total_freed_bytes`).
 Reinstall the service only if the executable path or PATH changed.
 
 `rein service install` refuses if the binary it would install is under the
