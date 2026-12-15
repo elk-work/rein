@@ -717,6 +717,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// says the turn running is the one writing the handoff.
 		freshArmed   = true
 		handoffAsked bool
+		// heldForHandoff is what the builder sent during the handoff turn,
+		// told once that turn ends, so a swap cannot drop it.
+		heldForHandoff string
 		// resent is a message given to a resumed session that has not yet
 		// shown it is alive, for a new session should it turn out gone.
 		resent string
@@ -941,6 +944,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// tell gives the session a message, resuming it first when it is gone,
 	// or starting one when there is none to resume.
 	tell := func(text string) {
+		if handoffAsked {
+			heldForHandoff = strings.TrimSpace(heldForHandoff + "\n\n" + text)
+			return
+		}
 		if !beginTurn() {
 			return
 		}
@@ -1649,6 +1656,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 						rec.Handoff, rec.SessionID, fresh = string(note), "", false
 						qr.saveBuild(rec)
 						post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: contextLine})
+						if held := heldForHandoff; held != "" {
+							heldForHandoff = ""
+							tell(held) // starts the new session now
+						}
 						break
 					}
 					qr.logf("build %s: the session wrote no handoff; it carries on", runID)
@@ -1720,7 +1731,14 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 						_ = os.Remove(filepath.Join(wt.Dir, handoffFile))
 						tell(handoffAsk)
 						handoffAsked = turn // tell starts no turn when no slot is free
+						if !handoffAsked {
+							freshArmed = true // ask again at the next turn end
+						}
 					}
+				}
+				if held := heldForHandoff; held != "" && !handoffAsked {
+					heldForHandoff = "" // sent during a handoff turn that left no note
+					tell(held)
 				}
 			case adapter.EventDone, adapter.EventError:
 				sess, events = nil, nil

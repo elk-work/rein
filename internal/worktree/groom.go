@@ -128,6 +128,9 @@ func reaped(path, root string) bool {
 	if path == "" || !filepath.IsAbs(path) || !filepath.IsAbs(root) || filepath.Clean(root) == string(filepath.Separator) {
 		return false
 	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		return false // an unmounted or missing work root would make every run look gone
+	}
 	roots := []string{root}
 	if r, err := filepath.EvalSymlinks(root); err == nil {
 		roots = append(roots, r)

@@ -49,7 +49,8 @@ func TestGroomSelectsOnlyReapedWorktreesOutput(t *testing.T) {
 	if len(got) != 1 || got[0] != reapedDir {
 		t.Fatalf("selected %v, want only %s", got, reapedDir)
 	}
-	for _, bad := range []string{"", "relative/work", "/"} {
+	derived(t, dd, "App-unmounted", filepath.Join(tmp, "missing-root", "run-3", "x.xcodeproj"))
+	for _, bad := range []string{"", "relative/work", "/", filepath.Join(tmp, "missing-root")} {
 		if got := reapedDerivedData(bad, dd); len(got) != 0 {
 			t.Fatalf("root %q selected %v", bad, got)
 		}

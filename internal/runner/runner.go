@@ -570,7 +570,14 @@ func New(opts Options) (*Runner, error) {
 		if m.Groom.Logf == nil {
 			m.Groom.Logf = r.logf
 		}
-		r.gate.lowDisk = func() { go m.Groom.Sweep(m.Root) }
+		var lastLow atomic.Int64
+		r.gate.lowDisk = func() {
+			// Every slot probe reads the disk; one sweep per ten minutes.
+			now := time.Now().UnixNano()
+			if last := lastLow.Load(); now-last >= int64(10*time.Minute) && lastLow.CompareAndSwap(last, now) {
+				go m.Groom.Sweep(m.Root)
+			}
+		}
 	}
 	if y := opts.Config.YieldToGitHub; y.Enabled() && !opts.Hosted {
 		lookup := opts.PriorityJobs

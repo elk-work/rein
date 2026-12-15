@@ -2196,3 +2196,52 @@ func TestFullContextStartsAFreshSessionFromTheHandoff(t *testing.T) {
 		t.Errorf("sessions = %d, want the full one and one fresh", n)
 	}
 }
+
+// What the builder sends while the handoff is being written is not lost
+// with the old session: it is the new session's first message.
+func TestMessageDuringHandoffReachesTheFreshSession(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	h.agent.ContextUsed, h.agent.ContextWindow = 85, 100
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, ".elk/handoff.md") {
+			return []adapter.Event{{Kind: adapter.EventText, Text: "writing it"}} // the turn stays open
+		}
+		return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}}
+	}
+	h.startLoop(runner.Options{})
+	b.push(comment("Use the system setting"))
+	old := h.session(0)
+	waitFor(t, "the handoff ask", func() bool {
+		for _, in := range old.Sent() {
+			if strings.Contains(in, ".elk/handoff.md") {
+				return true
+			}
+		}
+		return false
+	})
+	b.push(comment("Also the icon"))
+	time.Sleep(300 * time.Millisecond)
+	_ = os.MkdirAll(filepath.Join(wt, ".elk"), 0o700)
+	_ = os.WriteFile(filepath.Join(wt, ".elk", "handoff.md"), []byte("Next: the toggle."), 0o600)
+	if err := old.Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := h.session(1)
+	waitFor(t, "the held message in the fresh session", func() bool {
+		for _, in := range fresh.Sent() {
+			if strings.Contains(in, "Also the icon") {
+				return true
+			}
+		}
+		return false
+	})
+	for _, in := range old.Sent() {
+		if strings.Contains(in, "Also the icon") {
+			t.Fatal("the message went to the session being replaced")
+		}
+	}
+}
