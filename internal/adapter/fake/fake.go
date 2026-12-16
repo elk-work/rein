@@ -76,6 +76,10 @@ type Adapter struct {
 	// report two readings, the way two real runs do.
 	RateLimit *adapter.RateLimit
 
+	// ContextUsed and ContextWindow, when the window is set, are the context
+	// reading every session reports, as Claude's does.
+	ContextUsed, ContextWindow int64
+
 	// RefuseMCP names MCP servers [Adapter.MCPServerConfig] refuses as
 	// unsupported.
 	RefuseMCP []string
@@ -279,6 +283,10 @@ func (a *Adapter) Start(ctx context.Context, spec adapter.RunSpec) (adapter.Sess
 		}
 		s.rateLimit = &rl
 	}
+	if a.ContextWindow > 0 {
+		used, window := a.ContextUsed, a.ContextWindow
+		s.ctxUsed, s.ctxWindow = &used, &window
+	}
 	s.ctx, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	if spec.Live {
 		// Made before the session is published below: a test that fetches it
@@ -354,6 +362,8 @@ type Session struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	rateLimit *adapter.RateLimit
+	ctxUsed   *int64
+	ctxWindow *int64
 
 	// A live session's channels: messages, events a test emits, and End.
 	inputs chan string
@@ -612,7 +622,7 @@ func (s *Session) Wait() (adapter.Result, error) {
 // Telemetry implements [adapter.Telemeter]. It reports this session's copy of
 // [Adapter.RateLimit] and nothing else.
 func (s *Session) Telemetry() adapter.SessionTelemetry {
-	return adapter.SessionTelemetry{RateLimit: s.rateLimit}
+	return adapter.SessionTelemetry{RateLimit: s.rateLimit, ContextUsedTokens: s.ctxUsed, ContextWindowTokens: s.ctxWindow}
 }
 
 // Sent returns the follow-up inputs delivered through [Session.Send].

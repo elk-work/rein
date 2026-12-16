@@ -121,6 +121,9 @@ type buildRecord struct {
 	// FirstPrompt is the build's work order, the first message of any
 	// session started from scratch.
 	FirstPrompt string `json:"first_prompt,omitempty"`
+	// Handoff is the note a session whose context filled left for the next
+	// one (freshsession.go); the next session started from scratch reads it.
+	Handoff string `json:"handoff,omitempty"`
 	// GoalRev is the goal revision this Mac last took; Goal is the goal it
 	// is working toward, "" for none; GoalChecks counts that goal's checks.
 	GoalRev    int    `json:"goal_rev,omitempty"`
@@ -710,6 +713,13 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		// fresh is true once a resume found the session gone: the next
 		// message starts a new one.
 		fresh bool
+		// freshArmed is the context-full loop guard (freshDue); handoffAsked
+		// says the turn running is the one writing the handoff.
+		freshArmed   = true
+		handoffAsked bool
+		// heldForHandoff is what the builder sent during the handoff turn,
+		// told once that turn ends, so a swap cannot drop it.
+		heldForHandoff string
 		// resent is a message given to a resumed session that has not yet
 		// shown it is alive, for a new session should it turn out gone.
 		resent string
@@ -902,6 +912,9 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			prompt += "\n\nThis build continues on its branch. Read `git log --oneline " + rec.BaseSHA +
 				"..HEAD` and `git diff " + rec.BaseSHA + "` first to see what was done."
 		}
+		if prompt != "" && rec.Handoff != "" {
+			prompt += handoffSeed + rec.Handoff
+		}
 		listSent = taskLines(rec.Tasks) // the work order carries it
 		if err := start(prompt, false); err != nil {
 			qr.logf("build %s: starting the session: %v", runID, err)
@@ -917,7 +930,7 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			endTurn()
 			return
 		}
-		fresh = false
+		fresh, rec.Handoff = false, "" // a failed start keeps the handoff for the next
 		noteSession()
 		if replacing {
 			post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: "Started a new session; the earlier conversation is in the build."})
@@ -931,6 +944,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 	// tell gives the session a message, resuming it first when it is gone,
 	// or starting one when there is none to resume.
 	tell := func(text string) {
+		if handoffAsked {
+			heldForHandoff = strings.TrimSpace(heldForHandoff + "\n\n" + text)
+			return
+		}
 		if !beginTurn() {
 			return
 		}
@@ -1627,6 +1644,26 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				askStep.Store(int64(step))
 				qr.saveBuild(rec)
 			case adapter.EventTurnEnd:
+				if handoffAsked {
+					// The handoff turn: swap sessions when it left its note.
+					// The next message starts the new one, seeded with it.
+					handoffAsked = false
+					path := filepath.Join(wt.Dir, handoffFile)
+					if note, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(note)) != "" {
+						_ = os.Remove(path)
+						endTurn()
+						stopSession()
+						rec.Handoff, rec.SessionID, fresh = string(note), "", false
+						qr.saveBuild(rec)
+						post(elk.Progress{Kind: elk.ProgressTurnEnd, Body: contextLine})
+						if held := heldForHandoff; held != "" {
+							heldForHandoff = ""
+							tell(held) // starts the new session now
+						}
+						break
+					}
+					qr.logf("build %s: the session wrote no handoff; it carries on", runID)
+				}
 				body := "Done for now"
 				te := ev.TurnEnd
 				if te == nil {
@@ -1686,6 +1723,22 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					startGoal(g)
 				} else if shipWanted && !rec.Shipping {
 					ship()
+				} else if sess != nil && askID == "" && !rec.OpenAsk && qr.r.opts.Config.FreshSessionOn() &&
+					!te.Stopped && !te.Refused && !te.RateLimited && !te.Failed && te.LimitUntil.IsZero() {
+					used, window := sessionContext(sess)
+					var due bool
+					if due, freshArmed = freshDue(used, window, freshArmed); due {
+						_ = os.Remove(filepath.Join(wt.Dir, handoffFile))
+						tell(handoffAsk)
+						handoffAsked = turn // tell starts no turn when no slot is free
+						if !handoffAsked {
+							freshArmed = true // ask again at the next turn end
+						}
+					}
+				}
+				if held := heldForHandoff; held != "" && !handoffAsked {
+					heldForHandoff = "" // sent during a handoff turn that left no note
+					tell(held)
 				}
 			case adapter.EventDone, adapter.EventError:
 				sess, events = nil, nil

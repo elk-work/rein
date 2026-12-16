@@ -234,6 +234,9 @@ func runRun(cmd *cobra.Command) error {
 		Worktrees: &worktree.Manager{
 			Root: workDir,
 			Logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
+			// Build files of reaped worktrees; the bytes freed are recorded
+			// for the Elk app (groom_build_output).
+			Groom: worktree.DefaultGroom(filepath.Join(dir, "state", "groom.json")),
 		},
 	})
 	if err != nil {

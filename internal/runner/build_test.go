@@ -2148,3 +2148,100 @@ func TestClaudeBuildTakesANewSubscriptionModel(t *testing.T) {
 		t.Errorf("resume %q model %q plan %q keys %v", sp.ResumeID, sp.Model, sp.PlanModel, sp.ProviderKeys)
 	}
 }
+
+// A session whose context is nearly full writes a handoff, and the next
+// message starts a new session seeded with it, once: the new session, still
+// reading full, is not asked again.
+func TestFullContextStartsAFreshSessionFromTheHandoff(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	h.agent.ContextUsed, h.agent.ContextWindow = 85, 100
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, ".elk/handoff.md") {
+			_ = os.MkdirAll(filepath.Join(wt, ".elk"), 0o700)
+			_ = os.WriteFile(filepath.Join(wt, ".elk", "handoff.md"), []byte("Goal: dark mode. Next: the toggle."), 0o600)
+		}
+		return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}}
+	}
+	h.startLoop(runner.Options{})
+	b.push(comment("Use the system setting"))
+	waitFor(t, "the context line", func() bool {
+		for _, body := range h.reports("turn_end") {
+			if body == "Context was nearly full, so Elk started a fresh session from the handoff." {
+				return true
+			}
+		}
+		return false
+	})
+	if _, err := os.Stat(filepath.Join(wt, ".elk", "handoff.md")); !os.IsNotExist(err) {
+		t.Fatal("the handoff file was left in the worktree")
+	}
+	b.push(comment("Now the icon"))
+	fresh := h.session(1)
+	if sp := fresh.Spec(); sp.ResumeID != "" || !strings.Contains(sp.Prompt, "Add a dark mode toggle") ||
+		!strings.Contains(sp.Prompt, "Next: the toggle.") {
+		t.Fatalf("fresh session = resume %q prompt %q", sp.ResumeID, sp.Prompt)
+	}
+	waitFor(t, "the message after the seed", func() bool { return len(fresh.Sent()) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	for _, in := range fresh.Sent() {
+		if strings.Contains(in, ".elk/handoff.md") {
+			t.Fatal("the fresh session, still full, was asked for a handoff again")
+		}
+	}
+	if n := len(h.agent.Sessions()); n != 2 {
+		t.Errorf("sessions = %d, want the full one and one fresh", n)
+	}
+}
+
+// What the builder sends while the handoff is being written is not lost
+// with the old session: it is the new session's first message.
+func TestMessageDuringHandoffReachesTheFreshSession(t *testing.T) {
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.elk.Text("claim_run", `Queue "`+queue+`" is clear: no runs waiting in "`+space+`".`)
+	wt := filepath.Join(t.TempDir(), "wt")
+	writeRecord(t, h, wt)
+	h.agent.ContextUsed, h.agent.ContextWindow = 85, 100
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, ".elk/handoff.md") {
+			return []adapter.Event{{Kind: adapter.EventText, Text: "writing it"}} // the turn stays open
+		}
+		return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}}
+	}
+	h.startLoop(runner.Options{})
+	b.push(comment("Use the system setting"))
+	old := h.session(0)
+	waitFor(t, "the handoff ask", func() bool {
+		for _, in := range old.Sent() {
+			if strings.Contains(in, ".elk/handoff.md") {
+				return true
+			}
+		}
+		return false
+	})
+	b.push(comment("Also the icon"))
+	time.Sleep(300 * time.Millisecond)
+	_ = os.MkdirAll(filepath.Join(wt, ".elk"), 0o700)
+	_ = os.WriteFile(filepath.Join(wt, ".elk", "handoff.md"), []byte("Next: the toggle."), 0o600)
+	if err := old.Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{Text: "Done"}}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := h.session(1)
+	waitFor(t, "the held message in the fresh session", func() bool {
+		for _, in := range fresh.Sent() {
+			if strings.Contains(in, "Also the icon") {
+				return true
+			}
+		}
+		return false
+	})
+	for _, in := range old.Sent() {
+		if strings.Contains(in, "Also the icon") {
+			t.Fatal("the message went to the session being replaced")
+		}
+	}
+}

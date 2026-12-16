@@ -172,6 +172,9 @@ type slotGate struct {
 	workDir string
 	probe   HeadroomFunc
 	logf    func(string, ...any)
+	// lowDisk, when set, is called (outside the lock) whenever a reading
+	// finds less than one run's disk free: it sweeps reaped build output.
+	lowDisk func()
 	retry   time.Duration
 }
 
@@ -235,6 +238,9 @@ func (g *slotGate) enter(ctx context.Context, req slotRequest, onWait func(reaso
 func (g *slotGate) tryEnter(w *slotWaiter) (*slotHold, string) {
 	measuredAt := time.Now()
 	reading := g.probe(g.workDir)
+	if g.lowDisk != nil && reading.DiskKnown && reading.FreeDisk < DiskPerRun {
+		g.lowDisk()
+	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()

@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/elk-work/rein/internal/config"
 	"github.com/elk-work/rein/internal/runner"
 	"github.com/spf13/cobra"
 )
@@ -25,8 +27,51 @@ func newConfigCommand() *cobra.Command {
 			return cmd.Help()
 		},
 	}
-	cmd.AddCommand(newConfigCheckCommand())
+	cmd.AddCommand(newConfigCheckCommand(), newConfigSetCommand())
 	return cmd
+}
+
+// machineSwitches are the per-machine settings `rein config set` may write:
+// the Elk app's Settings › Agents › This computer toggles.
+var machineSwitches = map[string]func(*config.Config) **bool{
+	"fresh_session_on_full": func(c *config.Config) **bool { return &c.FreshSessionOnFull },
+	"groom_build_output":    func(c *config.Config) **bool { return &c.GroomBuildOutput },
+}
+
+func newConfigSetCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "set <fresh_session_on_full|groom_build_output> <true|false>",
+		Short: "Turn a per-machine setting on or off in config.toml",
+		Long: `Write one of this computer's switches into config.toml. Both are on when
+config.toml does not name them. A running Rein service rereads config.toml
+(unless self_restart = false) and takes the change for its next turn or
+cleanup, with no restart.`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			field, ok := machineSwitches[args[0]]
+			if !ok {
+				return fmt.Errorf("unknown setting %q; want fresh_session_on_full or groom_build_output", args[0])
+			}
+			on, err := strconv.ParseBool(args[1])
+			if err != nil {
+				return fmt.Errorf("want true or false, not %q", args[1])
+			}
+			path, err := resolveConfigPath(cmd)
+			if err != nil {
+				return err
+			}
+			cfg, err := config.LoadFile(path)
+			if err != nil {
+				return err
+			}
+			*field(&cfg) = &on
+			if err := cfg.SaveFile(path); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s = %t\n", args[0], on)
+			return nil
+		},
+	}
 }
 
 func newConfigCheckCommand() *cobra.Command {

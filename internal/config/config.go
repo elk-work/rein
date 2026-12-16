@@ -60,6 +60,14 @@ type Config struct {
 	Hosted Hosted `toml:"hosted"`
 	// SelfRestart defaults to true; false leaves upgrades to the operator.
 	SelfRestart *bool `toml:"self_restart,omitempty"`
+	// FreshSessionOnFull defaults to true: a build session whose context is
+	// nearly full writes a handoff and the next turn starts a new session
+	// from it (the Elk app's "Start fresh when the context is full").
+	FreshSessionOnFull *bool `toml:"fresh_session_on_full,omitempty"`
+	// GroomBuildOutput defaults to true: build output (Xcode DerivedData, the
+	// dev-build wrapper's caches) of run worktrees Rein has reaped is deleted
+	// (the Elk app's "Clean up build files").
+	GroomBuildOutput *bool `toml:"groom_build_output,omitempty"`
 
 	// HostID identifies this machine within a workspace. Short by convention —
 	// three letters like "mac" or "win" — because queue names are
@@ -1024,6 +1032,12 @@ const DefaultPermissionMode = "full"
 // few megabytes on disk; the point of the bound is that nobody ever has to
 // prune these by hand.
 const DefaultLogKeepRuns = 50
+
+// FreshSessionOn reports [Config.FreshSessionOnFull], on when unset.
+func (c Config) FreshSessionOn() bool { return c.FreshSessionOnFull == nil || *c.FreshSessionOnFull }
+
+// GroomOn reports [Config.GroomBuildOutput], on when unset.
+func (c Config) GroomOn() bool { return c.GroomBuildOutput == nil || *c.GroomBuildOutput }
 
 // KeepRuns returns how many run logs to keep: the configured number, the
 // default when it is zero, and 0 — meaning "keep everything" — when it is
