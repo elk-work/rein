@@ -33,6 +33,18 @@ func SetShip(ship func(branch, title, actionID string) (prURL, problem, head str
 	return func() { shipFunc = old }
 }
 
+// SetMerge replaces Merge's gh pr merge with merge, which returns whether
+// the branch's pull request merged and the refusal's sentence, and returns
+// the restore.
+func SetMerge(merge func(branch string) (merged bool, problem string)) (restore func()) {
+	old := mergeFunc
+	mergeFunc = func(_ context.Context, _ GitHubLanding, wt *worktree.Worktree, _ func(string) string) mergeResult {
+		merged, problem := merge(wt.Branch)
+		return mergeResult{Merged: merged, Problem: problem}
+	}
+	return func() { mergeFunc = old }
+}
+
 // TakeSnapshot is takeSnapshot, for the argv test.
 var TakeSnapshot = takeSnapshot
 

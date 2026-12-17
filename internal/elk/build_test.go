@@ -216,6 +216,37 @@ func TestBuildShipWire(t *testing.T) {
 	}
 }
 
+// Merge (scout 1014): read off run_inbox, ended by merge_done.
+func TestBuildMergeWire(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{"cursor": 1, "status": "running", "merge": true}})
+	c := newClient(t, s)
+	in, err := c.RunInbox(context.Background(), "run-1", 0, 0, 0)
+	if err != nil || !in.Merge || in.Ship {
+		t.Fatalf("inbox = %+v, %v", in, err)
+	}
+	s.Text("update_build", "Build updated.")
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", MergeDone: true})
+	_ = c.UpdateBuild(context.Background(), elk.BuildUpdate{RunID: "run-1", ShipDone: true})
+	calls := s.CallsTo("update_build")
+	if calls[0].Args["merge_done"] != true || calls[0].Args["ship_done"] != nil || calls[0].Args["pr_url"] != nil {
+		t.Errorf("merge_done call = %v", calls[0].Args)
+	}
+	if calls[1].Args["merge_done"] != nil {
+		t.Errorf("ship_done call carries merge_done: %v", calls[1].Args)
+	}
+}
+
+// An Elk from before Merge never says it: no merge.
+func TestBuildMergeAbsentIsFalse(t *testing.T) {
+	s := elktest.New(t, testToken)
+	s.Reply("run_inbox", elktest.Reply{Text: "x", Structured: map[string]any{"cursor": 1, "status": "running", "ship": true}})
+	c := newClient(t, s)
+	if in, err := c.RunInbox(context.Background(), "run-1", 0, 0, 0); err != nil || in.Merge {
+		t.Fatalf("inbox = %+v, %v", in, err)
+	}
+}
+
 func TestUpdateBuildPreview(t *testing.T) {
 	s := elktest.New(t, testToken)
 	s.Text("update_build", "Build updated.")

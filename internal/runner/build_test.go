@@ -41,6 +41,9 @@ type buildElk struct {
 	// ship is the builder's Ship, on every reply until a pull request (or a
 	// refusal) ends it or a message cancels it, as Elk does.
 	ship bool
+	// merge is the builder's Merge, on every reply to a poll passing
+	// goal_rev until merge_done ends it or a message cancels it, as Elk does.
+	merge bool
 	// snapshots is the builder's snapshots switch, on the claim and on every
 	// run_inbox reply, as Elk says it.
 	snapshots bool
@@ -66,6 +69,12 @@ func (b *buildElk) requestShip() {
 	b.ship = true
 }
 
+func (b *buildElk) requestMerge() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.merge = true
+}
+
 // setGoal is the builder setting (or, with "", removing) the build's goal.
 func (b *buildElk) setGoal(rev int, text string) {
 	b.mu.Lock()
@@ -80,7 +89,8 @@ func (b *buildElk) push(reply map[string]any) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if reply["comments"] != nil {
-		b.ship = false // a message cancels a ship
+		b.ship = false  // a message cancels a ship
+		b.merge = false // and a merge
 	}
 	b.inbox = append(b.inbox, reply)
 }
@@ -127,7 +137,7 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 			next = map[string]any{"goal": b.goal}
 		}
 		cur := b.cur
-		ship := b.ship
+		ship, merge := b.ship, b.merge
 		snapshots := b.snapshots
 		b.mu.Unlock()
 		if next == nil {
@@ -143,6 +153,7 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		}
 		if _, ok := args["goal_rev"]; ok {
 			next["ship"] = ship
+			next["merge"] = merge
 		}
 		return elktest.Reply{Text: "inbox", Structured: next}
 	})
@@ -150,6 +161,11 @@ func (h *harness) buildElk(sessionID any) *buildElk {
 		if args["pr_url"] != nil || args["ship_done"] != nil {
 			b.mu.Lock()
 			b.ship = false
+			b.mu.Unlock()
+		}
+		if args["merge_done"] != nil {
+			b.mu.Lock()
+			b.merge = false
 			b.mu.Unlock()
 		}
 		if args["pr_feedback"] != nil {
@@ -1386,6 +1402,136 @@ func countOf(list []string, s string) int {
 		}
 	}
 	return n
+}
+
+// fakeMerge stands in for gh pr merge.
+type fakeMerge struct {
+	mu    sync.Mutex
+	calls []string
+	// problem, when set, is every merge's refusal.
+	problem string
+}
+
+func (f *fakeMerge) install(t *testing.T) {
+	t.Cleanup(runner.SetMerge(func(branch string) (bool, string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls = append(f.calls, branch)
+		return f.problem == "", f.problem
+	}))
+}
+
+func (f *fakeMerge) n() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func mergeDones(h *harness) int {
+	n := 0
+	for _, c := range h.elk.CallsTo("update_build") {
+		if c.Args["merge_done"] == true {
+			n++
+		}
+	}
+	return n
+}
+
+// Merge (scout 1014) waits for the turn to end, merges the build's branch
+// once, and ends the request; the merge itself is GitHub's to report, so
+// nothing is posted for it.
+func TestInboxMergeWaitsForTurnEndAndEndsTheRequest(t *testing.T) {
+	merge := &fakeMerge{}
+	merge.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(string) []adapter.Event { return []adapter.Event{{Kind: adapter.EventText, Text: "working"}} }
+	h.startLoop(runner.Options{})
+	waitFor(t, "the say", func() bool { return len(h.reports("say")) == 1 })
+	b.requestMerge()
+	time.Sleep(300 * time.Millisecond)
+	if merge.n() != 0 {
+		t.Fatal("merged mid-turn")
+	}
+	_ = h.session(0).Emit(adapter.Event{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}})
+	waitFor(t, "the merge", func() bool { return merge.n() == 1 })
+	waitFor(t, "merge_done", func() bool { return mergeDones(h) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	if n := merge.n(); n != 1 {
+		t.Errorf("merged %d times", n)
+	}
+	if merge.calls[0] != buildBranch {
+		t.Errorf("merged %q, want the build's branch", merge.calls[0])
+	}
+	for _, c := range h.elk.CallsTo("update_build") {
+		if c.Args["pr_url"] != nil || c.Args["ship_done"] != nil {
+			t.Errorf("the merge recorded more than merge_done: %v", c.Args)
+		}
+	}
+}
+
+// A refused merge says GitHub's reason, every time, and still ends the
+// request.
+func TestEveryRefusedMergeSaysWhy(t *testing.T) {
+	const problem = "GitHub didn't merge the pull request: Pull request o/r#7 is not mergeable: the base branch policy prohibits the merge."
+	merge := &fakeMerge{problem: problem}
+	merge.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.requestMerge()
+	waitFor(t, "the first reason", func() bool { return countOf(h.reports("step"), problem) == 1 })
+	waitFor(t, "the first merge_done", func() bool { return mergeDones(h) == 1 })
+	b.requestMerge()
+	waitFor(t, "the second reason", func() bool { return countOf(h.reports("step"), problem) == 2 })
+	waitFor(t, "the second merge_done", func() bool { return mergeDones(h) == 2 })
+}
+
+// Nothing merges without merge: true — not a build's end of turn, and not a
+// Ship.
+func TestNoMergeWithoutTheRequest(t *testing.T) {
+	merge := &fakeMerge{}
+	merge.install(t)
+	ship := &fakeShip{}
+	ship.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.startLoop(runner.Options{})
+	waitFor(t, "the first turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	b.requestShip()
+	waitFor(t, "the ship", func() bool { return ship.n() == 1 })
+	time.Sleep(300 * time.Millisecond)
+	if n := merge.n(); n != 0 {
+		t.Errorf("merged %d times with no Merge", n)
+	}
+	if n := mergeDones(h); n != 0 {
+		t.Errorf("merge_done sent %d times with no Merge", n)
+	}
+}
+
+// A message in the same reply as the Merge drops it, as it drops a Ship.
+func TestMessageDropsMerge(t *testing.T) {
+	merge := &fakeMerge{}
+	merge.install(t)
+	h := newHarness(t)
+	b := h.buildElk(nil)
+	h.agent.Turn = func(in string) []adapter.Event {
+		if strings.Contains(in, "one more thing") {
+			return []adapter.Event{{Kind: adapter.EventTurnEnd, TurnEnd: &adapter.TurnEnd{}}}
+		}
+		return []adapter.Event{{Kind: adapter.EventText, Text: "working"}}
+	}
+	h.startLoop(runner.Options{})
+	waitFor(t, "the say", func() bool { return len(h.reports("say")) == 1 })
+	b.requestMerge()
+	time.Sleep(100 * time.Millisecond)
+	b.push(comment("one more thing"))
+	waitFor(t, "the turn's end", func() bool { return len(h.reports("turn_end")) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	if n := merge.n(); n != 0 {
+		t.Errorf("merged %d times after a message cancelled it", n)
+	}
 }
 
 // Ship holds no slot: an ordinary run is driven and submitted while a ship

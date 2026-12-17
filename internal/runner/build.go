@@ -743,6 +743,10 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 		shipWanted bool
 		// lastShipStep is the last pull request line posted on the build.
 		lastShipStep string
+		// mergeWanted is the builder's Merge as Elk last said it (scout
+		// 1014), under Ship's rules: it waits for the running turn to end,
+		// and a message or a new goal in the same reply drops it.
+		mergeWanted bool
 		// wantModels is an opencode build's plan and do model as the builder
 		// last chose them, waiting for the running turn to end; refusedModels
 		// is the last pair this Mac had no key for, said to the builder once.
@@ -1207,6 +1211,25 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 			review(res.HeadSHA)
 		}
 	}
+	// merge merges the build's pull request on the builder's confirmed
+	// Merge, with no slot and no session, then ends the request whether
+	// GitHub merged it or not. The merge itself is recorded when GitHub
+	// reports it; a refusal says GitHub's reason, every time, as a refused
+	// Ship does.
+	merge := func() {
+		mergeWanted = false
+		qr.logf("build %s: merging the pull request on %s", runID, wt.Branch)
+		res := mergeFunc(ctx, GitHubLanding{}, wt, qr.redactString)
+		if err := qr.elk.UpdateBuild(ctx, elk.BuildUpdate{RunID: runID, MergeDone: true}); err != nil {
+			qr.logf("build %s: update_build after the merge: %v", runID, err)
+		}
+		if res.Merged {
+			qr.logf("build %s: merged: %s", runID, res.PRURL)
+			return
+		}
+		qr.logf("build %s: not merged: %s", runID, res.Problem)
+		post(elk.Progress{Kind: elk.ProgressStep, Body: res.Problem})
+	}
 	// restart resumes the session on spec as it now stands, between turns.
 	restart := func(why string) {
 		if sess == nil || rec.SessionID == "" {
@@ -1548,11 +1571,15 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 				}
 			}
 			shipWanted = in.Ship && in.Comments == "" && in.Goal == nil
+			mergeWanted = in.Merge && in.Comments == "" && in.Goal == nil
 			if in.Comments != "" {
 				tell(in.Comments)
 			}
 			if shipWanted && !turn && !rec.Shipping {
 				ship()
+			}
+			if mergeWanted && !turn && !rec.Shipping {
+				merge()
 			}
 
 		case ev, ok := <-events:
@@ -1723,6 +1750,8 @@ func (qr *queueRunner) driveBuild(ctx context.Context, wo *elk.WorkOrder, rec *b
 					startGoal(g)
 				} else if shipWanted && !rec.Shipping {
 					ship()
+				} else if mergeWanted && !rec.Shipping {
+					merge()
 				} else if sess != nil && askID == "" && !rec.OpenAsk && qr.r.opts.Config.FreshSessionOn() &&
 					!te.Stopped && !te.Refused && !te.RateLimited && !te.Failed && te.LimitUntil.IsZero() {
 					used, window := sessionContext(sess)
@@ -1859,7 +1888,8 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor 
 	askStep, goalRev *atomic.Int64, news chan<- elk.Inbox) {
 	fails := 0
 	// shipSaid is the last Ship handed on: a reply that ends it is news too.
-	shipSaid := false
+	// mergeSaid is the same for Merge.
+	shipSaid, mergeSaid := false, false
 	// snapshotsSaid is the snapshots switch as the loop last heard it, from
 	// the claim and then each reply handed on: a switch alone is news.
 	snapshotsSaid := snapshots
@@ -1880,9 +1910,9 @@ func (qr *queueRunner) pollBuildInbox(ctx context.Context, runID string, cursor 
 			fails = 0
 			cursor = in.Cursor
 			if in.Comments != "" || (in.Status != "" && in.Status != "running") || in.StopTurn || in.Answer != nil ||
-				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) || in.Ship || shipSaid || in.Snapshots != snapshotsSaid ||
-				in.Build != buildSaid {
-				shipSaid, snapshotsSaid, buildSaid = in.Ship, in.Snapshots, in.Build
+				(in.Goal != nil && in.Goal.Rev > int(goalRev.Load())) || in.Ship || shipSaid || in.Merge || mergeSaid ||
+				in.Snapshots != snapshotsSaid || in.Build != buildSaid {
+				shipSaid, mergeSaid, snapshotsSaid, buildSaid = in.Ship, in.Merge, in.Snapshots, in.Build
 				select {
 				case news <- *in:
 				case <-ctx.Done():

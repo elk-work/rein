@@ -987,6 +987,10 @@ type Inbox struct {
 	// Ship is a build's Ship, true while the builder's request stands (not
 	// consumed; Elk sends it only to a poll that passes goal_rev).
 	Ship bool
+	// Merge is a build's Merge (scout 1014), true while the builder's
+	// confirmed request stands, under the same rules as Ship: not consumed,
+	// never a wake reason, and sent only to a poll that passes goal_rev.
+	Merge bool
 	// Answer is the first release of a build's ask after the ask_step the
 	// poll passed, or nil.
 	Answer *InboxAnswer
@@ -1058,6 +1062,7 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 		Model     *string `json:"model"`
 		StopTurn  bool    `json:"stop_turn"`
 		Ship      bool    `json:"ship"`
+		Merge     bool    `json:"merge"`
 		Snapshots bool    `json:"snapshots"`
 		Answer    *struct {
 			Step int    `json:"step"`
@@ -1086,7 +1091,7 @@ func (c *Client) RunInbox(ctx context.Context, runID string, cursor, askStep, go
 	if body.Model != nil {
 		in.Model = strings.TrimSpace(*body.Model)
 	}
-	in.StopTurn, in.Ship, in.Snapshots = body.StopTurn, body.Ship, body.Snapshots
+	in.StopTurn, in.Ship, in.Merge, in.Snapshots = body.StopTurn, body.Ship, body.Merge, body.Snapshots
 	if a := body.Answer; a != nil {
 		in.Answer = &InboxAnswer{Step: a.Step, Kind: strings.TrimSpace(a.Kind), Body: strings.TrimSpace(a.Body)}
 	}
@@ -1126,6 +1131,9 @@ type BuildUpdate struct {
 	// and ends the request. ShipDone ends a refused request without one.
 	PRURL    string
 	ShipDone bool
+	// MergeDone ends a Merge request, merged or refused (scout 1014). The
+	// merge itself is recorded when GitHub reports it, never by the Mac.
+	MergeDone bool
 	// Snapshot is a snapshot's path, uploaded to the URL
 	// [Client.CreateSnapshotUpload] signed: Elk records it on the build.
 	Snapshot string
@@ -1174,6 +1182,9 @@ func (c *Client) UpdateBuild(ctx context.Context, u BuildUpdate) error {
 	}
 	if u.ShipDone {
 		args["ship_done"] = true
+	}
+	if u.MergeDone {
+		args["merge_done"] = true
 	}
 	if u.PreviewPort != nil {
 		var port any
