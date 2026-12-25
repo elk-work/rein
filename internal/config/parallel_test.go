@@ -9,8 +9,9 @@ import (
 	"github.com/elk-work/rein/internal/config"
 )
 
-// `parallel` lives in a queue's own block, beside its repos list, and says how
-// many runs that queue may drive at once. Absent is one.
+// `parallel` lives in a queue's own block, beside its repos list. A number is
+// a cap on how many runs that queue may drive at once. Absent means the
+// machine's slots, which ParallelOrDefault reports as 0.
 func TestParallelIsReadPerQueue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	text := `workspace = "Elk Scout"
@@ -33,11 +34,11 @@ repos = ["rein"]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.Queues[0].ParallelOrDefault(); got != 3 {
-		t.Errorf("mac-claude parallel = %d, want 3", got)
+	if got := cfg.Queues[0].ParallelOrDefault(); got != 3 || cfg.Queues[0].ParallelUnset() {
+		t.Errorf("mac-claude parallel = %d unset=%v, want 3 and set", got, cfg.Queues[0].ParallelUnset())
 	}
-	if got := cfg.Queues[1].ParallelOrDefault(); got != 1 {
-		t.Errorf("mac-codex, which sets none, parallel = %d, want 1", got)
+	if got := cfg.Queues[1].ParallelOrDefault(); got != 0 || !cfg.Queues[1].ParallelUnset() {
+		t.Errorf("mac-codex, which sets none, parallel = %d unset=%v, want 0 and unset", got, cfg.Queues[1].ParallelUnset())
 	}
 }
 

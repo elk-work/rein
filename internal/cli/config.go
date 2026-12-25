@@ -113,13 +113,16 @@ would take repositories away from a queue. See docs/service.md.`,
 	return cmd
 }
 
-// parallelWords is a queue's `parallel` as `rein config check` and `rein
-// status` print it: the number of runs it may drive at once.
-func parallelWords(n int) string {
-	if n <= 1 {
+// parallelWords is a queue's `parallel` as `rein config check` prints it.
+// Unset follows the machine's slots. A number is an optional cap.
+func parallelWords(q runner.QueueReport) string {
+	if q.ParallelUnset || q.Parallel < 1 {
+		return "slots (as many as the machine allows)"
+	}
+	if q.Parallel == 1 {
 		return "1 (one run at a time)"
 	}
-	return fmt.Sprintf("%d (up to %d runs at once)", n, n)
+	return fmt.Sprintf("%d (up to %d runs at once)", q.Parallel, q.Parallel)
 }
 
 func printConfigReport(cmd *cobra.Command, rep runner.ConfigReport) error {
@@ -142,7 +145,7 @@ func printConfigReport(cmd *cobra.Command, rep runner.ConfigReport) error {
 	fmt.Fprintln(w, "QUEUE\tPARALLEL\tREPOSITORIES\tDEFAULT")
 	for _, q := range rep.Queues {
 		repos := strings.Join(q.Repositories, ", ")
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", q.Queue, parallelWords(q.Parallel), orDash(repos), orDash(q.Default))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", q.Queue, parallelWords(q), orDash(repos), orDash(q.Default))
 	}
 	if err := w.Flush(); err != nil {
 		return err

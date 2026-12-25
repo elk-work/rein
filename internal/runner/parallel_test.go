@@ -3,7 +3,6 @@ package runner_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -226,40 +225,110 @@ func TestAQueueSetToParallelWorksIndependentRunsAtTheSameTime(t *testing.T) {
 	}
 }
 
-// Absent, or 1, is the loop as it was: one run at a time, however many slots
-// the machine has free.
-func TestAQueueWithoutParallelStillWorksOneRunAtATime(t *testing.T) {
-	for _, set := range []int{0, 1} {
-		t.Run(fmt.Sprintf("parallel=%d", set), func(t *testing.T) {
+// Unset means the machine's slots. On a machine that can afford four, three
+// waiting runs are worked together: the queue sets no cap of its own.
+func TestUnsetParallelUsesTheMachinesSlots(t *testing.T) {
+	h := newHarness(t)
+	slow(h)
+	b := newBook()
+	b.add(queue, "run-a", "run-b", "run-c")
+	b.install(h)
+
+	ok, err := h.runLoopUntil(roomyOptions(4), 20*time.Second, func() bool { return submits(h) >= 3 })
+	if err != nil || !ok {
+		t.Fatalf("the three runs did not finish: %v\nlog:\n%s", err, h.log)
+	}
+	peak, at := overlap(h.elk.Calls())
+	if peak != 3 {
+		t.Fatalf("at most %d run(s) were being worked at once (%v), want 3: the machine had four slots "+
+			"and the queue set no cap\nlog:\n%s", peak, at, h.log)
+	}
+	if used := maxSlotsUsed(h); used < 3 {
+		t.Errorf("a heartbeat reported %d slots in use; an unset queue should fill the machine's slots", used)
+	}
+	for _, want := range []string{
+		"parallel: as many runs as this machine's slots allow, up to 4",
+		"config.toml leaves parallel unset",
+	} {
+		if !strings.Contains(h.log.String(), want) {
+			t.Errorf("start-up does not say %q:\n%s", want, h.log)
+		}
+	}
+}
+
+// An explicit 1 is still the old loop: one run at a time, however many slots
+// the machine has free. Unset is not this.
+func TestParallelSetToOneWorksOneRunAtATime(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.Queues[0].Parallel = 1
+	slow(h)
+	b := newBook()
+	b.add(queue, "run-a", "run-b", "run-c")
+	b.install(h)
+
+	ok, err := h.runLoopUntil(roomyOptions(4), 20*time.Second, func() bool { return submits(h) >= 3 })
+	if err != nil || !ok {
+		t.Fatalf("the three runs did not finish: %v\nlog:\n%s", err, h.log)
+	}
+	if peak, at := overlap(h.elk.Calls()); peak != 1 {
+		t.Fatalf("%d runs were being worked at once (%v) on a queue set to parallel = 1\nlog:\n%s", peak, at, h.log)
+	}
+	calls := h.elk.Calls()
+	for i, id := range []string{"run-a", "run-b"} {
+		next := []string{"run-b", "run-c"}[i]
+		sub := callIndex(calls, 0, submitOf(id))
+		start := callIndex(calls, 0, func(c elktest.Call) bool { return sessionStart(c) && c.Arg("run_id") == next })
+		if start < sub {
+			t.Errorf("%s started before %s was submitted", next, id)
+		}
+	}
+	if used := maxSlotsUsed(h); used > 1 {
+		t.Errorf("a heartbeat reported %d slots in use; this queue drives one run at a time", used)
+	}
+	if !strings.Contains(h.log.String(), "parallel: one run at a time on this queue (config.toml parallel = 1)") {
+		t.Errorf("start-up does not say the queue is capped at one:\n%s", h.log)
+	}
+}
+
+// Unset does not outrun a machine that can only hold one run: a ceiling of
+// one, and a higher ceiling with headroom for one, both stay at one.
+func TestUnsetParallelOnAOneSlotMachineStaysAtOne(t *testing.T) {
+	const gib = 1 << 30
+	cases := []struct {
+		name string
+		opts func() runner.Options
+		log  string
+	}{
+		{"a ceiling of one", func() runner.Options { return roomyOptions(1) },
+			"this machine's ceiling is 1"},
+		{"headroom for one", func() runner.Options {
+			o := roomyOptions(4)
+			o.Headroom = func(string) runner.Headroom {
+				return runner.Headroom{FreeRAM: 5 * gib, RAMKnown: true, FreeDisk: 4096 * gib, DiskKnown: true}
+			}
+			return o
+		}, "as many runs as this machine's slots allow, up to 4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.cfg.Queues[0].Parallel = set
 			slow(h)
 			b := newBook()
 			b.add(queue, "run-a", "run-b", "run-c")
 			b.install(h)
 
-			ok, err := h.runLoopUntil(roomyOptions(4), 20*time.Second, func() bool { return submits(h) >= 3 })
+			ok, err := h.runLoopUntil(tc.opts(), 20*time.Second, func() bool { return submits(h) >= 3 })
 			if err != nil || !ok {
 				t.Fatalf("the three runs did not finish: %v\nlog:\n%s", err, h.log)
 			}
 			if peak, at := overlap(h.elk.Calls()); peak != 1 {
-				t.Fatalf("%d runs were being worked at once (%v) on a queue that did not opt in\nlog:\n%s", peak, at, h.log)
-			}
-			// Serial means the next claim waits for the submit before it.
-			calls := h.elk.Calls()
-			for i, id := range []string{"run-a", "run-b"} {
-				next := []string{"run-b", "run-c"}[i]
-				sub := callIndex(calls, 0, submitOf(id))
-				start := callIndex(calls, 0, func(c elktest.Call) bool { return sessionStart(c) && c.Arg("run_id") == next })
-				if start < sub {
-					t.Errorf("%s started before %s was submitted", next, id)
-				}
+				t.Fatalf("%d runs were being worked at once (%v) on a machine that allows one\nlog:\n%s", peak, at, h.log)
 			}
 			if used := maxSlotsUsed(h); used > 1 {
-				t.Errorf("a heartbeat reported %d slots in use; this queue drives one run at a time", used)
+				t.Errorf("a heartbeat reported %d slots in use on a one-slot machine", used)
 			}
-			if !strings.Contains(h.log.String(), "parallel: one run at a time on this queue") {
-				t.Errorf("start-up does not say the queue is serial:\n%s", h.log)
+			if !strings.Contains(h.log.String(), tc.log) {
+				t.Errorf("the log does not say %q:\n%s", tc.log, h.log)
 			}
 		})
 	}
@@ -349,75 +418,94 @@ func TestAQueueAtItsParallelLimitSaysItIsTheQueuesLimit(t *testing.T) {
 	}
 }
 
-// Fair admission across queues: a parallel queue with a long line of its own
-// work joins the back of the slot line for each claim, so another queue's
-// waiting claim is not starved by it.
+// Fair admission across queues: a queue that may drive two runs, whether
+// because it says `parallel = 2` or because it leaves the setting unset on a
+// two-slot machine, joins the back of the slot line for each claim. Another
+// queue's waiting claim is not starved by its long line. The other queue
+// also leaves `parallel` unset, so it may drive both of the machine's slots.
 func TestAParallelQueueDoesNotStarveAnotherQueue(t *testing.T) {
-	h := twoQueues(t)
-	h.cfg.Queues[0].Parallel = 2
-	slow(h)
-	b := newBook()
-	b.add(queue, "c-1", "c-2", "c-3", "c-4", "c-5", "c-6")
-	b.add(other, "x-1", "x-2")
-	b.install(h)
+	for _, set := range []int{0, 2} {
+		name := "capped at 2"
+		if set == 0 {
+			name = "unset, so the machine's slots"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := twoQueues(t)
+			h.cfg.Queues[0].Parallel = set
+			slow(h)
+			b := newBook()
+			b.add(queue, "c-1", "c-2", "c-3", "c-4", "c-5", "c-6")
+			b.add(other, "x-1", "x-2")
+			b.install(h)
 
-	ok, err := h.runLoopUntil(roomyOptions(2), 30*time.Second, func() bool { return submits(h) >= 8 })
-	if err != nil || !ok {
-		t.Fatalf("the eight runs did not finish: %v\nlog:\n%s", err, h.log)
-	}
-	if peak, at := overlap(h.elk.Calls()); peak > 2 {
-		t.Fatalf("%d runs were being worked at once (%v) on a two-slot machine\nlog:\n%s", peak, at, h.log)
-	}
-	if used := maxSlotsUsed(h); used > 2 {
-		t.Errorf("a heartbeat reported %d slots in use on a two-slot machine", used)
-	}
-	// The other queue's two runs were both handed out before the parallel
-	// queue reached the end of its own line of six.
-	order := b.claimed()
-	pos := map[string]int{}
-	for i, id := range order {
-		pos[id] = i
-	}
-	if pos["x-1"] > 2 {
-		t.Errorf("the other queue's first run was claim %d of 8 (%v): it waited behind more than the two slots", pos["x-1"]+1, order)
-	}
-	if pos["x-2"] > pos["c-6"] {
-		t.Errorf("the other queue's second run was claimed after all six of the parallel queue's (%v)", order)
+			ok, err := h.runLoopUntil(roomyOptions(2), 30*time.Second, func() bool { return submits(h) >= 8 })
+			if err != nil || !ok {
+				t.Fatalf("the eight runs did not finish: %v\nlog:\n%s", err, h.log)
+			}
+			if peak, at := overlap(h.elk.Calls()); peak > 2 {
+				t.Fatalf("%d runs were being worked at once (%v) on a two-slot machine\nlog:\n%s", peak, at, h.log)
+			}
+			if used := maxSlotsUsed(h); used > 2 {
+				t.Errorf("a heartbeat reported %d slots in use on a two-slot machine", used)
+			}
+			// The other queue's two runs were both handed out before the
+			// busy queue reached the end of its own line of six.
+			order := b.claimed()
+			pos := map[string]int{}
+			for i, id := range order {
+				pos[id] = i
+			}
+			if pos["x-1"] > 2 {
+				t.Errorf("the other queue's first run was claim %d of 8 (%v): it waited behind more than the two slots", pos["x-1"]+1, order)
+			}
+			if pos["x-2"] > pos["c-6"] {
+				t.Errorf("the other queue's second run was claimed after all six of the busy queue's (%v)", order)
+			}
+		})
 	}
 }
 
-// The same when the other queue's work arrives late, with the parallel queue
-// already holding every slot and a line of its own behind them.
+// The same when the other queue's work arrives late, with the busy queue
+// already holding every slot and a line of its own behind them. Unset and an
+// explicit cap of 2 are the same permission on a two-slot machine.
 func TestAQueueArrivingLateIsNotStarvedByAParallelQueue(t *testing.T) {
-	h := twoQueues(t)
-	h.cfg.Queues[0].Parallel = 2
-	h.agent.Script = slowScript(6)
-	h.agent.Delay = 40 * time.Millisecond
-	b := newBook()
-	b.add(queue, "c-1", "c-2", "c-3", "c-4", "c-5", "c-6")
-	b.install(h)
-
-	late := false
-	ok, err := h.runLoopUntil(roomyOptions(2), 30*time.Second, func() bool {
-		if !late && len(b.claimed()) >= 2 {
-			late = true
-			b.add(other, "x-1")
+	for _, set := range []int{0, 2} {
+		name := "capped at 2"
+		if set == 0 {
+			name = "unset, so the machine's slots"
 		}
-		return submits(h) >= 7
-	})
-	if err != nil || !ok {
-		t.Fatalf("the seven runs did not finish: %v\nlog:\n%s", err, h.log)
-	}
-	order := b.claimed()
-	pos := map[string]int{}
-	for i, id := range order {
-		pos[id] = i
-	}
-	if pos["x-1"] > pos["c-5"] {
-		t.Errorf("the late queue's run waited behind the parallel queue's whole line (%v)", order)
-	}
-	if peak, at := overlap(h.elk.Calls()); peak > 2 {
-		t.Fatalf("%d runs were being worked at once (%v) on a two-slot machine", peak, at)
+		t.Run(name, func(t *testing.T) {
+			h := twoQueues(t)
+			h.cfg.Queues[0].Parallel = set
+			h.agent.Script = slowScript(6)
+			h.agent.Delay = 40 * time.Millisecond
+			b := newBook()
+			b.add(queue, "c-1", "c-2", "c-3", "c-4", "c-5", "c-6")
+			b.install(h)
+
+			late := false
+			ok, err := h.runLoopUntil(roomyOptions(2), 30*time.Second, func() bool {
+				if !late && len(b.claimed()) >= 2 {
+					late = true
+					b.add(other, "x-1")
+				}
+				return submits(h) >= 7
+			})
+			if err != nil || !ok {
+				t.Fatalf("the seven runs did not finish: %v\nlog:\n%s", err, h.log)
+			}
+			order := b.claimed()
+			pos := map[string]int{}
+			for i, id := range order {
+				pos[id] = i
+			}
+			if pos["x-1"] > pos["c-5"] {
+				t.Errorf("the late queue's run waited behind the busy queue's whole line (%v)", order)
+			}
+			if peak, at := overlap(h.elk.Calls()); peak > 2 {
+				t.Fatalf("%d runs were being worked at once (%v) on a two-slot machine", peak, at)
+			}
+		})
 	}
 }
 

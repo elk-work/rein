@@ -523,12 +523,13 @@ func (d Duration) MarshalText() ([]byte, error) {
 type Queue struct {
 	// Repos lists keys in the top-level repository map served by this queue.
 	Repos []string `toml:"repos,omitempty"`
-	// Parallel is how many runs this queue may drive at once: the bound on
-	// claims it holds with an agent at work. Absent or 1 is one run at a
-	// time. It is a permission, not a number of slots: a run still starts
-	// only when the machine can afford one (internal/runner/slotgate.go), and
-	// the bound is never more than the machine's slot ceiling. Read it
-	// through [Queue.ParallelOrDefault].
+	// Parallel is an optional cap on how many runs this queue may drive at
+	// once: the bound on claims it holds with an agent at work. Absent or 0
+	// means the machine's slots — as many as the slot gate will grant, up to
+	// its ceiling. A positive number is a cap, never above that ceiling. It is a permission,
+	// not a reservation: a run still starts only when the machine can afford
+	// one (internal/runner/slotgate.go), and the bound is never more than the
+	// machine's slot ceiling. Read it through [Queue.ParallelOrDefault].
 	Parallel int `toml:"parallel,omitempty"`
 	// Wrangler opts this Claude or Codex queue into running the Wrangler, Elk's PM agent
 	// (elk docs/wrangler.md). Read it through [Queue.IsWrangler], which also
@@ -800,11 +801,17 @@ var reservedSecretServices = map[string]bool{"rein": true, "elk-connector-url": 
 // slot ceiling; it exists so a typo is refused rather than read as "no bound".
 const MaxParallel = 64
 
-// ParallelOrDefault is how many runs this queue may drive at once: what
-// `parallel` says, and 1 when it says nothing.
+// ParallelUnset reports whether config.toml leaves `parallel` out. Absent
+// and 0 are the same value: the queue drives as many runs as the machine's
+// slots allow. A positive [Queue.Parallel] is an optional cap.
+func (q Queue) ParallelUnset() bool { return q.Parallel < 1 }
+
+// ParallelOrDefault is the queue's own cap when config.toml names one.
+// It returns 0 when [Queue.ParallelUnset]: there is no cap of the queue's
+// own, and the runner uses the machine's slot ceiling. It does not invent 1.
 func (q Queue) ParallelOrDefault() int {
-	if q.Parallel < 1 {
-		return 1
+	if q.ParallelUnset() {
+		return 0
 	}
 	return q.Parallel
 }
@@ -1354,7 +1361,7 @@ func (c Config) Validate() error {
 	for i, q := range c.Queues {
 		switch {
 		case q.Parallel < 0 || q.Parallel > MaxParallel:
-			return fmt.Errorf("queues[%d]: parallel = %d is not a number of runs; use 1 to %d, or leave it out for one run at a time", i, q.Parallel, MaxParallel)
+			return fmt.Errorf("queues[%d]: parallel = %d is not a number of runs; use 1 to %d, or leave it out to drive as many runs as the machine's slots allow", i, q.Parallel, MaxParallel)
 		case q.IsWrangler() && q.AgentKind != "claude" && q.AgentKind != "codex":
 			return fmt.Errorf("queues[%d]: %s requires agent_kind = claude or codex", i, q.wranglerKey())
 		case q.IsWrangler() && len(q.MCPServers) > 0:

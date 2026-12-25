@@ -230,7 +230,8 @@ func TestStatusReportsQueuesAndTokenState(t *testing.T) {
 	if !strings.Contains(out, "missing — run `rein enrol`") {
 		t.Errorf("status did not flag the queue with no token:\n%s", out)
 	}
-	// How many runs each queue may drive at once, the default spelled out.
+	// How many runs each queue may drive at once. A number is a cap; a queue
+	// that sets none says "slots", the machine's.
 	rows := map[string][]string{}
 	for _, line := range strings.Split(out, "\n") {
 		// The first line a name starts is its row in the queue table.
@@ -241,8 +242,8 @@ func TestStatusReportsQueuesAndTokenState(t *testing.T) {
 	if h := rows["QUEUE"]; len(h) < 5 || h[4] != "PARALLEL" {
 		t.Errorf("status has no PARALLEL column:\n%s", out)
 	}
-	if rows["mac-claude"][4] != "3" || rows["mac-codex"][4] != "1" {
-		t.Errorf("PARALLEL = %q and %q, want 3 and 1:\n%s", rows["mac-claude"][4], rows["mac-codex"][4], out)
+	if rows["mac-claude"][4] != "3" || rows["mac-codex"][4] != "slots" {
+		t.Errorf("PARALLEL = %q and %q, want 3 and slots:\n%s", rows["mac-claude"][4], rows["mac-codex"][4], out)
 	}
 	// Nothing is running in a test, and status says so rather than leaving
 	// a reader to take the config for what the machine is doing.

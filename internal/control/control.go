@@ -184,8 +184,11 @@ type QueueStatus struct {
 	// Parallel is how many runs this queue may drive at once, and Driving
 	// how many it is driving beside its loop now. A queue with Parallel 1
 	// drives its one run on the loop itself, and Driving stays 0.
-	Parallel int `json:"parallel"`
-	Driving  int `json:"driving"`
+	// ParallelUnset means config.toml left `parallel` out, so Parallel is
+	// the machine's slot ceiling rather than a number the file named.
+	Parallel      int  `json:"parallel"`
+	ParallelUnset bool `json:"parallel_unset,omitempty"`
+	Driving       int  `json:"driving"`
 
 	// Runs is every run this queue holds on this machine, oldest first.
 	Runs []RunActivity `json:"runs,omitempty"`

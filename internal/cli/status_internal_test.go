@@ -48,4 +48,17 @@ func TestStatusNowSeparatesSessionsReviewsAndSlotWaits(t *testing.T) {
 			t.Errorf("NOW is missing %q:\n%s", want, got)
 		}
 	}
+
+	// A queue that leaves parallel unset is not reported as parallel = 1.
+	// The number is the machine's ceiling, and the line says the file did
+	// not name it.
+	var unset strings.Builder
+	renderNow(&unset, control.Status{
+		SlotsCeiling: 4, SlotsNow: 4, SlotsUsed: 0,
+		Queues: []control.QueueStatus{{Queue: "mac-grok", Parallel: 4, ParallelUnset: true}},
+	}, now)
+	want := "mac-grok   no agent session, no run with Elk's review, no request waiting for a slot; this queue may drive as many runs as the machine's slots allow, up to 4 (parallel is not set)"
+	if !strings.Contains(unset.String(), want) {
+		t.Errorf("NOW for an unset parallel =\n%s\nwant %q", unset.String(), want)
+	}
 }

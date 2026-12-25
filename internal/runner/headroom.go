@@ -20,6 +20,10 @@ import (
 // directory, and gets a slot only if the machine can currently show that much.
 const (
 	// DefaultMaxConcurrent is the ceiling when --max-concurrent says nothing.
+	// It stays 4. Rein measures memory and disk, not processor load: a Mac
+	// read a load of 157 after a restart, and a gate that trusted that number
+	// would have refused work on a machine that was only busy starting up.
+	// An unset queue `parallel` fills up to this ceiling and no further.
 	DefaultMaxConcurrent = 4
 
 	// RAMPerRun is what one run is assumed to need. A coding-agent CLI is a

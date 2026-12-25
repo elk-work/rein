@@ -27,9 +27,10 @@ import (
 //     slot for every claim exactly as a serial one does, and joins the back
 //     of the line again for its next, so another queue's waiting claim goes
 //     ahead of it.
-//   - what the QUEUE allows: `parallel`, the bound on runs this queue's loop
-//     has being driven. A queue at its bound claims nothing more whatever
-//     slots are free.
+//   - what the QUEUE allows: `parallel`. Unset means the machine's slots, so
+//     the only bound is the slot gate, up to its ceiling. A number is a cap
+//     on runs this queue's loop has being driven, and a queue at that cap
+//     claims nothing more whatever slots are free.
 //
 // What the bound counts is a run from its claim until its drive returns: the
 // agent finished and Rein submitted, or the run was handed to its wait on
@@ -46,41 +47,63 @@ import (
 // unfinished step of a sequential group, never hands out a second run on a
 // task another session is working, and counts nothing per queue, so a queue
 // may hold several runs. It does not look at links between different tasks.
-// Two tasks that merely depend on each other can therefore both be claimable,
-// which is why the setting is an opt-in for queues whose work is independent,
-// and why the default stays at one.
+// Two tasks that merely depend on each other can therefore both be claimable.
+// That already happens across queues on one machine, and across machines, so
+// a default of one never kept them apart. An unset `parallel` follows the
+// machine's slots. A number is an optional cap for a queue that should stay
+// narrower than the machine.
 
 // parallelFor is how many runs q's loop may have being driven at once.
 //
-// Never more than the machine's slot ceiling: a bound above it could not be
-// reached and would only mislead whoever reads it. And one under --once, which
-// claims a single run and waits for it, and in a hosted container, which
-// exists for exactly one run.
+// Unset follows the machine's slot ceiling: a queue with no number of its own
+// drives as many runs as the slots allow, and never more than the ceiling. A
+// number above the ceiling could not be reached and would only mislead whoever
+// reads it, so it is held down. --once, --dry-run and a hosted container exist
+// for exactly one run, whatever the file says.
 func (r *Runner) parallelFor(q config.Queue) int {
 	if r.opts.Once || r.opts.Hosted || r.opts.DryRun {
 		return 1
 	}
-	n := q.ParallelOrDefault()
-	if r.opts.MaxConcurrent > 0 && n > r.opts.MaxConcurrent {
-		n = r.opts.MaxConcurrent
+	ceiling := r.opts.MaxConcurrent
+	if ceiling < 1 {
+		ceiling = DefaultMaxConcurrent
 	}
-	return n
+	if q.ParallelUnset() {
+		return ceiling
+	}
+	if q.Parallel > ceiling {
+		return ceiling
+	}
+	return q.Parallel
 }
 
 // parallelLine is the start-up line that says what this queue allows, apart
-// from what the machine can afford.
+// from what the machine can afford right now.
 func (qr *queueRunner) parallelLine() string {
-	set := qr.q.ParallelOrDefault()
+	unset := qr.q.ParallelUnset()
+	set := qr.q.Parallel
+	single := qr.r.opts.Once || qr.r.opts.Hosted || qr.r.opts.DryRun
 	switch {
-	case set > 1 && (qr.r.opts.Once || qr.r.opts.Hosted || qr.r.opts.DryRun):
-		return fmt.Sprintf("parallel: one run at a time. config.toml says parallel = %d, which does not apply to "+
-			"--once, --dry-run or a hosted run", set)
-	case set > qr.parallel:
+	case single && (unset || set > 1):
+		why := "config.toml leaves parallel unset, so this queue would otherwise take as many runs as the machine's slots allow. " +
+			"That does not apply to --once, --dry-run or a hosted run"
+		if !unset {
+			why = fmt.Sprintf("config.toml says parallel = %d, which does not apply to --once, --dry-run or a hosted run", set)
+		}
+		return "parallel: one run at a time. " + why
+	case !unset && set > qr.parallel:
 		return fmt.Sprintf("parallel: up to %s at once on this queue. config.toml says parallel = %d, held to "+
 			"this machine's ceiling of %d (--max-concurrent). Each run still starts only when the machine has a free slot",
 			runs(qr.parallel), set, qr.parallel)
+	case qr.parallel <= 1 && !unset:
+		return "parallel: one run at a time on this queue (config.toml parallel = 1)"
 	case qr.parallel <= 1:
-		return "parallel: one run at a time on this queue (config.toml parallel is 1 or not set)"
+		return "parallel: one run at a time on this queue. config.toml leaves parallel unset, so this queue takes " +
+			"as many runs as the machine's slots allow, and this machine's ceiling is 1"
+	case unset:
+		return fmt.Sprintf("parallel: as many runs as this machine's slots allow, up to %d (config.toml leaves parallel unset). "+
+			"Each run still starts only when the machine has a free slot; the ceiling is %d",
+			qr.parallel, qr.r.opts.MaxConcurrent)
 	}
 	return fmt.Sprintf("parallel: up to %d runs at once on this queue (config.toml parallel = %d). "+
 		"Each run still starts only when the machine has a free slot; the ceiling is %d",
@@ -151,6 +174,14 @@ func (qr *queueRunner) drivingRuns() []drivenRun {
 // would send them looking at memory for something config.toml decided.
 func (qr *queueRunner) parallelHold(busy int) string {
 	if busy >= qr.parallel {
+		// Unset means the machine's ceiling, which is a slot limit. Saying
+		// the queue's own setting is what holds it would send a person to
+		// edit a line the file does not have.
+		if qr.q.ParallelUnset() {
+			return fmt.Sprintf("not claiming: this queue is driving %d runs, as many as this machine's slots allow "+
+				"(ceiling %d). config.toml leaves parallel unset, so the machine's ceiling is the limit",
+				busy, qr.parallel)
+		}
 		return fmt.Sprintf("not claiming: this queue is driving %d runs, as many as its parallel setting in "+
 			"config.toml allows (%d). That is the queue's own limit, not the machine's: free slots do not change it",
 			busy, qr.parallel)

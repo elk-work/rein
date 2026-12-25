@@ -104,6 +104,9 @@ func TestJobsForOtherRunnersDoNotHoldClaims(t *testing.T) {
 // claim nothing more while the port is there.
 func TestAJobArrivingMidRunStopsTheAgentWithinTheGrace(t *testing.T) {
 	h := newHarness(t)
+	// The loop drives this run itself, so it cannot claim another while the
+	// port is waiting. An unset parallel would claim beside the loop.
+	h.cfg.Queues[0].Parallel = 1
 	const grace = 300 * time.Millisecond
 	h.cfg.YieldToGitHub = win01(grace)
 	var claims atomic.Int32

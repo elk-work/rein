@@ -347,9 +347,13 @@ every time a queue is about to claim:
 
 That is the machine's limit, shared by every queue. How many of those runs
 *one queue* may drive is a separate setting, `parallel` in the queue's
-`config.toml` block: one unless set, never more than the ceiling, and never a
-way round what the machine can afford. See `docs/run-loop.md`, *A queue that
-drives several runs at once*.
+`config.toml` block. Left unset, the queue takes as many as the machine's
+slots allow. A number is an optional cap below that, never more than the
+ceiling, and never a way round what the machine can afford. See
+`docs/run-loop.md`, *A queue that drives several runs at once*. The ceiling
+stays 4: Rein does not measure processor load. A Mac read a load of 157 just
+after a restart, and treating that as "no room" would have stopped the machine
+from working.
 
 Four is elk's standing cap for a Mac, and it comes from the 2026-08-20 incident
 where four concurrent agents took a machine's memory out and froze it. But four

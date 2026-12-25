@@ -896,13 +896,17 @@ reply is where Rein learns the run has been parked for Elk's review pass.
 `--max-concurrent` (default **4**) is the **ceiling** on how many runs are
 driven at once across every queue — the bound is on the machine, because what
 is scarce is memory. (How many of those one queue may drive is a separate,
-per-queue setting, `parallel`, below; it defaults to one.) It is not the number: every claim takes the smaller of the
-ceiling and what the machine can afford right now, budgeting 4 GiB of RAM and
-10 GiB of disk under `work_dir` per run, floor of one. `docs/service.md` has
-the arithmetic and how each platform is measured. The slot is taken **before**
-the claim, not after: claiming first and then queueing for a slot would hold a
-lease Rein is not yet working, and a lease held without a report lapses in
-fifteen minutes.
+per-queue setting, `parallel`, below. Left unset, a queue takes as many as
+these slots allow. A number there is an optional cap.) It is not the number:
+every claim takes the smaller of the ceiling and what the machine can afford
+right now, budgeting 4 GiB of RAM and 10 GiB of disk under `work_dir` per run,
+floor of one. `docs/service.md` has the arithmetic and how each platform is
+measured. The slot is taken **before** the claim, not after: claiming first
+and then queueing for a slot would hold a lease Rein is not yet working, and a
+lease held without a report lapses in fifteen minutes. The ceiling stays 4.
+Rein does not measure processor load. A Mac read a load of 157 just after a
+restart, and a gate that trusted that number would have refused work on a
+machine that was only busy starting up.
 
 ### Who gets the next slot
 
@@ -964,55 +968,63 @@ leaving the slot free for the other queues. This section used to say the
 opposite, that the queue claimed nothing until the review settled; that stopped
 being true in v0.9.19.
 
-So "a queue drives one run at a time" has always meant one run *in its first
-session*. A queue can have, at the same moment: that one run with an agent at
-work; any number of runs parked with Elk's review, holding no slot; and runs the
-review sent back, each working its revisions in a slot of its own, taken at
-revision priority.
+`parallel = 1` means one run *in its first session*. A queue can have, at the
+same moment: that one run with an agent at work; any number of runs parked with
+Elk's review, holding no slot; and runs the review sent back, each working its
+revisions in a slot of its own, taken at revision priority. A queue that may
+drive more than one has several of those first sessions at once, and the same
+review and revision rules beside them.
 
 ### A queue that drives several runs at once: `parallel`
 
-A machine can have slots free while its only queue has work waiting, because by
-default a queue's loop claims a run and drives it before it claims the next.
-`parallel` in a queue's `config.toml` block lifts that for one queue:
+From the release after v0.9.43, a queue that does not set `parallel` drives as
+many runs as the machine's slots allow. Before that, leaving it out meant one
+run at a time, so a machine with one queue and free slots still did one thing.
+Machines that left the value unset start running more than one at a time.
+
+A number is an optional cap, for a queue that should stay narrower than the
+machine:
 
 ```toml
 [[queues]]
 name       = "mac-claude"
 agent_kind = "claude"
 repos      = ["rein", "scout"]
-parallel   = 2          # this queue may drive two runs at once; unset or 1 is one
+parallel   = 2          # optional cap: at most two at once. Leave the line out for the machine's slots. 1 is one.
 ```
 
-Two different limits now decide whether a run starts, and Rein says which one
-is in the way:
+Two different limits decide whether a run starts, and Rein says which one is
+in the way:
 
 | | What it is | Where it is set | Who shares it |
 |---|---|---|---|
 | **slots** | what the machine can afford: the ceiling (`--max-concurrent`, default 4) or less when memory or disk is short | measured, every claim | every queue on the machine |
-| **`parallel`** | how many runs one queue may drive at once | that queue's `[[queues]]` block; unset or `1` is one | that queue only |
+| **`parallel`** | an optional cap on how many runs one queue may drive at once. Unset means the machine's slots | that queue's `[[queues]]` block | that queue only |
 
 `parallel` is a permission, never a reservation. Every claim still takes a slot
 from the same line before it asks Elk for a run, so a queue set to `parallel =
-3` on a machine that can afford one run drives one run. It is never more than
-the ceiling: a larger value is held to it, the start-up log says so, and `rein
-config check` warns. It is set on the machine only; Elk does not set it.
+3` on a machine that can afford one run drives one run. The same is true of a
+queue that sets nothing, on that same machine. It is never more than the
+ceiling: a larger value is held to it, the start-up log says so, and `rein
+config check` warns. It is set on the machine only; Elk does not set it. The
+ceiling stays 4 because Rein does not measure processor load.
 
 **What the bound counts** is a run from its claim until Rein has submitted it
 or handed it to its wait on Elk's review. A run parked with Elk's review is not
 counted, and neither is a run the review sent back: it takes a slot at revision
-priority, as above. That is exactly what `parallel = 1` already meant, which is
-why leaving it out changes nothing.
+priority, as above. `parallel = 1` is that same count, held to one. Leaving
+the line out is not the same thing: the queue then fills the machine's slots.
 
-**Other queues are not starved.** A parallel queue joins the back of the slot
-line for each claim, behind any claim already waiting, and Wrangler and revision
-priority are unchanged (*Who gets the next slot*, above). On a two-slot machine
-a queue set to `parallel = 2` with a long line of its own work and a second
-queue with work of its own take turns; `TestAParallelQueueDoesNotStarveAnotherQueue`
-holds it to that.
+**Other queues are not starved.** A queue that may drive more than one joins
+the back of the slot line for each claim, behind any claim already waiting, and
+Wrangler and revision priority are unchanged (*Who gets the next slot*, above).
+On a two-slot machine a queue with a long line of its own work — whether it
+sets `parallel = 2` or leaves it unset — and a second queue with work of its
+own take turns; `TestAParallelQueueDoesNotStarveAnotherQueue` holds it to that,
+for both.
 
-**Each run keeps its own state.** A run driven this way gets a fork of the
-queue's runner (`internal/runner/parallel.go`) holding its own log, slot,
+**Each run keeps its own state.** A run driven beside the loop gets a fork of
+the queue's runner (`internal/runner/parallel.go`) holding its own log, slot,
 session, redactor, comments and trace, the same arrangement a review wait has
 had since v0.9.19, and its own worktree and branch. The queue's own runner keeps
 what belongs to the queue: the subscription window, the model Elk set, the
@@ -1034,15 +1046,21 @@ claim, and Rein never names a run. As read in `elk-work/scout` on 2026-11-20
 - Links *between different tasks* are not looked at. Two tasks where one needs
   the other's result can both be claimable at once.
 
-So turn `parallel` up on a queue whose tasks are independent, and keep
-dependent work in one task's sequential steps, where Elk holds the order. That
-last point is also why the default stays at one.
+That last point already happens across two queues on one Mac, and across
+machines. A default of one on a single queue never kept those tasks apart, so
+the default follows the slots. Keep dependent work in one task's sequential
+steps, where Elk holds the order. Set `parallel = 1` on a queue that should
+stay at one anyway.
 
-**Where it shows.** The start-up log has one line per queue (`parallel: up to 2
-runs at once on this queue …`, or `parallel: one run at a time …`). `rein config
-check` and `rein status` have a `PARALLEL` column. While the service runs,
-`rein status` adds a `NOW` section, asked of the service over its control
-socket, that separates the three things Elk's one `running` state covers:
+**Where it shows.** The start-up log has one line per queue (`parallel: as
+many runs as this machine's slots allow, up to 4 …` when the line is unset,
+`parallel: up to 2 runs at once …` when it names a cap, or `parallel: one run
+at a time …` when the cap is 1 or the machine's ceiling is 1). `rein config
+check` and `rein status` have a `PARALLEL` column: `slots (as many as the
+machine allows)` or, in `rein status`, `slots`, when the file leaves it out.
+While the service runs, `rein status` adds a `NOW` section, asked of the
+service over its control socket, that separates the three things Elk's one
+`running` state covers:
 
 ```
 NOW — what the running Rein is doing
@@ -1054,14 +1072,19 @@ mac-claude   2 agent sessions, 1 run with Elk's review, no request waiting for a
   not claiming: this queue is driving 2 runs, as many as its parallel setting in config.toml allows (2). …
 ```
 
+A queue that leaves `parallel` unset says `this queue may drive as many runs
+as the machine's slots allow, up to 4 (parallel is not set)` instead of
+`parallel = 4`.
+
 An *agent session* is a vendor process at work. *With Elk's review, no slot
 held* costs the machine nothing. *Waiting for a slot* is a claim, or a run back
 from review, standing in line, with what it is behind. Elk's fleet reading is
-still one session a queue, so on a parallel queue it describes the run the
-queue has had longest; `host.runner.slots_used` is the count of runs at work.
+still one session a queue, so on a queue driving more than one it describes the
+run the queue has had longest; `host.runner.slots_used` is the count of runs at
+work.
 
 `--once`, `--dry-run` and a hosted container drive one run whatever `parallel`
-says: each exists for a single run.
+says, including when it is unset: each exists for a single run.
 
 ### Saying why work is not starting
 
@@ -1076,7 +1099,8 @@ has no run id Rein knows, so the reason rides the queue's **heartbeat** as
 | Elk cannot answer | `claim_run failed: Elk answered error -32603: …`, or `… could not be reached` |
 | the beat counted runs the claim would not hand over | `Elk's heartbeat counted 2 waiting on this queue, but claim_run handed none over: Queue "mac-grok" is clear: …` |
 | a newer Rein is installed | `not claiming: a newer Rein is installed, …` |
-| the queue is driving as many runs as its `parallel` allows | `not claiming: this queue is driving 2 runs, as many as its parallel setting in config.toml allows (2). That is the queue's own limit, not the machine's: free slots do not change it` |
+| the queue is driving as many runs as its `parallel` cap allows | `not claiming: this queue is driving 2 runs, as many as its parallel setting in config.toml allows (2). That is the queue's own limit, not the machine's: free slots do not change it` |
+| the queue is driving as many as the machine's ceiling, and `parallel` is unset | `not claiming: this queue is driving 4 runs, as many as this machine's slots allow (ceiling 4). config.toml leaves parallel unset, so the machine's ceiling is the limit` |
 | the queue's repository folder cannot be read | `not claiming: Rein cannot read the repository folder …`, with the Full Disk Access fix |
 | a claimed run names a folder that cannot be read | `not starting a run: Rein cannot read the repository folder …`, and the run is left queued |
 
@@ -1614,7 +1638,7 @@ agent_kind      = "claude"
 repo            = "/Users/you/dev/elk"
 permission_mode = "full"        # read_only | ask | accept_edits | full
 land            = "merge"       # merge | pr | branch; unset is merge
-parallel        = 1             # runs this queue may drive at once; unset is 1
+# parallel = 2          # optional cap. Leave it out to use the machine's slots; 1 is one at a time
 capabilities    = ["xcode"]     # added to the top-level list
 base_ref        = "origin/main" # rarely needed; see above
 ```
@@ -1622,14 +1646,15 @@ base_ref        = "origin/main" # rarely needed; see above
 A `[queues.secrets]` table makes a queue scoped; see *Scoped secrets* above.
 Without one a queue behaves exactly as it did before the table existed.
 
-`parallel` is how many runs the queue may drive at once, an integer from 1 up.
-Unset or `1` is one run at a time. It is held to the machine's slot ceiling
-(`--max-concurrent`), and a run still starts only when the machine has a free
-slot, so it never makes the machine drive more than it can afford. A negative
-value, or one above 64, stops the config loading with the queue named. `rein
-config check` and `rein status` print each queue's value. See *A queue that
-drives several runs at once: `parallel`* above for what it counts and what it
-does not order.
+`parallel`, when set, is a cap on how many runs the queue may drive at once,
+an integer from 1 up. Leave it out and the queue drives as many as the
+machine's slots allow. Either way it is held to the machine's slot ceiling
+(`--max-concurrent`, default 4), and a run still starts only when the machine
+has a free slot, so it never makes the machine drive more than it can afford.
+A negative value, or one above 64, stops the config loading with the queue
+named. `rein config check` and `rein status` print each queue's value: `slots`
+when the line is absent. See *A queue that drives several runs at once:
+`parallel`* above for what it counts and what it does not order.
 
 `land` defaults to `merge` and `rein run` prints each queue's policy at
 startup beside its permission mode. A value other than `merge`, `pr` or
