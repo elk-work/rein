@@ -108,8 +108,8 @@ func runStatus(cmd *cobra.Command, path string, online bool) error {
 	fmt.Fprintln(qw, "QUEUE\tAGENT\tWORKSPACE\tLAND\tPARALLEL\tTOKEN\tADAPTER\tSUBSCRIPTION")
 	for _, q := range cfg.Queues {
 		ws := cfg.WorkspaceFor(q)
-		fmt.Fprintf(qw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
-			queueTitle(cfg, q, names), q.AgentKind, orDash(ws), q.LandOrDefault(), q.ParallelOrDefault(), tokenState(store, ws, q.Name),
+		fmt.Fprintf(qw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			queueTitle(cfg, q, names), q.AgentKind, orDash(ws), q.LandOrDefault(), parallelCell(q), tokenState(store, ws, q.Name),
 			preflightState(ctx, q.AgentKind, q.Auth), subscriptionState(dir, runner.SubscriptionKey(cfg.QueueLabel(q), q.Auth)))
 	}
 	if err := qw.Flush(); err != nil {
@@ -146,7 +146,9 @@ func runStatus(cmd *cobra.Command, path string, online bool) error {
 //
 // The two limits are printed apart because they are different questions.
 // "slots" is what the machine can afford and is shared by every queue;
-// PARALLEL is what one queue's config.toml lets it drive at once.
+// PARALLEL is what one queue's config.toml lets it drive at once. The column
+// says "slots" when the file leaves `parallel` out: the queue takes as many
+// as the machine allows. A number there is an optional cap.
 func printNow(ctx context.Context, out io.Writer, home string) {
 	dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -196,9 +198,9 @@ func renderNow(out io.Writer, st control.Status, now time.Time) {
 		if q.ClaimWaiting != "" {
 			slotWaits++
 		}
-		fmt.Fprintf(out, "%s   %s, %s with Elk's review, %s waiting for a slot; this queue may drive %s (parallel = %d)\n",
+		fmt.Fprintf(out, "%s   %s, %s with Elk's review, %s waiting for a slot; this queue may drive %s\n",
 			q.Queue, count(sessions, "agent session"), count(reviews, "run"), count(slotWaits, "request"),
-			count(q.Parallel, "run")+" at once", q.Parallel)
+			queueDriveLimit(q))
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		for _, r := range q.Runs {
 			line := r.State
@@ -215,6 +217,24 @@ func renderNow(out io.Writer, st control.Status, now time.Time) {
 			fmt.Fprintf(out, "  %s\n", q.NotClaiming)
 		}
 	}
+}
+
+// parallelCell is the PARALLEL column of `rein status`: "slots" when
+// config.toml leaves the setting out, otherwise the cap it names.
+func parallelCell(q config.Queue) string {
+	if q.ParallelUnset() {
+		return "slots"
+	}
+	return fmt.Sprintf("%d", q.Parallel)
+}
+
+// queueDriveLimit is the live half of that column: how many the running
+// service will actually drive, and whether the file named the number.
+func queueDriveLimit(q control.QueueStatus) string {
+	if q.ParallelUnset {
+		return fmt.Sprintf("as many runs as the machine's slots allow, up to %d (parallel is not set)", q.Parallel)
+	}
+	return fmt.Sprintf("%s (parallel = %d)", count(q.Parallel, "run")+" at once", q.Parallel)
 }
 
 // count is "1 agent session", "2 agent sessions", "no agent session".

@@ -63,7 +63,12 @@ func (r *Runner) status() control.Status {
 	r.qrsMu.Unlock()
 	for _, qr := range qrs {
 		label := r.opts.Config.QueueLabel(qr.q)
-		q := control.QueueStatus{Queue: label, Parallel: qr.parallel, Driving: qr.drivingCount()}
+		q := control.QueueStatus{
+			Queue: label, Parallel: qr.parallel, Driving: qr.drivingCount(),
+			// --once, --dry-run and a hosted container drive one whatever the
+			// file says, so the live reading is that one, not "unset".
+			ParallelUnset: qr.q.ParallelUnset() && !qr.r.opts.Once && !qr.r.opts.Hosted && !qr.r.opts.DryRun,
+		}
 		seen := map[string]bool{}
 
 		for _, l := range live {

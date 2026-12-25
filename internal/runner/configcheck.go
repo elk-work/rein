@@ -52,11 +52,14 @@ type QueueReport struct {
 	// Default is the checkout a run that names no repository is cut from, or
 	// empty when such a run would end stuck.
 	Default string `json:"default,omitempty"`
-	// Parallel is how many runs this queue may drive at once: config.toml's
-	// `parallel`, and 1 when it says nothing. It is what the file allows; a
-	// running service holds it to the machine's slot ceiling, and a run
-	// still starts only when the machine has a free slot.
+	// Parallel is config.toml's `parallel` when the file sets one. Zero, with
+	// ParallelUnset, means the file leaves it out: the queue drives as many
+	// runs as the machine's slots allow. A running service holds either
+	// reading to the machine's slot ceiling, and a run still starts only when
+	// the machine has a free slot.
 	Parallel int `json:"parallel"`
+	// ParallelUnset is true when config.toml does not set `parallel`.
+	ParallelUnset bool `json:"parallel_unset,omitempty"`
 	// Problems are what strand this queue's runs.
 	Problems []string `json:"problems,omitempty"`
 }
@@ -91,11 +94,12 @@ func CheckConfig(cfg config.Config, version string) ConfigReport {
 	}
 	for _, q := range cfg.Queues {
 		qr := QueueReport{
-			Queue:        cfg.QueueLabel(q),
-			Workspace:    cfg.WorkspaceFor(q),
-			Name:         q.Name,
-			Repositories: []string{},
-			Parallel:     q.ParallelOrDefault(),
+			Queue:         cfg.QueueLabel(q),
+			Workspace:     cfg.WorkspaceFor(q),
+			Name:          q.Name,
+			Repositories:  []string{},
+			Parallel:      q.ParallelOrDefault(),
+			ParallelUnset: q.ParallelUnset(),
 		}
 		if qr.Parallel > DefaultMaxConcurrent {
 			r.Warnings = append(r.Warnings, fmt.Sprintf(

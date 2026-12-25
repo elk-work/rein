@@ -859,7 +859,9 @@ func (r *Runner) newQueueRunnerFrom(cfg config.Config, q config.Queue) (*queueRu
 
 // queueRunner serves one queue.
 //
-// By default the serve loop claims and drives one run at a time, on its own
+// By default the serve loop drives as many runs as the machine's slots allow.
+// A queue that sets `parallel = 1`, a machine whose ceiling is one, and
+// --once, --dry-run and a hosted container drive one run at a time, on this
 // goroutine, which is what lets the current run's event log live in a field.
 // Two things run beside the loop, each on a fork of this struct that owns one
 // run's mutable fields and shares the machine (the gate, the Elk client, the
@@ -868,9 +870,9 @@ func (r *Runner) newQueueRunnerFrom(cfg config.Config, q config.Queue) (*queueRu
 //   - a run that has been submitted and is waiting on Elk's review
 //     (review_detach.go, ark:rein#65), so the loop can claim the queue's next
 //     run — a Wrangler cycle behind a build under review, in particular;
-//   - every run of a queue whose config says `parallel` is more than one
-//     (parallel.go): the loop claims, hands the run to a fork, and goes back
-//     to claiming while fewer than `parallel` of them are being driven.
+//   - every run past the one this goroutine would drive, when the queue may
+//     drive more than one (parallel.go): the loop claims, hands the run to a
+//     fork, and goes back to claiming while fewer than that many are being driven.
 //
 // A fork's owner is the queue's own runner, the one the loop and the heartbeat
 // read. What belongs to the queue rather than to a run is kept there.

@@ -61,8 +61,9 @@ workspace = "Signal"
 			}
 		})
 	}
-	// `parallel`, per queue: the value in the report and in the table, 1
-	// where the file says nothing, and a warning above the default ceiling.
+	// `parallel`, per queue: the value in the report and in the table, the
+	// machine's slots where the file says nothing, and a warning above the
+	// default ceiling.
 	par := strings.Replace(old, `agent_kind = "codex"`, "agent_kind = \"codex\"\nparallel = 6", 1)
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(par), 0o600); err != nil {
@@ -73,11 +74,12 @@ workspace = "Signal"
 	if err := json.Unmarshal([]byte(js), &rep); err != nil {
 		t.Fatalf("not a report: %v\n%s", err, js)
 	}
-	if len(rep.Queues) != 2 || rep.Queues[0].Parallel != 6 || rep.Queues[1].Parallel != 1 {
-		t.Errorf("parallel in the report = %+v, want 6 and 1", rep.Queues)
+	if len(rep.Queues) != 2 || rep.Queues[0].Parallel != 6 || rep.Queues[0].ParallelUnset ||
+		rep.Queues[1].Parallel != 0 || !rep.Queues[1].ParallelUnset {
+		t.Errorf("parallel in the report = %+v, want 6 set and 0 unset", rep.Queues)
 	}
 	human, _, _ := run(t, "config", "check", "--config", path)
-	for _, want := range []string{"PARALLEL", "6 (up to 6 runs at once)", "1 (one run at a time)",
+	for _, want := range []string{"PARALLEL", "6 (up to 6 runs at once)", "slots (as many as the machine allows)",
 		"WARNING: queue Elk Scout/mac-codex says parallel = 6, more than the 4 runs"} {
 		if !strings.Contains(human, want) {
 			t.Errorf("config check does not say %q:\n%s", want, human)
