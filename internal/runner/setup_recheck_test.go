@@ -124,6 +124,9 @@ func TestAHealthyQueueNeverRechecksOnABeat(t *testing.T) {
 // does (fix round 1, Important 6).
 func TestALoginFailureAtStartStopsClaimsAndReportsNotReady(t *testing.T) {
 	h := newHarness(t)
+	// One claim, then the block. The loop drives this run itself so the
+	// block is set before it can ask again. An unset parallel asks beside it.
+	h.cfg.Queues[0].Parallel = 1
 	h.agent.StartErr = fmt.Errorf("%w: Set up Gemini CLI on this computer with your own key first.", adapter.ErrLoginRequired)
 	h.elk.Text("claim_run", order("run-1"))
 	h.elk.Text("claim_run", order("run-2"))
@@ -147,6 +150,9 @@ func TestALoginFailureAtStartStopsClaimsAndReportsNotReady(t *testing.T) {
 
 func TestRuntimeLoginFailureStopsClaimsAndReportsNotReady(t *testing.T) {
 	h := newHarness(t)
+	// Same as the start-up failure: the count is the stop, so the loop
+	// drives the one run itself.
+	h.cfg.Queues[0].Parallel = 1
 	h.agent.Script = []adapter.Event{{Kind: adapter.EventError, Err: fmt.Errorf("%w: run `claude auth login`", adapter.ErrLoginRequired)}}
 	h.elk.Text("claim_run", order("run-1"))
 	h.elk.Text("claim_run", order("run-2"))

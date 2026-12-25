@@ -1196,6 +1196,9 @@ func TestPromptRendersQueueEnvironmentCapabilities(t *testing.T) {
 
 func TestUpgradeDrainsServeLoop(t *testing.T) {
 	h := reviewHarness(t)
+	// One claim, then the drain. The loop drives that run itself; an unset
+	// parallel would claim the next one before the drain is noticed.
+	h.cfg.Queues[0].Parallel = 1
 	h.agent.Script = []adapter.Event{{Kind: adapter.EventText, Text: "working"}}
 	h.agent.Delay = 150 * time.Millisecond
 	oldPath, newPath := t.TempDir()+"/old", t.TempDir()+"/new"

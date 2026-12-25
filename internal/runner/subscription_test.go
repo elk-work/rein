@@ -40,6 +40,10 @@ func sessionsBeaten(h *harness) []map[string]any {
 
 func TestAnExhaustedWindowStopsClaiming(t *testing.T) {
 	h := newHarness(t)
+	// The count below is the stop itself, which the loop can only honour
+	// before its next claim when it drives the run on this goroutine. An
+	// unset parallel claims beside the loop; that path is the next test.
+	h.cfg.Queues[0].Parallel = 1
 	h.elk.Text("claim_run", order("run-1"))
 	until := time.Now().Add(3 * time.Hour).UTC().Truncate(time.Second)
 	failOnRateLimit(h, &adapter.RateLimit{
@@ -98,8 +102,37 @@ func TestAnExhaustedWindowStopsClaiming(t *testing.T) {
 	}
 }
 
+// An unset parallel drives beside the loop, so a claim already in flight can
+// land before the spent window is known. Once it is known the queue stops:
+// an 800ms loop does not claim a run on every poll.
+func TestUnsetParallelStopsClaimingOnceTheSubscriptionIsSpent(t *testing.T) {
+	h := newHarness(t)
+	h.elk.Text("claim_run", order("run-1"))
+	until := time.Now().Add(3 * time.Hour).UTC().Truncate(time.Second)
+	failOnRateLimit(h, &adapter.RateLimit{
+		Status: "rejected", Type: "five_hour", ResetsAt: until,
+		Source: adapter.SourceClaudeEvent, Exhausted: true, ExhaustedUntil: until,
+	})
+
+	err := h.runLoop(runner.Options{PollInterval: 20 * time.Millisecond, TelemetryInterval: time.Hour}, 800*time.Millisecond)
+	if err != nil {
+		t.Fatalf("%v\nlog:\n%s", err, h.log)
+	}
+	// One per poll would be about forty. The ceiling is four, and the hold
+	// cuts the loop off once the first run has reported it.
+	if n := len(h.elk.CallsTo("claim_run")); n < 1 || n > 4 {
+		t.Fatalf("claim_run called %d times, want the run that found the hold and at most the ceiling already in flight\nlog:\n%s", n, h.log)
+	}
+	if !strings.Contains(h.log.String(), "not claiming until "+until.Format(time.RFC3339)) {
+		t.Errorf("the log does not say why the queue stopped claiming:\n%s", h.log)
+	}
+}
+
 func TestClaimingResumesWhenTheHoldEnds(t *testing.T) {
 	h := newHarness(t)
+	// One claim before the hold and one after. Driving on the loop is what
+	// makes that count exact; an unset queue can have one more in flight.
+	h.cfg.Queues[0].Parallel = 1
 	h.elk.Text("claim_run", order("run-1"))
 	until := time.Now().Add(400 * time.Millisecond)
 	failOnRateLimit(h, &adapter.RateLimit{
